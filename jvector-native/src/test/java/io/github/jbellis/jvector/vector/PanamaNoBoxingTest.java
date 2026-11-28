@@ -48,13 +48,6 @@ class PanamaNoBoxingTest {
     private static final Class<?>[] PANAMA_CLASSES = {PanamaVectorUtilSupport.class, PanamaASHKernels.class,
             PanamaASHProjection.class, PanamaASHProjection.Int8.class, PanamaASHProjection.Fp16.class};
 
-    /**
-     * Wrappers that take or return vectors. No Panama kernel calls them any more; they remain only because the native
-     * provider overrides them and its store test uses one. No new code may call them.
-     */
-    private static final java.util.Set<String> KEPT_WRAPPERS = java.util.Set.of(
-            "fromVectorFloat", "intoVectorFloat", "fromByteSequence", "intoByteSequence");
-
     /** Kernels too large to inline, so always compiled on their own (for overloads, the largest). */
     private static final String[] BULK_KERNELS = {
             "transposedDotSums", "transposedSquareSums", "dotProduct4", "squareDistance4", "cosine4", "dotProductPreferred",
@@ -71,7 +64,7 @@ class PanamaNoBoxingTest {
         List<String> violations = new ArrayList<>();
         for (Class<?> c : PANAMA_CLASSES) {
             for (Method m : methods(c)) {
-                if (carriesVector(m.descriptor) && !(c == PanamaVectorUtilSupport.class && KEPT_WRAPPERS.contains(m.name))) {
+                if (carriesVector(m.descriptor)) {
                     violations.add(c.getSimpleName() + "." + m.name + m.descriptor + ": " + m.codeLength + " bytecodes");
                 }
             }

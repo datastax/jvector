@@ -24,14 +24,11 @@ import java.util.Objects;
 import io.github.jbellis.jvector.quantization.ASHQueryProjection;
 import io.github.jbellis.jvector.vector.cnative.NativeSimdOps;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
-import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import jdk.incubator.vector.ByteVector;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.IntVector;
-import jdk.incubator.vector.VectorMask;
 import jdk.incubator.vector.VectorOperators;
-import jdk.incubator.vector.VectorSpecies;
 
 /**
  * VectorUtilSupport using Highway kernels and inherited Panama operations.
@@ -351,39 +348,6 @@ class NativeVectorUtilSupport extends PanamaVectorUtilSupport
             throw new IllegalArgumentException("A EUCLIDEAN factor must be negative and finite");
         }
         return squaredDistancePerEstimate;
-    }
-
-    @Override
-    protected FloatVector fromVectorFloat(VectorSpecies<Float> SPEC, VectorFloat<?> vector, int offset) {
-        // Read the backing array directly so Panama paths never materialize the MemorySegment view.
-        return FloatVector.fromArray(SPEC, ((FloatArray) vector).array(), offset);
-    }
-
-    @Override
-    protected FloatVector fromVectorFloat(VectorSpecies<Float> SPEC, VectorFloat<?> vector, int offset, int[] indices, int indicesOffset) {
-        throw new UnsupportedOperationException("Assembly not supported with memory segments.");
-    }
-
-    @Override
-    protected void intoVectorFloat(FloatVector vector, VectorFloat<?> v, int offset) {
-        // MemorySegmentVectorFloat is heap-backed: use its array store intrinsic directly.
-        // This also avoids the intoMemorySegment compiler failure observed on JDK 22.
-        vector.intoArray(((FloatArray) v).array(), offset);
-    }
-
-    @Override
-    protected ByteVector fromByteSequence(VectorSpecies<Byte> SPEC, ByteSequence<?> vector, int offset) {
-        return ByteVector.fromMemorySegment(SPEC, ((MemorySegmentByteSequence) vector).get(), offset, ByteOrder.LITTLE_ENDIAN);
-    }
-
-    @Override
-    protected void intoByteSequence(ByteVector vector, ByteSequence<?> v, int offset) {
-        vector.intoMemorySegment(((MemorySegmentByteSequence) v).get(), offset, ByteOrder.LITTLE_ENDIAN);
-    }
-
-    @Override
-    protected void intoByteSequence(ByteVector vector, ByteSequence<?> v, int offset, VectorMask<Byte> mask) {
-        vector.intoMemorySegment(((MemorySegmentByteSequence) v).get(), offset, ByteOrder.LITTLE_ENDIAN, mask);
     }
 
     @Override

@@ -1178,33 +1178,6 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     static final ThreadLocal<int[]> scratchInt512 = ThreadLocal.withInitial(() -> new int[IntVector.SPECIES_512.length()]);
     static final ThreadLocal<int[]> scratchInt256 = ThreadLocal.withInitial(() -> new int[IntVector.SPECIES_256.length()]);
 
-    protected FloatVector fromVectorFloat(VectorSpecies<Float> SPEC, VectorFloat<?> vector, int offset) {
-        return FloatVector.fromArray(SPEC, ((ArrayVectorFloat) vector).get(), offset);
-    }
-
-    protected FloatVector fromVectorFloat(VectorSpecies<Float> SPEC, VectorFloat<?> vector, int offset, int[] indices, int indicesOffset) {
-        return FloatVector.fromArray(SPEC, ((ArrayVectorFloat) vector).get(), offset, indices, indicesOffset);
-    }
-
-    protected void intoVectorFloat(FloatVector vector, VectorFloat<?> v, int offset) {
-        vector.intoArray(((ArrayVectorFloat) v).get(), offset);
-    }
-
-    /// Loads from the backing array of an array-backed sequence (plain or sliced).
-    /// `offset` is an index into the backing array, so callers working with a slice
-    /// must include `vector.offset()`.
-    protected ByteVector fromByteSequence(VectorSpecies<Byte> SPEC, ByteSequence<?> vector, int offset) {
-        return ByteVector.fromArray(SPEC, (byte[]) vector.get(), offset);
-    }
-
-    protected void intoByteSequence(ByteVector vector, ByteSequence<?> v, int offset) {
-        vector.intoArray(((ArrayByteSequence) v).get(), offset);
-    }
-
-    protected void intoByteSequence(ByteVector vector, ByteSequence<?> v, int offset, VectorMask<Byte> mask) {
-        vector.intoArray(((ArrayByteSequence) v).get(), offset, mask);
-    }
-
     /** The backing array of an array-backed vector (heap or the native provider's heap-backed segments). */
     private static float[] arr(VectorFloat<?> v) {
         return ((FloatArray) v).array();
