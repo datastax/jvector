@@ -248,6 +248,7 @@ class NativeVectorUtilSupportTest {
     /** The table kernel reads no bounds itself, so every argument is checked before the downcall. */
     @Test
     void transposedPartialSumsRejectBadArguments() {
+        requireNativeProvider();
         int k = 4;
         var transposed = types.createFloatVector(k * 8);
         var query = types.createFloatVector(8);
@@ -255,7 +256,7 @@ class NativeVectorUtilSupportTest {
         var out = types.createFloatVector(k * 2);
         var dot = VectorSimilarityFunction.DOT_PRODUCT;
         int[] sizes = {4, 4}, offsets = {0, 4};
-        // Valid arguments pass the checks (the call itself needs the native library, as every test here does).
+        // Valid arguments pass the checks.
         support.calculatePartialSumsTransposed(transposed, sizes, offsets, k, query, center, dot, out);
         assertThrows(IllegalArgumentException.class, () -> support.calculatePartialSumsTransposed(
                 transposed, sizes, new int[]{0}, k, query, center, dot, out));
