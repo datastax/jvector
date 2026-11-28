@@ -7,7 +7,8 @@ fields. Recipes specify their own graph and compression values.
 
 ASH runs on every vectorization provider. The native provider (the jvector-native library, Java 22 or later on
 Linux x86-64 or AArch64) is recommended: it supports the computations ASH relies on best, such as neighborhood scoring and
-batched, INT8 and FP16 query projection, which the Panama and scalar providers run more slowly.
+batched, INT8 and FP16 query projection. The Panama provider runs these more slowly, and runs INT8 and FP16 only on JDK 21
+and later; the scalar provider projects in FP32 only.
 
 Set JVM properties before the affected model, provider or executor is initialized.
 Query views and pools are cached; changing a property later does not reconfigure
