@@ -185,15 +185,14 @@ class PanamaNativeParityTest {
                 float[][] inputs = gaussian(random, count, shape[1]);
                 float[][] batch = new float[count][shape[0]];
                 projection.projectBatch(inputs, batch, count);
-                // Same arithmetic; the lane-reduction order may differ between the two compiled methods
+                // Same arithmetic; the lane-reduction order may differ between methods and JIT tiers (even for a batch of one)
                 for (int i = 0; i < count; i++) {
                     float[] single = new float[shape[0]];
                     projection.project(inputs[i], single);
                     for (int r = 0; r < shape[0]; r++) {
                         double scale = 0;
                         for (int c = 0; c < shape[1]; c++) scale += Math.abs((double) matrix[r][c] * inputs[i][c]);
-                        // A batch of one is projected exactly as project() is, so prepared and direct queries agree
-                        assertEquals(single[r], batch[i][r], count == 1 ? 0 : 1e-6 * scale,
+                        assertEquals(single[r], batch[i][r], 1e-6 * scale,
                                 "shape " + shape[0] + "x" + shape[1] + " count=" + count + " i=" + i + " r=" + r);
                     }
                 }
