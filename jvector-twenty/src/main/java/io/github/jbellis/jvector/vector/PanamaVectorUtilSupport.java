@@ -40,7 +40,8 @@ import java.util.List;
 class PanamaVectorUtilSupport implements VectorUtilSupport {
     // JDK 20's C2 miscompiles the masked AVX-512 loads and stores in the ASH kernels,
     // which crashes or corrupts the heap. JDK 20 is past end of life, so ASH uses the
-    // scalar kernels there. The constant folds away on later JDKs.
+    // scalar kernels there. The constant folds away on later JDKs. This class loads
+    // only on JDK 20 and later (see VectorizationProvider), so no older JDK needs a check.
     private static final boolean ASH_SIMD = Runtime.version().feature() != 20;
     // The prepared 2/4-bit projection dot, faster on JDK 25+. JDK 22's C2 loses its vectors to the heap once it is
     // inlined into a scorer, so earlier JDKs use the register-decode kernel (ashProjectionDot).
@@ -3680,7 +3681,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     /** Whole-matrix, batch and lower-precision query projections: {@link PanamaASHProjection}. */
     @Override
     public AshProjection prepareAshProjection(float[][] matrix) {
-        return PanamaASHProjection.supported() ? new PanamaASHProjection(matrix) : VectorUtilSupport.super.prepareAshProjection(matrix);
+        return ASH_SIMD && PanamaASHProjection.supported() ? new PanamaASHProjection(matrix) : VectorUtilSupport.super.prepareAshProjection(matrix);
     }
 
     @Override
