@@ -1850,6 +1850,11 @@ similarity and saved with it; ASH does not require normalized vectors. See
 <a href="../ash-configuration/#similarity">ASH similarity</a>. Int8 indexes use <code>ByteVectorSimilarityFunction</code>,
 with the same three functions. Under <code>COSINE</code>, ASH and int8 indexes both reject a zero vector with
 <code>IllegalArgumentException</code> when it is added or used as a query.</p>
+<p>Scores are higher for closer vectors: <code>EUCLIDEAN</code> is <code>1 / (1 + d²)</code>, in (0, 1], and <code>COSINE</code> is
+<code>(1 + cos) / 2</code>, in [0, 1]. <code>DOT_PRODUCT</code> is <code>(1 + dot) / 2</code>, in [0, 1] only for unit vectors; it
+works for vectors of any length, whose scores are unbounded and can be negative. Approximate scores
+from compressed vectors are not clamped to these ranges. To search without a threshold, pass
+<code>Float.NEGATIVE_INFINITY</code>, not 0; see <a href="../tuning/">Tuning</a>.</p>
 
 
 

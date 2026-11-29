@@ -1776,7 +1776,9 @@ candidates using the codes, then rescores them with the reranking vectors and ke
 <div class="highlight"><pre><span></span><code><span class="kt">int</span><span class="w"> </span><span class="n">topK</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">10</span><span class="p">;</span>
 <span class="kt">float</span><span class="w"> </span><span class="n">overquery</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">5.0f</span><span class="p">;</span><span class="w">                          </span><span class="c1">// try 1, 2, 5, 10</span>
 <span class="kt">int</span><span class="w"> </span><span class="n">rerankK</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="kt">int</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="n">topK</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="n">overquery</span><span class="p">);</span>
-<span class="n">SearchResult</span><span class="w"> </span><span class="n">sr</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">searcher</span><span class="p">.</span><span class="na">search</span><span class="p">(</span><span class="n">scoreProvider</span><span class="p">,</span><span class="w"> </span><span class="n">topK</span><span class="p">,</span><span class="w"> </span><span class="n">rerankK</span><span class="p">,</span><span class="w"> </span><span class="mf">0.0f</span><span class="p">,</span><span class="w"> </span><span class="mf">0.0f</span><span class="p">,</span><span class="w"> </span><span class="n">Bits</span><span class="p">.</span><span class="na">ALL</span><span class="p">);</span>
+<span class="c1">// no threshold and no rerank floor</span>
+<span class="n">SearchResult</span><span class="w"> </span><span class="n">sr</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">searcher</span><span class="p">.</span><span class="na">search</span><span class="p">(</span><span class="n">scoreProvider</span><span class="p">,</span><span class="w"> </span><span class="n">topK</span><span class="p">,</span><span class="w"> </span><span class="n">rerankK</span><span class="p">,</span>
+<span class="w">                                  </span><span class="n">Float</span><span class="p">.</span><span class="na">NEGATIVE_INFINITY</span><span class="p">,</span><span class="w"> </span><span class="n">Float</span><span class="p">.</span><span class="na">NEGATIVE_INFINITY</span><span class="p">,</span><span class="w"> </span><span class="n">Bits</span><span class="p">.</span><span class="na">ALL</span><span class="p">);</span>
 </code></pre></div>
 <table>
 <thead>
@@ -1798,7 +1800,13 @@ candidates using the codes, then rescores them with the reranking vectors and ke
 <td>Threshold</td>
 <td><code>threshold</code></td>
 <td>—</td>
-<td>Stops once more results above a similarity are unlikely; useful for "all matches above X" queries. Use <code>Float.NEGATIVE_INFINITY</code> with unnormalized <code>DOT_PRODUCT</code>.</td>
+<td>Minimum similarity to return; <code>Float.NEGATIVE_INFINITY</code> means none. Don't use 0 for that: it drops results for <code>DOT_PRODUCT</code> on vectors that are not unit length and for compressed scores below 0. A threshold above 0 also stops the search once more results above it are unlikely, for "all matches above X" queries. <code>resume()</code> keeps it.</td>
+</tr>
+<tr>
+<td>Rerank floor</td>
+<td><code>rerankFloor</code></td>
+<td>—</td>
+<td>Candidates whose approximate score is at least this are reranked; <code>Float.NEGATIVE_INFINITY</code> reranks all <code>rerankK</code>.</td>
 </tr>
 <tr>
 <td>Filter</td>
