@@ -404,6 +404,11 @@ public abstract class PQVectors implements CompressedVectors {
     @Override
     public QuantizationCompactionStrategy createCompactionStrategy(CompactionContext ctx) {
         ProductQuantization basePQ = this.pq;
+        // The merged PQ keeps this threshold, and formats before 3 cannot store one: fail before any work.
+        if (ctx.version < 3 && basePQ.getAnisotropicThreshold() != KMeansPlusPlusClusterer.UNWEIGHTED) {
+            throw new IllegalArgumentException("A PQ sidecar with an anisotropic threshold needs output version 3 or above, not "
+                    + ctx.version);
+        }
         io.github.jbellis.jvector.graph.disk.VectorCompressorRetrainer retrainer =
                 vsf -> new io.github.jbellis.jvector.graph.disk.PQRetrainer(ctx.sources, ctx.liveNodes, ctx.dimension)
                         .retrain(vsf, basePQ);

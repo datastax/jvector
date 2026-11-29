@@ -130,6 +130,22 @@ public class TestProductQuantization extends RandomizedTest {
         assertTrue("loss1=" + loss1 + " loss2=" + loss2, loss2 < loss1);
     }
 
+    @Test
+    public void testRefineKeepsAnisotropicThreshold() {
+        int dim = 16;
+        var vectors = createRandomVectors(2000, dim);
+        vectors.forEach(VectorUtil::l2normalize);
+        var ravv = new ListRandomAccessVectorValues(vectors, dim);
+        float threshold = 0.2f;
+        var pq = ProductQuantization.compute(ravv, 4, 32, false, threshold);
+        assertEquals(threshold, pq.getAnisotropicThreshold(), 0f);
+        assertEquals(threshold, pq.refine(ravv).getAnisotropicThreshold(), 0f);
+
+        var unweighted = ProductQuantization.compute(ravv, 4, 32, false);
+        assertEquals(UNWEIGHTED, unweighted.getAnisotropicThreshold(), 0f);
+        assertEquals(UNWEIGHTED, unweighted.refine(ravv).getAnisotropicThreshold(), 0f);
+    }
+
     public void testConvergenceAnisotropic() {
         var R = getRandom();
         var vectors = generate(DEFAULT_CLUSTERS + R.nextInt(10 * DEFAULT_CLUSTERS),
