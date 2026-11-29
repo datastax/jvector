@@ -74,6 +74,27 @@ public class TestNegativeDotProductScores extends LuceneTestCase {
         }
     }
 
+    /**
+     * With a reranker, resume(topK, rerankK) reranks every candidate, including those scoring below 0. A rerank floor
+     * of 0 reranked only the best of them, so a resume returned one result.
+     */
+    @Test
+    public void testResumeWithRerankerReturnsNegativeScores() throws IOException {
+        // every score is negative, from -0.5 to -4.5
+        var vectors = alongXAxis(-2, -3, -4, -5, -6, -7, -8, -9, -10);
+        var exact = DefaultSearchScoreProvider.exact(query(), DOT, vectors);
+        var ssp = new DefaultSearchScoreProvider(exact.scoreFunction(), vectors.rerankerFor(query(), DOT));
+        try (var searcher = new GraphSearcher(new TestUtil.FullyConnectedGraphIndex(0, vectors.size()))) {
+            var first = searcher.search(ssp, 1, 1, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+            assertEquals(0, first.getNodes()[0].node);
+            var result = searcher.resume(5, 5);
+            assertEquals(5, result.getNodes().length);
+            for (int i = 0; i < 5; i++) {
+                assertEquals(i + 1, result.getNodes()[i].node);
+            }
+        }
+    }
+
     /** With a reranker, search(scoreProvider, topK, threshold, acceptOrds) reranks and returns negative scores. */
     @Test
     public void testDefaultRerankFloorKeepsNegativeScores() throws IOException {
@@ -102,14 +123,14 @@ public class TestNegativeDotProductScores extends LuceneTestCase {
         }
     }
 
-    /** resume() applies the threshold of the search it continues, on either side of 0. */
+    /** resume() applies the threshold of the search it continues, on either side of 0, when the searcher is reused. */
     @Test
     public void testResumeAppliesTheSearchThreshold() throws IOException {
         // scores (1 + x) / 2 for x from -10 to 9
         var vectors = alongXAxis(-10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
         var ssp = DefaultSearchScoreProvider.exact(query(), DOT, vectors);
-        for (float threshold : new float[] {-2.0f, 2.0f}) {
-            try (var searcher = new GraphSearcher(new TestUtil.FullyConnectedGraphIndex(0, vectors.size()))) {
+        try (var searcher = new GraphSearcher(new TestUtil.FullyConnectedGraphIndex(0, vectors.size()))) {
+            for (float threshold : new float[] {2.0f, -2.0f}) {
                 Set<Integer> returned = new HashSet<>();
                 var result = searcher.search(ssp, 1, 1, threshold, Float.NEGATIVE_INFINITY, Bits.ALL);
                 while (result.getNodes().length > 0) {
