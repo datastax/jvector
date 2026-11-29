@@ -29,7 +29,6 @@ import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
-import io.github.jbellis.jvector.quantization.KMeansPlusPlusClusterer;
 import io.github.jbellis.jvector.quantization.MutablePQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.quantization.VectorCompressor;
@@ -321,11 +320,13 @@ final class StreamingBuild implements IndexBuildStrategy {
         private final BuildConfig build;
         private final VectorSimilarityFunction similarity;
         private final int refineAfter;
-        /** Held by inserts and exclusively by the refinement; null without one. */
+        /** Held by inserts until the refinement, and exclusively by it; null without one. */
         private final ReentrantReadWriteLock refineLock;
         private volatile MutablePQVectors codes;
         private volatile GraphIndexBuilder builder;
         private volatile long refinePauseNanos = -1;
+        /** Set once the refinement has published its model, after which inserts no longer take the lock. */
+        private volatile boolean refined;
 
         ArrivalIndex(RandomAccessVectorValues vectors, MutablePQVectors codes, GraphIndexBuilder builder,
                      boolean keepMean, BuildConfig build, VectorSimilarityFunction similarity) {
@@ -342,7 +343,7 @@ final class StreamingBuild implements IndexBuildStrategy {
 
         @Override
         public void add(int ordinal) {
-            if (refineLock == null) {
+            if (refineLock == null || refined) {
                 insert(ordinal);
                 return;
             }
@@ -366,14 +367,16 @@ final class StreamingBuild implements IndexBuildStrategy {
         private void refine() {
             var sample = new RemappedRandomAccessVectorValues(source, IntStream.range(0, refineAfter).toArray());
             var pool = GraphBuilderFactory.constructionPool(build);
+            // As PQ training does: all on the construction pool with construction.workers, else the library defaults.
+            var parallel = GraphBuilderFactory.hasCustomWorkers(build) ? pool : ForkJoinPool.commonPool();
             // Timed from the request, so the pause includes waiting for inserts in progress to finish.
             long start = System.nanoTime();
             refineLock.writeLock().lock();
             try {
-                var refined = GraphBuilderFactory.inConstructionPool(build, () -> ((ProductQuantization) codes.getCompressor())
-                        .refine(sample, 1, KMeansPlusPlusClusterer.UNWEIGHTED, pool, ForkJoinPool.commonPool()));
+                var pq = (ProductQuantization) codes.getCompressor();
+                var model = pq.refine(sample, 1, pq.getAnisotropicThreshold(), pool, parallel);
                 // Every ordinal taken so far gets a code from the new model, including any whose insert waits here.
-                var next = new MutablePQVectors(refined);
+                var next = new MutablePQVectors(model);
                 int count = codes.count();
                 pool.submit(() -> IntStream.range(0, count).parallel()
                         .forEach(i -> next.encodeAndSet(i, vectors.get().getVector(i)))).join();
@@ -381,6 +384,7 @@ final class StreamingBuild implements IndexBuildStrategy {
                 var old = builder;
                 builder = GraphIndexBuilder.rescore(old, GraphBuilderFactory.compressedScores(next, similarity, null));
                 old.close();
+                refined = true;
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             } finally {
@@ -402,11 +406,11 @@ final class StreamingBuild implements IndexBuildStrategy {
         @Override
         public String start() {
             if (codes == null) return "exact scores";
-            String refined = refineAfter == 0 ? ""
+            String refinement = refineAfter == 0 ? ""
                     : refinePauseNanos < 0 ? " (not refined: fewer than " + refineAfter + " vectors)"
                     : String.format(Locale.ROOT, " (refined after %d vectors; inserts waited %.2f s)",
                             refineAfter, refinePauseNanos / 1e9);
-            return "an inherited model " + codes.getCompressor() + refined;
+            return "an inherited model " + codes.getCompressor() + refinement;
         }
     }
 }

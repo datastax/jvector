@@ -327,6 +327,14 @@ public class TestGridASHIntegration {
         int[] baselineFound = selfFound(unrefined.graph(), data, 144);
         String found = "refined " + Arrays.toString(refinedFound) + " vs unrefined " + Arrays.toString(baselineFound);
         for (int half = 0; half < 2; half++) assertTrue(found, refinedFound[half] >= baselineFound[half] - 15);
+
+        // The refinement keeps the model's anisotropic threshold.
+        var anisotropic = ProductQuantization.compute(vectors, 4, 32, false, 0.2f);
+        var refinedAnisotropic = StreamingBuild.stream(build, data, new CompressorParameters.PQParameters(4, 32, false, 0.2f),
+                () -> anisotropic, false);
+        var refinedModel = (ProductQuantization) refinedAnisotropic.codes().getCompressor();
+        assertNotSame("the model was refined", anisotropic, refinedModel);
+        assertEquals(0.2f, refinedModel.getAnisotropicThreshold(), 0f);
     }
 
     /** Base vectors among their own 10 nearest results, for ordinals before {@code split} and from it on. */
