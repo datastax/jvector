@@ -770,6 +770,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      * The compressor is retrained on a balanced sample of merged source vectors, then every live
      * node is re-encoded against the new codebook. Requires that {@code sourceCompressed} was
      * supplied to the constructor.
+     *
+     * @throws IllegalArgumentException before any work if the merged compressor cannot be written at the output
+     *         version, such as a PQ with an anisotropic threshold below version 3
      */
     @Experimental
     public void compact(Path graphPath, Path compressedPath) throws FileNotFoundException {
