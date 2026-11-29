@@ -22,6 +22,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A threadsafe mutable BQVectors implementation that grows dynamically as needed.
+ * <p>
+ * {@link #count()} is one more than the highest ordinal stored so far, so while inserts are running, slots below it
+ * can still be {@code null} (unlike {@link MutablePQVectors}, which leaves zero codes there). Call
+ * {@link #write} only after inserts have finished.
  */
 @SuppressWarnings("unused")
 public class MutableBQVectors extends BQVectors implements MutableCompressedVectors<VectorFloat<?>> {

@@ -41,14 +41,16 @@ public abstract class BQVectors implements CompressedVectors {
         // BQ centering data
         bq.write(out, version);
 
-        // compressed vectors
-        out.writeInt(count());
-        if (count() <= 0) {
+        // compressed vectors; read count() once so the header and the codes agree
+        int size = count();
+        var vectors = compressedVectors;
+        out.writeInt(size);
+        if (size <= 0) {
             return;
         }
-        out.writeInt(compressedVectors[0].length);
-        for (int i = 0; i < count(); i++) {
-            var v = compressedVectors[i];
+        out.writeInt(vectors[0].length);
+        for (int i = 0; i < size; i++) {
+            var v = vectors[i];
             for (long l : v) {
                 out.writeLong(l);
             }
