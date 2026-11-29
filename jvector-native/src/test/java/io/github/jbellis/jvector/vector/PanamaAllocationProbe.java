@@ -63,7 +63,7 @@ public final class PanamaAllocationProbe {
         for (String vsf : new String[]{"dot", "euclidean", "cosine"}) {
             for (int size : PQ_SUBSPACE_SIZES) names.add("pq-" + vsf + "-" + size);
             for (int size : PQ_SUBSPACE_SIZES) names.add("pqpair-" + vsf + "-" + size);
-            // Widths that score diversity from decoded rows (8 is above).
+            // Widths that score diversity from decoded rows (4 and 8 are above).
             for (int size : new int[]{6, 12}) names.add("pqpair-" + vsf + "-" + size);
         }
         for (String f : new String[]{"dot", "euclidean", "cosine"}) {

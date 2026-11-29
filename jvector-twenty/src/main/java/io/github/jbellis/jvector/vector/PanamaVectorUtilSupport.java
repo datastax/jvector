@@ -2824,10 +2824,13 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         return minWidth >= 16;
     }
 
-    /** Decodes into dense float arrays only for these widths; the pair kernels cover the rest. */
+    /**
+     * Decodes into dense float arrays only for these widths (also the padded widths of mixed layouts, see
+     * pqCodePairStride); the pair kernels cover the rest.
+     */
     @Override
     public boolean pqDecodeSupported(int width) {
-        return width == 6 || width == 8 || width == 12;
+        return width == 4 || width == 6 || width == 8 || width == 12;
     }
 
     /** Heap floats: this provider compiles for JDK 20, which has no final API for aligned off-heap memory. */
@@ -2872,6 +2875,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     protected static final boolean DECODE_WIDE = FloatVector.SPECIES_PREFERRED.vectorBitSize() >= 256;
 
     private static float pqDecode(float[] cb, int k, int width, int m, byte[] c, int co, float[] out, int o) {
+        if (width == 4) return pqDecode4(cb, k, m, c, co, out, o);
         if (width != 6 && !DECODE_WIDE) return pqDecodeNarrow(cb, k, width, m, c, co, out, o);
         if (width == 8) return pqDecode8(cb, k, m, c, co, out, o);
         if (width == 12) return pqDecode12(cb, k, m, c, co, out, o);
@@ -2880,6 +2884,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
     private static float pqDecodeAndCompare(float[] cb, int k, int width, int m, byte[] c, int co, float[] out, int o, int other,
                                     float[] result) {
+        if (width == 4) return pqDecodeCompare4(cb, k, m, c, co, out, o, other, result);
         if (width != 6 && !DECODE_WIDE) return pqDecodeCompareNarrow(cb, k, width, m, c, co, out, o, other, result);
         if (width == 8) return pqDecodeCompare8(cb, k, m, c, co, out, o, other, result);
         if (width == 12) return pqDecodeCompare12(cb, k, m, c, co, out, o, other, result);
@@ -2990,6 +2995,59 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             n0 = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.FMA, x, n0));
             d0 = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.FMA, u, d0));
             q0 = (FloatVector) DECODE_256.cast(e.lanewise(VectorOperators.FMA, e, q0));
+        }
+        result[0] = n0.lanewise(VectorOperators.ADD, n1).reduceLanes(VectorOperators.ADD);
+        result[1] = q0.lanewise(VectorOperators.ADD, q1).reduceLanes(VectorOperators.ADD);
+        return d0.lanewise(VectorOperators.ADD, d1).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pqDecode4(float[] cb, int k, int m, byte[] c, int co, float[] out, int o) {
+        FloatVector n0 = (FloatVector) DECODE_128.cast(FloatVector.zero(FloatVector.SPECIES_128)), n1 = n0;
+        int i = 0, b = 0;
+        for (; i + 2 <= m; i += 2, b += 2 * k * 4) {
+            FloatVector x = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + Byte.toUnsignedInt(c[co + i]) * 4));
+            x.intoArray(out, o + 4 * i);
+            n0 = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, x, n0));
+            FloatVector y = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + k * 4 + Byte.toUnsignedInt(c[co + i + 1]) * 4));
+            y.intoArray(out, o + 4 * i + 4);
+            n1 = (FloatVector) DECODE_128.cast(y.lanewise(VectorOperators.FMA, y, n1));
+        }
+        if (i < m) {
+            FloatVector x = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + Byte.toUnsignedInt(c[co + i]) * 4));
+            x.intoArray(out, o + 4 * i);
+            n0 = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, x, n0));
+        }
+        return n0.lanewise(VectorOperators.ADD, n1).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pqDecodeCompare4(float[] cb, int k, int m, byte[] c, int co, float[] out, int o, int other,
+                                          float[] result) {
+        FloatVector n0 = (FloatVector) DECODE_128.cast(FloatVector.zero(FloatVector.SPECIES_128)), n1 = n0, d0 = n0, d1 = n0, q0 = n0, q1 = n0;
+        int i = 0, b = 0;
+        for (; i + 2 <= m; i += 2, b += 2 * k * 4) {
+            FloatVector x = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + Byte.toUnsignedInt(c[co + i]) * 4));
+            FloatVector u = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, other + 4 * i));
+            x.intoArray(out, o + 4 * i);
+            FloatVector e = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.SUB, u));
+            n0 = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, x, n0));
+            d0 = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, u, d0));
+            q0 = (FloatVector) DECODE_128.cast(e.lanewise(VectorOperators.FMA, e, q0));
+            FloatVector y = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + k * 4 + Byte.toUnsignedInt(c[co + i + 1]) * 4));
+            FloatVector v = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, other + 4 * i + 4));
+            y.intoArray(out, o + 4 * i + 4);
+            FloatVector f = (FloatVector) DECODE_128.cast(y.lanewise(VectorOperators.SUB, v));
+            n1 = (FloatVector) DECODE_128.cast(y.lanewise(VectorOperators.FMA, y, n1));
+            d1 = (FloatVector) DECODE_128.cast(y.lanewise(VectorOperators.FMA, v, d1));
+            q1 = (FloatVector) DECODE_128.cast(f.lanewise(VectorOperators.FMA, f, q1));
+        }
+        if (i < m) {
+            FloatVector x = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + Byte.toUnsignedInt(c[co + i]) * 4));
+            FloatVector u = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, other + 4 * i));
+            x.intoArray(out, o + 4 * i);
+            FloatVector e = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.SUB, u));
+            n0 = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, x, n0));
+            d0 = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, u, d0));
+            q0 = (FloatVector) DECODE_128.cast(e.lanewise(VectorOperators.FMA, e, q0));
         }
         result[0] = n0.lanewise(VectorOperators.ADD, n1).reduceLanes(VectorOperators.ADD);
         result[1] = q0.lanewise(VectorOperators.ADD, q1).reduceLanes(VectorOperators.ADD);

@@ -36,7 +36,8 @@ import static org.junit.Assert.assertNotNull;
 
 /**
  * Diversity scores from decoded PQ vectors (PQDiversityDecoder) match the pair kernel's for every similarity, at the
- * subspace widths the providers decode, for immutable and mutable vectors of a model with a non-zero global centroid.
+ * subspace widths the providers decode and for mixed and odd widths they pad to those, for immutable and mutable vectors
+ * of a model with a non-zero global centroid.
  */
 @ThreadLeakScope(ThreadLeakScope.Scope.NONE)
 public class TestPQDiversityDecoding extends RandomizedTest {
@@ -45,9 +46,11 @@ public class TestPQDiversityDecoding extends RandomizedTest {
 
     @Test
     public void testScoresMatchPairKernel() {
-        for (int width : new int[] {6, 8, 12}) {
-            var random = new Random(width);
-            int dimension = SUBSPACES * width;
+        // {dimension, decoded width}: uniform widths, then mixed (8/7, 4/3) and odd (3, 7) widths padded to 8 or 4.
+        int[][] cases = {{64, 4}, {96, 6}, {128, 8}, {192, 12}, {123, 8}, {59, 4}, {48, 4}, {112, 8}};
+        for (int[] testCase : cases) {
+            int dimension = testCase[0], width = testCase[1];
+            var random = new Random(dimension);
             List<VectorFloat<?>> vectors = randomVectors(random, dimension);
             var ravv = new ListRandomAccessVectorValues(vectors, dimension);
             var pq = ProductQuantization.compute(ravv, SUBSPACES, 256, true);
@@ -56,7 +59,10 @@ public class TestPQDiversityDecoding extends RandomizedTest {
             for (PQVectors pqv : new PQVectors[] {pq.encodeAll(ravv, ForkJoinPool.commonPool()), mutable}) {
                 for (var vsf : VectorSimilarityFunction.values()) {
                     if (VectorUtil.pqDecodeSupported(width)) {
-                        assertNotNull("width " + width + " should decode", PQDiversityDecoder.create(pqv, vsf));
+                        var layout = pq.codebookLayout();
+                        assertEquals("dimension " + dimension + " layout width", width, layout.minWidth);
+                        assertEquals("dimension " + dimension + " layout width", width, layout.maxWidth);
+                        assertNotNull("dimension " + dimension + " should decode", PQDiversityDecoder.create(pqv, vsf));
                     }
                     for (int prune = 0; prune < 100; prune++) {
                         pqv.beginDiversityPrune();
@@ -66,7 +72,7 @@ public class TestPQDiversityDecoding extends RandomizedTest {
                             int candidate = random.nextInt(VECTORS);
                             var scores = pqv.diversityFunctionFor(candidate, vsf);
                             for (int neighbor : neighbors) {
-                                assertEquals("width " + width + " " + vsf + " " + candidate + "/" + neighbor,
+                                assertEquals("dimension " + dimension + " " + vsf + " " + candidate + "/" + neighbor,
                                              pairScore(pqv, vsf, candidate, neighbor), scores.similarityTo(neighbor), 1e-5f);
                             }
                         }

@@ -37,7 +37,7 @@ class Panama22DecodeTest {
         var segment = new Panama22VectorUtilSupport();
         var random = new Random(22);
         int k = 256;
-        for (int width : new int[] {6, 8, 12}) {
+        for (int width : new int[] {4, 6, 8, 12}) {
             for (int subspaces : new int[] {1, 7, 16, 33}) {
                 var codebooks = new ArrayVectorFloat(k * width * subspaces);
                 for (int i = 0; i < codebooks.length(); i++) codebooks.set(i, (float) random.nextGaussian());

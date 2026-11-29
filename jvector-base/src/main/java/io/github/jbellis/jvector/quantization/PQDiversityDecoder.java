@@ -67,8 +67,9 @@ final class PQDiversityDecoder {
     static PQDiversityDecoder create(PQVectors vectors, VectorSimilarityFunction similarity) {
         var layout = vectors.pq.codebookLayout();
         int width = layout.minWidth;
-        // Only uniform, unpadded layouts: subspace m's centroids start at clusterCount * width * m.
-        if (width != layout.maxWidth || layout.dimBase.length == 0 || !VectorUtil.pqDecodeSupported(width)) return null;
+        // Only layouts of one width: subspace m's centroid c starts at (clusterCount * m + c) * width. A layout padded
+        // for mixed widths has the padded width, and its zeros add nothing to norms, dot products or distances.
+        if (width != layout.maxWidth || !VectorUtil.pqDecodeSupported(width)) return null;
         return new PQDiversityDecoder(vectors, similarity, width);
     }
 
