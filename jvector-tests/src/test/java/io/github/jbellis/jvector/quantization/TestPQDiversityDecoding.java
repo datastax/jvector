@@ -152,6 +152,33 @@ public class TestPQDiversityDecoding extends RandomizedTest {
         assertTrue("expected an AssertionError, got " + thrown.get(), thrown.get() instanceof AssertionError);
     }
 
+    /** Prunes of different row layouts taking turns on one thread share the thread's rows, padding included. */
+    @Test
+    public void testLayoutsTakeTurns() {
+        var random = new Random(5);
+        var sets = new ArrayList<PQVectors>();
+        // 8, 6 and 12 floats per subspace: rows of 128, 128 (96 decoded, 32 padding) and 192 floats.
+        for (int dimension : new int[] {SUBSPACES * 8, SUBSPACES * 6, SUBSPACES * 12}) {
+            List<VectorFloat<?>> vectors = randomVectors(random, dimension);
+            var ravv = new ListRandomAccessVectorValues(vectors, dimension);
+            sets.add(ProductQuantization.compute(ravv, SUBSPACES, 256, true).encodeAll(ravv, ForkJoinPool.commonPool()));
+        }
+        for (var vsf : VectorSimilarityFunction.values()) {
+            for (int prune = 0; prune < 60; prune++) {
+                var pqv = sets.get(random.nextInt(sets.size()));
+                pqv.beginDiversityPrune();
+                for (int c = 0; c < 4; c++) {
+                    int candidate = random.nextInt(VECTORS);
+                    var scores = pqv.diversityFunctionFor(candidate, vsf);
+                    for (int n = 0; n < 12; n++) {
+                        int neighbor = random.nextInt(VECTORS);
+                        assertEquals(vsf + " prune " + prune, pairScore(pqv, vsf, candidate, neighbor), scores.similarityTo(neighbor), 1e-5f);
+                    }
+                }
+            }
+        }
+    }
+
     private static List<VectorFloat<?>> randomVectors(Random random, int dimension) {
         List<VectorFloat<?>> vectors = new ArrayList<>();
         for (int i = 0; i < VECTORS; i++) {

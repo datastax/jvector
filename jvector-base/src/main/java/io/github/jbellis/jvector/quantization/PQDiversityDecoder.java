@@ -24,6 +24,8 @@ import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.lang.ref.WeakReference;
 import java.util.Arrays;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -35,13 +37,16 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 final class PQDiversityDecoder {
     // A thread runs one prune at a time, so all decoders on a thread share one scratch: memory stays at the threads'
-    // largest prunes, however many indexes are building.
-    private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
+    // largest prunes, however many indexes are building. The thread holds it weakly and each decoder it pruned for
+    // holds it strongly (see restart), so a thread's rows live as long as a build that uses them and no longer.
+    private static final ThreadLocal<WeakReference<Scratch>> SCRATCH = new ThreadLocal<>();
     private static final int MAX_ROWS = 256;
     // Identifies the decoder a scratch's rows belong to, without the scratch keeping the decoder (and its vectors) alive.
     private static final AtomicLong IDS = new AtomicLong();
 
     private final long id = IDS.incrementAndGet();
+    // The scratches of the threads that pruned for this decoder, kept while it (and so its build) is reachable.
+    private final Set<Scratch> scratches = ConcurrentHashMap.newKeySet();
     // How a thread's reusable score function reaches this decoder without keeping it (and its vectors) alive.
     private final WeakReference<PQDiversityDecoder> self = new WeakReference<>(this);
     private static final long SHALLOW_BYTES = RamUsageEstimator.shallowSizeOfInstance(PQDiversityDecoder.class);
@@ -83,7 +88,13 @@ final class PQDiversityDecoder {
 
     /** Forgets the decoded vectors, so a prune never reads a code that changed after an earlier one decoded it. */
     void reset() {
-        SCRATCH.get().reset(id, rowLength, subspaces * width);
+        restart(scratch());
+    }
+
+    /** Starts the scratch over for this decoder, keeping it for as long as this decoder lives. */
+    private void restart(Scratch scratch) {
+        if (scratch.owner != id) scratches.add(scratch);
+        scratch.reset(id, rowLength, subspaces * width);
     }
 
     /**
@@ -91,17 +102,25 @@ final class PQDiversityDecoder {
      * It is valid until the thread's next call, which repoints it.
      */
     ScoreFunction.ApproximateScoreFunction scoreFunctionFor(int candidate) {
-        var function = SCRATCH.get().function;
+        var function = scratch().function;
         function.decoder = self;
         function.candidate = candidate;
         return function;
+    }
+
+    /** This thread's scratch, created again once no build holds it. */
+    private static Scratch scratch() {
+        var ref = SCRATCH.get();
+        Scratch scratch = ref == null ? null : ref.get();
+        if (scratch == null) SCRATCH.set(new WeakReference<>(scratch = new Scratch()));
+        return scratch;
     }
 
     private float similarity(Scratch scratch, int candidate, int other) {
         assert scratch.thread == Thread.currentThread() : "a diversity score function is used only on the thread that created it";
         // Rows belong to one decoder: score functions from different decoders may be used in turn on one thread. Callers
         // that never mark prunes also start over here once the rows would outgrow MAX_ROWS (a comparison adds up to two).
-        if (scratch.owner != id || scratch.rowCount + 2 > MAX_ROWS) scratch.reset(id, rowLength, subspaces * width);
+        if (scratch.owner != id || scratch.rowCount + 2 > MAX_ROWS) restart(scratch);
         scratch.reserve(2);
         int o = row(scratch, other);
         int c = scratch.find(candidate);
@@ -158,8 +177,10 @@ final class PQDiversityDecoder {
         final RowScore function = new RowScore(this);
         final float[] compared = new float[2];
         long owner;
-        int rowLength, decodedLength, rowCount, capacity;
-        Object rows; // the provider's decode scratch (VectorUtil.pqDecodeScratch), capacity rows of rowLength floats
+        int rowLength, decodedLength, rowCount, capacity, floats;
+        Object rows; // the provider's decode scratch (VectorUtil.pqDecodeScratch): floats floats, capacity rows of rowLength
+        // Set when the rows' memory was last filled under another layout: new rows then clear their own padding.
+        boolean reused;
         float[] inverseNorms = new float[0];
         // Power-of-two length; a slot is in use only while its stamp equals the current prune.
         int[] slotNodes = new int[2], slotRows = new int[2], slotPrunes = new int[2];
@@ -167,12 +188,13 @@ final class PQDiversityDecoder {
 
         void reset(long owner, int rowLength, int decodedLength) {
             this.owner = owner;
-            // Fresh (zeroed) rows when the layout changes, so the padding after each decoded vector stays zero.
             if (rowLength != this.rowLength || decodedLength != this.decodedLength) {
+                // A thread that takes turns between builds of different layouts keeps one block of memory: the new
+                // layout fits what rows it can, and each row it adds clears its padding (see add).
                 this.rowLength = rowLength;
                 this.decodedLength = decodedLength;
-                capacity = 0;
-                rows = null;
+                capacity = rows == null ? 0 : Math.min(floats / rowLength, inverseNorms.length);
+                reused = rows != null;
             }
             rowCount = 0;
             if (prune == Integer.MAX_VALUE) {
@@ -191,7 +213,9 @@ final class PQDiversityDecoder {
             if (rowCount + n <= capacity) return;
             // The next power of two that fits, so prunes within MAX_ROWS never hold more than MAX_ROWS rows.
             int grown = Math.max(64, Integer.highestOneBit(rowCount + n - 1) << 1);
-            rows = VectorUtil.pqDecodeScratch(grown * rowLength);
+            floats = grown * rowLength;
+            rows = VectorUtil.pqDecodeScratch(floats);
+            reused = false;
             inverseNorms = new float[grown];
             slotNodes = new int[2 * grown];
             slotRows = new int[2 * grown];
@@ -216,6 +240,8 @@ final class PQDiversityDecoder {
             slotNodes[i] = node;
             slotRows[i] = rowCount;
             slotPrunes[i] = prune;
+            // Memory filled under another layout may hold values where this row has padding, which must be zero.
+            if (reused) VectorUtil.pqScratchClear(rows, rowCount * rowLength + decodedLength, rowLength - decodedLength);
             return rowCount++;
         }
 

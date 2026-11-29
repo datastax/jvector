@@ -333,6 +333,11 @@ public final class VectorUtil {
     return impl.pqScratchDot(scratch, offset1, offset2, length);
   }
 
+  /** See {@link VectorUtilSupport#pqScratchClear}. */
+  public static void pqScratchClear(Object scratch, int offset, int length) {
+    impl.pqScratchClear(scratch, offset, length);
+  }
+
   /** See {@link VectorUtilSupport#pqScratchSquareDistance}: {@code length} is a multiple of 64 floats. */
   public static float pqScratchSquareDistance(Object scratch, int offset1, int offset2, int length) {
     return impl.pqScratchSquareDistance(scratch, offset1, offset2, length);

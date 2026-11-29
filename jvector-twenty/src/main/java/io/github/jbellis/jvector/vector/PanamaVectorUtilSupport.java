@@ -35,6 +35,7 @@ import java.nio.ByteOrder;
 import java.util.Objects;
 import jdk.incubator.vector.VectorShape;
 
+import java.util.Arrays;
 import java.util.List;
 
 class PanamaVectorUtilSupport implements VectorUtilSupport {
@@ -2859,6 +2860,11 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     public float pqScratchDot(Object scratch, int offset1, int offset2, int length) {
         var rows = (ArrayVectorFloat) scratch;
         return dotProduct(rows, offset1, rows, offset2, length);
+    }
+
+    @Override
+    public void pqScratchClear(Object scratch, int offset, int length) {
+        Arrays.fill(((ArrayVectorFloat) scratch).array(), offset, offset + length, 0f);
     }
 
     @Override

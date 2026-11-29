@@ -548,6 +548,11 @@ public interface VectorUtilSupport {
     throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
   }
 
+  /** Sets {@code length} floats of {@link #pqDecodeScratch} scratch, from {@code offset}, to zero. */
+  default void pqScratchClear(Object scratch, int offset, int length) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
   /**
    * The squared distance between two decoded vectors in {@link #pqDecodeScratch} scratch; {@code length} is a
    * multiple of 64 floats (rows are padded with zeros to one).

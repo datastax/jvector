@@ -88,6 +88,12 @@ class Panama22VectorUtilSupport extends PanamaVectorUtilSupport {
     }
 
     @Override
+    public void pqScratchClear(Object scratch, int offset, int length) {
+        var s = (MemorySegment) scratch;
+        for (long b = 4L * offset, end = b + 4L * length; b < end; b += 4) s.set(ValueLayout.JAVA_FLOAT, b, 0f);
+    }
+
+    @Override
     public float pqScratchSquareDistance(Object scratch, int offset1, int offset2, int length) {
         assert (length & 63) == 0 : length;
         return rowSquareDistance((MemorySegment) scratch, 4L * offset1, 4L * offset2, length);
