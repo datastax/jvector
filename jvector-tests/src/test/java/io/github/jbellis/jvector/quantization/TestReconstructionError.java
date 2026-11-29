@@ -121,9 +121,9 @@ public class TestReconstructionError extends RandomizedTest {
                 double expected = reference[0] / dimensions;
                 // Two rounding sources separate the provider's result from the reference: summing at most
                 // `dimensions` positive float terms (relative error below dimensions * ulp(1)), and decoded
-                // values that providers may round a couple of ulps differently. Each residual is a small
-                // difference of two much larger numbers, so a decoded value off by e changes its squared
-                // term by about 2 * |residual| * e; reference[1] sums that bound over all dimensions.
+                // values that providers may round differently (bounded by NVQReferenceDecoder.decodeSlack8bit).
+                // Each residual is a small difference of two much larger numbers, so a decoded value off by e
+                // changes its squared term by about 2 * |residual| * e; reference[1] sums that over all dimensions.
                 double tolerance = dimensions * Math.ulp(1f) * expected + reference[1] / dimensions;
                 assertEquals(expected, nvq.reconstructionError(vector), tolerance);
                 assertEquals(expected, errors[i], tolerance);
@@ -133,8 +133,8 @@ public class TestReconstructionError extends RandomizedTest {
 
     /**
      * Encodes the vector, decodes every code with the scalar reference and returns the squared distance to
-     * the mean-centered vector that NVQ encodes, followed by the change in that distance that a two-ulp
-     * difference in each decoded value can cause. Comparing in the centered space keeps the float rounding
+     * the mean-centered vector that NVQ encodes, followed by the change in that distance that legitimate
+     * rounding differences in the decoded values can cause. Comparing in the centered space keeps the float rounding
      * of the centering, which is larger than these small errors, out of the check.
      */
     private static double[] decodedSquaredError(NVQuantization nvq, VectorFloat<?> vector) {
@@ -150,7 +150,7 @@ public class TestReconstructionError extends RandomizedTest {
                 float centered = vector.get(offset + d) - nvq.globalMean.get(offset + d);
                 double diff = (double) decoded - centered;
                 sum += diff * diff;
-                decodeSlack += 2 * Math.abs(diff) * 2 * Math.ulp(decoded);
+                decodeSlack += 2 * Math.abs(diff) * NVQReferenceDecoder.decodeSlack8bit(code, sv.growthRate, sv.midpoint, sv.minValue, sv.maxValue);
             }
         }
         return new double[] {sum, decodeSlack};
