@@ -388,6 +388,14 @@ public abstract class PQVectors implements CompressedVectors {
         return decoder;
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * For graph construction, which calls it through {@code GraphIndexBuilder} and {@code BuildScoreProvider}: the
+     * returned function may reuse vectors decoded earlier in the same diversity prune (see {@link #beginDiversityPrune}).
+     * Use it only on the thread that created it, within the current prune, and don't change codes ({@code encodeAndSet},
+     * {@code setZero}) during the prune.
+     */
     @Override
     public ScoreFunction.ApproximateScoreFunction diversityFunctionFor(int node1, VectorSimilarityFunction similarityFunction) {
         // A build makes one of these per candidate for a few comparisons, so it does no setup: each comparison

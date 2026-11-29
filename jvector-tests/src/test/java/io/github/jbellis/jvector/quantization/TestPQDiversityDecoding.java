@@ -30,9 +30,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 
 /**
  * Diversity scores from decoded PQ vectors (PQDiversityDecoder) match the pair kernel's for every similarity, at the
@@ -119,6 +122,35 @@ public class TestPQDiversityDecoding extends RandomizedTest {
         pqv.encodeAndSet(1, vectors.get(2));
         pqv.beginDiversityPrune();
         assertEquals(pairScore(pqv, vsf, 0, 1), pqv.diversityFunctionFor(0, vsf).similarityTo(1), 1e-5f);
+    }
+
+    /** With assertions on, a decoded-row score function used on a thread other than its creator's fails fast. */
+    @Test
+    public void testScoreFunctionStaysOnItsThread() throws Exception {
+        boolean assertions = false;
+        assert assertions = true;
+        assumeTrue("needs -ea", assertions);
+        int dimension = SUBSPACES * 8;
+        List<VectorFloat<?>> vectors = randomVectors(new Random(3), dimension);
+        var ravv = new ListRandomAccessVectorValues(vectors, dimension);
+        var pq = ProductQuantization.compute(ravv, SUBSPACES, 256, true);
+        PQVectors pqv = pq.encodeAll(ravv, ForkJoinPool.commonPool());
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        assumeTrue("needs decode-once at width 8", VectorUtil.pqDecodeSupported(8));
+        pqv.beginDiversityPrune();
+        var scores = pqv.diversityFunctionFor(0, vsf);
+        scores.similarityTo(1);
+        var thrown = new AtomicReference<Throwable>();
+        var other = new Thread(() -> {
+            try {
+                scores.similarityTo(2);
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        });
+        other.start();
+        other.join();
+        assertTrue("expected an AssertionError, got " + thrown.get(), thrown.get() instanceof AssertionError);
     }
 
     private static List<VectorFloat<?>> randomVectors(Random random, int dimension) {

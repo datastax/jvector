@@ -122,8 +122,8 @@ public interface BuildScoreProvider {
     }
 
     /**
-     * Called at the start of each diversity prune, before its {@link #diversityScoreFunctionFor} calls. Providers that
-     * keep per-prune state reset it here.
+     * Called on the pruning thread at the start of each diversity prune, before its {@link #diversityScoreFunctionFor}
+     * calls. Providers that keep per-prune state reset it here, and a provider that wraps another must pass it on.
      */
     default void beginDiversityPrune() {
     }

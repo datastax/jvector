@@ -89,6 +89,7 @@ final class PQDiversityDecoder {
     }
 
     private float similarity(Scratch scratch, int candidate, int other) {
+        assert scratch.thread == Thread.currentThread() : "a diversity score function is used only on the thread that created it";
         // Rows belong to one decoder: score functions from different decoders may be used in turn on one thread. Callers
         // that never mark prunes also start over here once the rows would outgrow MAX_ROWS (a comparison adds up to two).
         if (scratch.owner != id || scratch.rowCount + 2 > MAX_ROWS) scratch.reset(id, rowLength, subspaces * width);
@@ -128,6 +129,7 @@ final class PQDiversityDecoder {
 
     /** One thread's decoded rows, and an open-addressing map from node to row valid only for the current prune. */
     private static final class Scratch {
+        final Thread thread = Thread.currentThread(); // ThreadLocal creates each scratch on the thread that owns it
         final float[] compared = new float[2];
         long owner;
         int rowLength, decodedLength, rowCount, capacity;
