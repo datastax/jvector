@@ -272,7 +272,7 @@ public class GraphSearcher implements Closeable {
      *                        and included in the final results.  (Potentially leaving fewer than topK entries
      *                        in the results.)  Other candidates will be discarded, but will be potentially
      *                        resurfaced if `resume` is called.  This is intended for use when combining results
-     *                        from multiple indexes.
+     *                        from multiple indexes. Float.NEGATIVE_INFINITY reranks every candidate.
      * @param acceptOrds      a Bits instance indicating which nodes are acceptable results.
      *                        If {@link Bits#ALL}, all nodes are acceptable.
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
@@ -309,8 +309,9 @@ public class GraphSearcher implements Closeable {
      *
      * @param scoreProvider   provides functions to return the similarity of a given node to the query vector
      * @param entry           the entry point to the graph. Assumed to be not null.
-     * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will continue until at least
-     *                        `topK` results have been found, or until the entire graph has been searched.
+     * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will
+     *                        continue until at least `topK` results have been found, or until the entire graph has
+     *                        been searched.
      * @param rerankK         the number of (approximately-scored) results to rerank before returning the best `topK`.
      * @param threshold       the minimum similarity to accept; Float.NEGATIVE_INFINITY accepts every node. 0 does too
      *                        for EUCLIDEAN and COSINE, whose exact scores are in [0, 1], but not for DOT_PRODUCT on
@@ -352,8 +353,9 @@ public class GraphSearcher implements Closeable {
 
     /**
      * @param scoreProvider   provides functions to return the similarity of a given node to the query vector
-     * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will continue until at least
-     *                        `topK` results have been found, or until the entire graph has been searched.
+     * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will
+     *                        continue until at least `topK` results have been found, or until the entire graph has
+     *                        been searched.
      * @param threshold       the minimum similarity to accept; Float.NEGATIVE_INFINITY accepts every node. 0 does too
      *                        for EUCLIDEAN and COSINE, whose exact scores are in [0, 1], but not for DOT_PRODUCT on
      *                        vectors that are not unit length, whose scores are unbounded. May be used with a large
@@ -378,8 +380,9 @@ public class GraphSearcher implements Closeable {
 
     /**
      * @param scoreProvider   provides functions to return the similarity of a given node to the query vector
-     * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will continue until at least
-     *                        `topK` results have been found, or until the entire graph has been searched.
+     * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will
+     *                        continue until at least `topK` results have been found, or until the entire graph has
+     *                        been searched.
      * @param acceptOrds      a Bits instance indicating which nodes are acceptable results.
      *                        If {@link Bits#ALL}, all nodes are acceptable.
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes

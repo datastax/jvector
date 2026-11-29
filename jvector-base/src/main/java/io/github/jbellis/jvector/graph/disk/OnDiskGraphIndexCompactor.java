@@ -1923,7 +1923,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             // searches below: DOT_PRODUCT scores of non-unit vectors can be negative, and a 0.0f floor would
             // drop every candidate of a node that is dissimilar to everything else.
             SearchResult results = scratch.gs[sourceIdx].search(
-                    ssp, params.searchTopK, params.searchTopK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, indexAlive
+                    ssp, params.searchTopK, params.searchTopK,
+                    Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, indexAlive
             );
             for (var r : results.getNodes()) {
                 scratch.candSrc[candSize] = sourceIdx;
