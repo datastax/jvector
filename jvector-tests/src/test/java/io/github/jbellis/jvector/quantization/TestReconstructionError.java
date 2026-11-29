@@ -117,10 +117,14 @@ public class TestReconstructionError extends RandomizedTest {
             double[] errors = nvq.reconstructionErrors(ravvTest);
             for (int i = 0; i < ravvTest.size(); i++) {
                 var vector = ravvTest.getVector(i);
-                double expected = decodedSquaredError(nvq, vector) / dimensions;
-                // reconstructionError sums at most `dimensions` positive float terms, so its relative
-                // rounding error stays below dimensions * ulp(1)
-                double tolerance = dimensions * Math.ulp(1f) * expected;
+                double[] reference = decodedSquaredError(nvq, vector);
+                double expected = reference[0] / dimensions;
+                // Two rounding sources separate the provider's result from the reference: summing at most
+                // `dimensions` positive float terms (relative error below dimensions * ulp(1)), and decoded
+                // values that providers may round a couple of ulps differently. Each residual is a small
+                // difference of two much larger numbers, so a decoded value off by e changes its squared
+                // term by about 2 * |residual| * e; reference[1] sums that bound over all dimensions.
+                double tolerance = dimensions * Math.ulp(1f) * expected + reference[1] / dimensions;
                 assertEquals(expected, nvq.reconstructionError(vector), tolerance);
                 assertEquals(expected, errors[i], tolerance);
             }
@@ -129,12 +133,14 @@ public class TestReconstructionError extends RandomizedTest {
 
     /**
      * Encodes the vector, decodes every code with the scalar reference and returns the squared distance to
-     * the mean-centered vector that NVQ encodes. Comparing in that space keeps the float rounding of the
-     * centering, which is larger than these small errors, out of the check.
+     * the mean-centered vector that NVQ encodes, followed by the change in that distance that a two-ulp
+     * difference in each decoded value can cause. Comparing in the centered space keeps the float rounding
+     * of the centering, which is larger than these small errors, out of the check.
      */
-    private static double decodedSquaredError(NVQuantization nvq, VectorFloat<?> vector) {
+    private static double[] decodedSquaredError(NVQuantization nvq, VectorFloat<?> vector) {
         var encoded = nvq.encode(vector);
         double sum = 0;
+        double decodeSlack = 0;
         for (int s = 0; s < encoded.subVectors.length; s++) {
             var sv = encoded.subVectors[s];
             int offset = nvq.subvectorSizesAndOffsets[s][1];
@@ -144,9 +150,10 @@ public class TestReconstructionError extends RandomizedTest {
                 float centered = vector.get(offset + d) - nvq.globalMean.get(offset + d);
                 double diff = (double) decoded - centered;
                 sum += diff * diff;
+                decodeSlack += 2 * Math.abs(diff) * 2 * Math.ulp(decoded);
             }
         }
-        return sum;
+        return new double[] {sum, decodeSlack};
     }
 
     void compareErrors(VectorCompressor<?> compressor, RandomAccessVectorValues sample1, RandomAccessVectorValues sample2, double toleranceAvg, double toleranceVar) {
