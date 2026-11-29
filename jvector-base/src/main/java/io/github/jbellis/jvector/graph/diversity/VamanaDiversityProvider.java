@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.graph.diversity;
 
+import io.github.jbellis.jvector.annotations.VisibleForTesting;
 import io.github.jbellis.jvector.graph.NodeArray;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
@@ -79,12 +80,12 @@ public class VamanaDiversityProvider implements DiversityProvider {
     }
 
     /**
-     * The similarity to an already-selected neighbor above which a candidate scoring {@code score} against the
-     * base node is pruned. Alpha above 1 always loosens the test: a non-negative score is multiplied by alpha, and a
-     * negative one, which DOT_PRODUCT gives for vectors that are not unit length, is divided by it. This is
-     * RobustPrune with distance 1 / score for positive scores and -score for negative ones. For a score of at least
-     * 0 (including -0.0) the result is exactly {@code score * alpha}, as before; a NaN score gives NaN.
+     * The similarity to a selected neighbor above which a candidate scoring {@code score} is pruned. Alpha above 1
+     * always loosens the test: a score of at least 0 is multiplied by alpha, as before, and a negative one is divided
+     * by it. When the score and that similarity have the same sign this is RobustPrune; with mixed signs the
+     * candidate is pruned, at every alpha, only if its score is the negative one. Public so the compactor can share it.
      */
+    @VisibleForTesting
     public static float diversityThreshold(float score, float alpha) {
         return score >= 0 ? score * alpha : score / alpha;
     }
