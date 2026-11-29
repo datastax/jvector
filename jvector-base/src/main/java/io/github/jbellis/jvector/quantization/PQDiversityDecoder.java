@@ -22,6 +22,7 @@ import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
+import java.lang.ref.WeakReference;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -41,6 +42,8 @@ final class PQDiversityDecoder {
     private static final AtomicLong IDS = new AtomicLong();
 
     private final long id = IDS.incrementAndGet();
+    // How a thread's reusable score function reaches this decoder without keeping it (and its vectors) alive.
+    private final WeakReference<PQDiversityDecoder> self = new WeakReference<>(this);
     private static final long SHALLOW_BYTES = RamUsageEstimator.shallowSizeOfInstance(PQDiversityDecoder.class);
 
     private final PQVectors vectors;
@@ -83,9 +86,15 @@ final class PQDiversityDecoder {
         SCRATCH.get().reset(id, rowLength, subspaces * width);
     }
 
+    /**
+     * The thread's one score function, pointed at this candidate: a prune makes one per candidate, so none is allocated.
+     * It is valid until the thread's next call, which repoints it.
+     */
     ScoreFunction.ApproximateScoreFunction scoreFunctionFor(int candidate) {
-        var scratch = SCRATCH.get();
-        return other -> similarity(scratch, candidate, other);
+        var function = SCRATCH.get().function;
+        function.decoder = self;
+        function.candidate = candidate;
+        return function;
     }
 
     private float similarity(Scratch scratch, int candidate, int other) {
@@ -128,8 +137,25 @@ final class PQDiversityDecoder {
     }
 
     /** One thread's decoded rows, and an open-addressing map from node to row valid only for the current prune. */
+    /** A thread's reusable score function (see scoreFunctionFor). */
+    private static final class RowScore implements ScoreFunction.ApproximateScoreFunction {
+        final Scratch scratch;
+        WeakReference<PQDiversityDecoder> decoder;
+        int candidate;
+
+        RowScore(Scratch scratch) {
+            this.scratch = scratch;
+        }
+
+        @Override
+        public float similarityTo(int other) {
+            return decoder.get().similarity(scratch, candidate, other);
+        }
+    }
+
     private static final class Scratch {
         final Thread thread = Thread.currentThread(); // ThreadLocal creates each scratch on the thread that owns it
+        final RowScore function = new RowScore(this);
         final float[] compared = new float[2];
         long owner;
         int rowLength, decodedLength, rowCount, capacity;

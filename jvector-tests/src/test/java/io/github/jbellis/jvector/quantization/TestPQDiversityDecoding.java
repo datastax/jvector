@@ -98,11 +98,10 @@ public class TestPQDiversityDecoding extends RandomizedTest {
         for (int i = 0; i < VECTORS; i++) second.encodeAndSet(i, vectors.get((i + 1) % VECTORS));
         for (var vsf : VectorSimilarityFunction.values()) {
             first.beginDiversityPrune();
-            var a = first.diversityFunctionFor(3, vsf);
-            var b = second.diversityFunctionFor(3, vsf);
+            // A thread's score function is valid until its next one, so each comparison takes its own.
             for (int i = 0; i < VECTORS; i++) {
-                assertEquals(vsf + " first " + i, pairScore(first, vsf, 3, i), a.similarityTo(i), 1e-5f);
-                assertEquals(vsf + " second " + i, pairScore(second, vsf, 3, i), b.similarityTo(i), 1e-5f);
+                assertEquals(vsf + " first " + i, pairScore(first, vsf, 3, i), first.diversityFunctionFor(3, vsf).similarityTo(i), 1e-5f);
+                assertEquals(vsf + " second " + i, pairScore(second, vsf, 3, i), second.diversityFunctionFor(3, vsf).similarityTo(i), 1e-5f);
             }
         }
     }
