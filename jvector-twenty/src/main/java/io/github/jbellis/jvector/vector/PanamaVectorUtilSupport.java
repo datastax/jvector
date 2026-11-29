@@ -2868,8 +2868,11 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     // Every vector value states its exact class, so the stores into the output array keep their intrinsic in every JVM.
     // The fused decode-and-compare bodies are bulk kernels; the decode-only ones are smaller (see PanamaNoBoxingTest).
     private static final Class<?> DECODE_256 = FloatVector.SPECIES_256.vectorType(), DECODE_128 = FloatVector.SPECIES_128.vectorType();
+    // 128-bit hardware (such as NEON) cannot keep 256-bit vectors in registers, so it decodes 8 and 12 floats in 4-float parts.
+    protected static final boolean DECODE_WIDE = FloatVector.SPECIES_PREFERRED.vectorBitSize() >= 256;
 
     private static float pqDecode(float[] cb, int k, int width, int m, byte[] c, int co, float[] out, int o) {
+        if (width != 6 && !DECODE_WIDE) return pqDecodeNarrow(cb, k, width, m, c, co, out, o);
         if (width == 8) return pqDecode8(cb, k, m, c, co, out, o);
         if (width == 12) return pqDecode12(cb, k, m, c, co, out, o);
         return pqDecode6(cb, k, m, c, co, out, o);
@@ -2877,9 +2880,67 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
     private static float pqDecodeAndCompare(float[] cb, int k, int width, int m, byte[] c, int co, float[] out, int o, int other,
                                     float[] result) {
+        if (width != 6 && !DECODE_WIDE) return pqDecodeCompareNarrow(cb, k, width, m, c, co, out, o, other, result);
         if (width == 8) return pqDecodeCompare8(cb, k, m, c, co, out, o, other, result);
         if (width == 12) return pqDecodeCompare12(cb, k, m, c, co, out, o, other, result);
         return pqDecodeCompare6(cb, k, m, c, co, out, o, other, result);
+    }
+
+    /** 8 or 12 floats per subspace in 128-bit parts: two per centroid, plus a third for 12. */
+    private static float pqDecodeNarrow(float[] cb, int k, int w, int m, byte[] c, int co, float[] out, int o) {
+        FloatVector n0 = (FloatVector) DECODE_128.cast(FloatVector.zero(FloatVector.SPECIES_128)), n1 = n0, n2 = n0;
+        boolean third = w == 12;
+        for (int i = 0, b = 0; i < m; i++, b += k * w) {
+            int src = b + Byte.toUnsignedInt(c[co + i]) * w, d = o + w * i;
+            FloatVector x0 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src));
+            FloatVector x1 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src + 4));
+            x0.intoArray(out, d);
+            x1.intoArray(out, d + 4);
+            n0 = (FloatVector) DECODE_128.cast(x0.lanewise(VectorOperators.FMA, x0, n0));
+            n1 = (FloatVector) DECODE_128.cast(x1.lanewise(VectorOperators.FMA, x1, n1));
+            if (third) {
+                FloatVector x2 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src + 8));
+                x2.intoArray(out, d + 8);
+                n2 = (FloatVector) DECODE_128.cast(x2.lanewise(VectorOperators.FMA, x2, n2));
+            }
+        }
+        return n0.lanewise(VectorOperators.ADD, n1).lanewise(VectorOperators.ADD, n2).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pqDecodeCompareNarrow(float[] cb, int k, int w, int m, byte[] c, int co, float[] out, int o, int other,
+                                               float[] result) {
+        FloatVector n0 = (FloatVector) DECODE_128.cast(FloatVector.zero(FloatVector.SPECIES_128)), n1 = n0, n2 = n0;
+        FloatVector d0 = n0, d1 = n0, d2 = n0, q0 = n0, q1 = n0, q2 = n0;
+        boolean third = w == 12;
+        for (int i = 0, b = 0; i < m; i++, b += k * w) {
+            int src = b + Byte.toUnsignedInt(c[co + i]) * w, d = o + w * i, t = other + w * i;
+            FloatVector x0 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src));
+            FloatVector x1 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src + 4));
+            FloatVector u0 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, t));
+            FloatVector u1 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, t + 4));
+            x0.intoArray(out, d);
+            x1.intoArray(out, d + 4);
+            FloatVector e0 = (FloatVector) DECODE_128.cast(x0.lanewise(VectorOperators.SUB, u0));
+            FloatVector e1 = (FloatVector) DECODE_128.cast(x1.lanewise(VectorOperators.SUB, u1));
+            n0 = (FloatVector) DECODE_128.cast(x0.lanewise(VectorOperators.FMA, x0, n0));
+            n1 = (FloatVector) DECODE_128.cast(x1.lanewise(VectorOperators.FMA, x1, n1));
+            d0 = (FloatVector) DECODE_128.cast(x0.lanewise(VectorOperators.FMA, u0, d0));
+            d1 = (FloatVector) DECODE_128.cast(x1.lanewise(VectorOperators.FMA, u1, d1));
+            q0 = (FloatVector) DECODE_128.cast(e0.lanewise(VectorOperators.FMA, e0, q0));
+            q1 = (FloatVector) DECODE_128.cast(e1.lanewise(VectorOperators.FMA, e1, q1));
+            if (third) {
+                FloatVector x2 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src + 8));
+                FloatVector u2 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, t + 8));
+                x2.intoArray(out, d + 8);
+                FloatVector e2 = (FloatVector) DECODE_128.cast(x2.lanewise(VectorOperators.SUB, u2));
+                n2 = (FloatVector) DECODE_128.cast(x2.lanewise(VectorOperators.FMA, x2, n2));
+                d2 = (FloatVector) DECODE_128.cast(x2.lanewise(VectorOperators.FMA, u2, d2));
+                q2 = (FloatVector) DECODE_128.cast(e2.lanewise(VectorOperators.FMA, e2, q2));
+            }
+        }
+        result[0] = n0.lanewise(VectorOperators.ADD, n1).lanewise(VectorOperators.ADD, n2).reduceLanes(VectorOperators.ADD);
+        result[1] = q0.lanewise(VectorOperators.ADD, q1).lanewise(VectorOperators.ADD, q2).reduceLanes(VectorOperators.ADD);
+        return d0.lanewise(VectorOperators.ADD, d1).lanewise(VectorOperators.ADD, d2).reduceLanes(VectorOperators.ADD);
     }
 
     private static float pqDecode8(float[] cb, int k, int m, byte[] c, int co, float[] out, int o) {

@@ -55,6 +55,7 @@ class Panama22VectorUtilSupport extends PanamaVectorUtilSupport {
         int co = c == code.get() ? code.offset() + codeOffset : 0;
         MemorySegment s = (MemorySegment) scratch;
         long dst = 4L * offset;
+        if (width != 6 && !DECODE_WIDE) return decodeNarrow(cb, clusterCount, width, subspaces, c, co, s, dst);
         if (width == 8) return decode8(cb, clusterCount, subspaces, c, co, s, dst);
         if (width == 12) return decode12(cb, clusterCount, subspaces, c, co, s, dst);
         return decode6(cb, clusterCount, subspaces, c, co, s, dst);
@@ -69,6 +70,7 @@ class Panama22VectorUtilSupport extends PanamaVectorUtilSupport {
         int co = c == code.get() ? code.offset() + codeOffset : 0;
         MemorySegment s = (MemorySegment) scratch;
         long dst = 4L * offset, other = 4L * otherOffset;
+        if (width != 6 && !DECODE_WIDE) return decodeDotNarrow(cb, clusterCount, width, subspaces, c, co, s, dst, other, result);
         if (width == 8) return decodeDot8(cb, clusterCount, subspaces, c, co, s, dst, other, result);
         if (width == 12) return decodeDot12(cb, clusterCount, subspaces, c, co, s, dst, other, result);
         return decodeDot6(cb, clusterCount, subspaces, c, co, s, dst, other, result);
@@ -143,6 +145,65 @@ class Panama22VectorUtilSupport extends PanamaVectorUtilSupport {
         out[0] = n0.lanewise(VectorOperators.ADD, n1).reduceLanes(VectorOperators.ADD);
         out[1] = q0.lanewise(VectorOperators.ADD, q1).reduceLanes(VectorOperators.ADD);
         return d0.lanewise(VectorOperators.ADD, d1).reduceLanes(VectorOperators.ADD);
+    }
+
+    /** 8 or 12 floats per subspace in 128-bit parts, for hardware without 256-bit vectors (see DECODE_WIDE). */
+    private static float decodeNarrow(float[] cb, int k, int w, int m, byte[] c, int co, MemorySegment s, long dst) {
+        FloatVector n0 = (FloatVector) DO_C128.cast(FloatVector.zero(DO_S128)), n1 = n0, n2 = n0;
+        boolean third = w == 12;
+        for (int i = 0, b = 0; i < m; i++, b += k * w) {
+            int src = b + Byte.toUnsignedInt(c[co + i]) * w;
+            long d = dst + 4L * w * i;
+            FloatVector x0 = (FloatVector) DO_C128.cast(FloatVector.fromArray(DO_S128, cb, src));
+            FloatVector x1 = (FloatVector) DO_C128.cast(FloatVector.fromArray(DO_S128, cb, src + 4));
+            x0.intoMemorySegment(s, d, DO_LE);
+            x1.intoMemorySegment(s, d + 16L, DO_LE);
+            n0 = (FloatVector) DO_C128.cast(x0.lanewise(VectorOperators.FMA, x0, n0));
+            n1 = (FloatVector) DO_C128.cast(x1.lanewise(VectorOperators.FMA, x1, n1));
+            if (third) {
+                FloatVector x2 = (FloatVector) DO_C128.cast(FloatVector.fromArray(DO_S128, cb, src + 8));
+                x2.intoMemorySegment(s, d + 32L, DO_LE);
+                n2 = (FloatVector) DO_C128.cast(x2.lanewise(VectorOperators.FMA, x2, n2));
+            }
+        }
+        return n0.lanewise(VectorOperators.ADD, n1).lanewise(VectorOperators.ADD, n2).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float decodeDotNarrow(float[] cb, int k, int w, int m, byte[] c, int co, MemorySegment s, long dst, long nbo,
+                                         float[] out) {
+        FloatVector n0 = (FloatVector) DO_C128.cast(FloatVector.zero(DO_S128)), n1 = n0, n2 = n0;
+        FloatVector d0 = n0, d1 = n0, d2 = n0, q0 = n0, q1 = n0, q2 = n0;
+        boolean third = w == 12;
+        for (int i = 0, b = 0; i < m; i++, b += k * w) {
+            int src = b + Byte.toUnsignedInt(c[co + i]) * w;
+            long d = dst + 4L * w * i, o = nbo + 4L * w * i;
+            FloatVector x0 = (FloatVector) DO_C128.cast(FloatVector.fromArray(DO_S128, cb, src));
+            FloatVector x1 = (FloatVector) DO_C128.cast(FloatVector.fromArray(DO_S128, cb, src + 4));
+            FloatVector u0 = (FloatVector) DO_C128.cast(FloatVector.fromMemorySegment(DO_S128, s, o, DO_LE));
+            FloatVector u1 = (FloatVector) DO_C128.cast(FloatVector.fromMemorySegment(DO_S128, s, o + 16L, DO_LE));
+            x0.intoMemorySegment(s, d, DO_LE);
+            x1.intoMemorySegment(s, d + 16L, DO_LE);
+            FloatVector e0 = (FloatVector) DO_C128.cast(x0.lanewise(VectorOperators.SUB, u0));
+            FloatVector e1 = (FloatVector) DO_C128.cast(x1.lanewise(VectorOperators.SUB, u1));
+            n0 = (FloatVector) DO_C128.cast(x0.lanewise(VectorOperators.FMA, x0, n0));
+            n1 = (FloatVector) DO_C128.cast(x1.lanewise(VectorOperators.FMA, x1, n1));
+            d0 = (FloatVector) DO_C128.cast(x0.lanewise(VectorOperators.FMA, u0, d0));
+            d1 = (FloatVector) DO_C128.cast(x1.lanewise(VectorOperators.FMA, u1, d1));
+            q0 = (FloatVector) DO_C128.cast(e0.lanewise(VectorOperators.FMA, e0, q0));
+            q1 = (FloatVector) DO_C128.cast(e1.lanewise(VectorOperators.FMA, e1, q1));
+            if (third) {
+                FloatVector x2 = (FloatVector) DO_C128.cast(FloatVector.fromArray(DO_S128, cb, src + 8));
+                FloatVector u2 = (FloatVector) DO_C128.cast(FloatVector.fromMemorySegment(DO_S128, s, o + 32L, DO_LE));
+                x2.intoMemorySegment(s, d + 32L, DO_LE);
+                FloatVector e2 = (FloatVector) DO_C128.cast(x2.lanewise(VectorOperators.SUB, u2));
+                n2 = (FloatVector) DO_C128.cast(x2.lanewise(VectorOperators.FMA, x2, n2));
+                d2 = (FloatVector) DO_C128.cast(x2.lanewise(VectorOperators.FMA, u2, d2));
+                q2 = (FloatVector) DO_C128.cast(e2.lanewise(VectorOperators.FMA, e2, q2));
+            }
+        }
+        out[0] = n0.lanewise(VectorOperators.ADD, n1).lanewise(VectorOperators.ADD, n2).reduceLanes(VectorOperators.ADD);
+        out[1] = q0.lanewise(VectorOperators.ADD, q1).lanewise(VectorOperators.ADD, q2).reduceLanes(VectorOperators.ADD);
+        return d0.lanewise(VectorOperators.ADD, d1).lanewise(VectorOperators.ADD, d2).reduceLanes(VectorOperators.ADD);
     }
 
     private static float decode12(float[] cb, int k, int m, byte[] c, int co, MemorySegment s, long dst) {
