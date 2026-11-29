@@ -70,7 +70,7 @@ public class GraphSearcher implements Closeable {
     private Bits acceptOrds;
     private SearchScoreProvider scoreProvider;
     private CachingReranker cachingReranker;
-    // the layer-0 threshold of the last search, which resume() also applies
+    // the layer-0 threshold of the last search or resume, which resume(additionalK, rerankK) applies again
     private float resumeThreshold = Float.NEGATIVE_INFINITY;
 
     private boolean pruneSearch;
@@ -345,7 +345,6 @@ public class GraphSearcher implements Closeable {
         }
 
         // Now do the main search at layer 0
-        this.resumeThreshold = threshold;
         searchLayer0(topK, rerankK, threshold);
     }
 
@@ -575,6 +574,7 @@ public class GraphSearcher implements Closeable {
     }
 
     private void searchLayer0(int topK, int rerankK, float threshold) {
+        resumeThreshold = threshold;
         // rR is persistent to save on allocations
         rerankedResults.clear();
         rerankedResults.setMaxSize(topK);

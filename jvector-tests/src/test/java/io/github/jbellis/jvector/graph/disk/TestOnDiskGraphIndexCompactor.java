@@ -2321,7 +2321,7 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
                     var v = vectorTypeSupport.createFloatVector(dim);
                     for (int n = 0; n < merged.size(0); n++) {
                         view.getVectorInto(n, v, 0);
-                        if (v.get(0) == -10f) odd = n;
+                        if (v.equals(small.get(0))) odd = n;
                         if (v.equals(large.get(0))) best = n;
                     }
                     assertTrue("the odd node is missing from the output", odd >= 0);
