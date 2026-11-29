@@ -1002,6 +1002,57 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
         }
     }
 
+    /**
+     * Compaction retrains the sources' PQ with their anisotropic threshold, so an anisotropic sidecar stays
+     * anisotropic, and its codes match the retrained model.
+     */
+    @Test
+    public void testCompactKeepsAnisotropicThreshold() throws Exception {
+        int dim = 16;
+        int n = 64;
+        int M = 8;
+        int clusters = 16;
+        float threshold = 0.2f;
+        VectorSimilarityFunction vsf = VectorSimilarityFunction.DOT_PRODUCT;
+
+        List<VectorFloat<?>> vecs0 = createRandomVectors(n, dim);
+        List<VectorFloat<?>> vecs1 = createRandomVectors(n, dim);
+        normalizeAll(vecs0);
+        normalizeAll(vecs1);
+        var ravv0 = new ListRandomAccessVectorValues(vecs0, dim);
+        var ravv1 = new ListRandomAccessVectorValues(vecs1, dim);
+        ProductQuantization pq = ProductQuantization.compute(ravv0, M, clusters, false, threshold, simdExecutor, parallelExecutor);
+        PQVectors pqv0 = (PQVectors) pq.encodeAll(ravv0, simdExecutor);
+        PQVectors pqv1 = (PQVectors) pq.encodeAll(ravv1, simdExecutor);
+        FixedBitSet live0 = new FixedBitSet(n); live0.set(0, n);
+        FixedBitSet live1 = new FixedBitSet(n); live1.set(0, n);
+        Path compressedOut = testDirectory.resolve("aniso_pq_out");
+
+        try (var rs0 = ReaderSupplierFactory.open(buildSimpleSourceGraph(vecs0, dim, vsf, "aniso_src_0"));
+             var rs1 = ReaderSupplierFactory.open(buildSimpleSourceGraph(vecs1, dim, vsf, "aniso_src_1"))) {
+            var compactor = new OnDiskGraphIndexCompactor(
+                    List.of(OnDiskGraphIndex.load(rs0), OnDiskGraphIndex.load(rs1)),
+                    List.<io.github.jbellis.jvector.quantization.CompressedVectors>of(pqv0, pqv1),
+                    List.of(live0, live1),
+                    vsf, null);
+            compactor.compact(testDirectory.resolve("aniso_graph_out"), compressedOut);
+
+            try (var rsCompressed = ReaderSupplierFactory.open(compressedOut); var reader = rsCompressed.get()) {
+                PQVectors merged = PQVectors.load(reader);
+                ProductQuantization mergedPQ = merged.getCompressor();
+                assertEquals("merged PQ anisotropic threshold", threshold, mergedPQ.getAnisotropicThreshold(), 0f);
+                var code = vectorTypeSupport.createByteSequence(M);
+                for (int i = 0; i < n; i++) {
+                    mergedPQ.encodeTo(vecs0.get(i), code);
+                    var stored = merged.get(compactor.ordinalMappers().get(0).oldToNew(i));
+                    for (int b = 0; b < M; b++) {
+                        assertEquals("ord " + i + " code byte " + b, code.get(b), stored.get(b));
+                    }
+                }
+            }
+        }
+    }
+
     /** {@code ProductQuantization.MAGIC}: the first int of a PQ serialized at version 3 or above. */
     private static final int PQ_MAGIC = 0x75EC4012;
 

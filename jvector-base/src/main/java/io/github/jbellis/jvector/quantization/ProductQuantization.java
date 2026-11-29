@@ -71,7 +71,7 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     final int originalDimension;
     final VectorFloat<?> globalCentroid;
     final int[][] subvectorSizesAndOffsets;
-    final float anisotropicThreshold; // parallel cost multiplier
+    final float anisotropicThreshold; // anisotropic threshold, or UNWEIGHTED
     private final float[][] centroidNormsSquared; // precomputed norms of the centroids, for encoding
     // The largest length of any reconstruction this model has encoded or holds codes for. Unknown for a model loaded
     // from a format that did not store it, since it cannot know the lengths of the codes encoded before.
@@ -180,10 +180,10 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     }
 
     /**
-     * Create a new PQ by fine-tuning this one with the data in `ravv`
+     * Create a new PQ by fine-tuning this one with the data in `ravv`, keeping this one's anisotropic threshold
      */
     public ProductQuantization refine(RandomAccessVectorValues ravv) {
-        return refine(ravv, 1, UNWEIGHTED, PhysicalCoreExecutor.pool(), ForkJoinPool.commonPool());
+        return refine(ravv, 1, anisotropicThreshold, PhysicalCoreExecutor.pool(), ForkJoinPool.commonPool());
     }
 
     /**
@@ -549,6 +549,13 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
      */
     public int getClusterCount() {
         return clusterCount;
+    }
+
+    /**
+     * @return the anisotropic threshold this model was trained with, or {@link KMeansPlusPlusClusterer#UNWEIGHTED}
+     */
+    public float getAnisotropicThreshold() {
+        return anisotropicThreshold;
     }
 
     /** Width of subspace {@code m}'s subvectors. */
