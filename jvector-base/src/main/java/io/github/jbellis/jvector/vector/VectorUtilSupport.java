@@ -390,6 +390,28 @@ public interface VectorUtilSupport {
     return false;
   }
 
+  /**
+   * Optionally writes, for each of {@code count} points stored one dimension per row in {@code block}
+   * (coordinate j of point i at {@code j * count + i}), the index of its closest contiguous centroid by squared L2
+   * distance into {@code nearest[i]}. Equal distances keep the first centroid. Implementations validate the regions.
+   * Returns false without writing when unsupported.
+   */
+  default boolean tryClosestCentroids(VectorFloat<?> block, int count, int dimension,
+                                      VectorFloat<?> centroids, int centroidCount, int[] nearest) {
+    return false;
+  }
+
+  /**
+   * Optionally lowers {@code minima[minimaOffset + i]} to the squared L2 distance from point i of {@code block}
+   * (stored as for {@link #tryClosestCentroids}) to the centroid at {@code centroidOffset}, for the k-means++
+   * seeding, and returns the sum of those {@code count} minima. Implementations validate the regions.
+   * Returns a negative value without writing when unsupported.
+   */
+  default float tryUpdateMinima(VectorFloat<?> block, int count, int dimension,
+                                VectorFloat<?> centroids, int centroidOffset, VectorFloat<?> minima, int minimaOffset) {
+    return -1;
+  }
+
   /** returns the sum of the given vectors. */
   VectorFloat<?> sum(List<VectorFloat<?>> vectors);
 

@@ -182,6 +182,26 @@ public final class VectorUtil {
     return impl.tryUpdateKMeansDistances(points, centroid, minima, scratch);
   }
 
+  /**
+   * Optionally writes the closest contiguous centroid of each of {@code count} points stored one dimension per row
+   * (coordinate j of point i at {@code j * count + i}) into {@code nearest}, keeping the first centroid on equal
+   * squared L2 distances. Returns {@code false} without writing when unsupported.
+   */
+  public static boolean tryClosestCentroids(VectorFloat<?> block, int count, int dimension,
+                                            VectorFloat<?> centroids, int centroidCount, int[] nearest) {
+    return impl.tryClosestCentroids(block, count, dimension, centroids, centroidCount, nearest);
+  }
+
+  /**
+   * Optionally lowers each point's k-means++ minimum to its squared L2 distance from one centroid, for points stored
+   * as for {@link #tryClosestCentroids}, and returns the sum of the updated minima. Returns a negative value without
+   * writing when unsupported.
+   */
+  public static float tryUpdateMinima(VectorFloat<?> block, int count, int dimension,
+                                      VectorFloat<?> centroids, int centroidOffset, VectorFloat<?> minima, int minimaOffset) {
+    return impl.tryUpdateMinima(block, count, dimension, centroids, centroidOffset, minima, minimaOffset);
+  }
+
   private static float squareDistanceForAssert(VectorFloat<?> a, int aOffset, VectorFloat<?> b, int bOffset, int length) {
     float sum = 0;
     for (int i = 0; i < length; i++) {

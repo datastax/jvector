@@ -1945,6 +1945,141 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         return true;
     }
 
+    // k-means over a block of points stored one dimension per row: each lane holds one point, so the subspace width
+    // is only a loop count and every width runs the same code.
+    private static final VectorSpecies<Float> KMEANS_FLOATS = FloatVector.SPECIES_PREFERRED;
+
+    @Override
+    public boolean tryClosestCentroids(VectorFloat<?> block, int count, int dimension,
+                                       VectorFloat<?> centroids, int centroidCount, int[] nearest) {
+        checkKMeansBlock(block, count, dimension);
+        if (centroidCount <= 0) {
+            throw new IllegalArgumentException("centroidCount must be positive");
+        }
+        if ((long) centroidCount * dimension > centroids.length()) {
+            throw new IndexOutOfBoundsException("centroids do not contain centroidCount vectors");
+        }
+        Objects.checkFromIndexSize(0, count, nearest.length);
+        // centroid indexes are carried as floats, exact up to 2^24
+        if (centroidCount > 1 << 24 || !(block instanceof FloatArray) || !(centroids instanceof FloatArray)) {
+            return false;
+        }
+        closestCentroids(((FloatArray) block).array(), count, dimension, ((FloatArray) centroids).array(), centroidCount, nearest);
+        return true;
+    }
+
+    @Override
+    public float tryUpdateMinima(VectorFloat<?> block, int count, int dimension,
+                                 VectorFloat<?> centroids, int centroidOffset, VectorFloat<?> minima, int minimaOffset) {
+        checkKMeansBlock(block, count, dimension);
+        Objects.checkFromIndexSize(centroidOffset, dimension, centroids.length());
+        Objects.checkFromIndexSize(minimaOffset, count, minima.length());
+        if (!(block instanceof FloatArray) || !(centroids instanceof FloatArray) || !(minima instanceof FloatArray)) {
+            return -1;
+        }
+        return updateMinima(((FloatArray) block).array(), count, dimension, ((FloatArray) centroids).array(), centroidOffset,
+                            ((FloatArray) minima).array(), minimaOffset);
+    }
+
+    private static void checkKMeansBlock(VectorFloat<?> block, int count, int dimension) {
+        if (count < 0 || dimension < 0 || (long) count * dimension > block.length()) {
+            throw new IndexOutOfBoundsException("block does not hold count points of the given dimension");
+        }
+    }
+
+    /**
+     * The nearest centroid (row-major, c[i * w + j]) to each point of the block (p[j * n + i]), scanning centroids in
+     * order with a strict comparison so ties keep the first. Two groups of points per step keep two independent
+     * dependency chains in flight. The best index is kept as a float (exact below 2^24 centroids) and blended with the
+     * distance comparison's own mask: an int index needs that mask cast to int lanes, which C2 left boxed.
+     */
+    private static void closestCentroids(float[] p, int n, int w, float[] c, int k, int[] nearest) {
+        int lanes = KMEANS_FLOATS.length();
+        FloatVector infinity = FloatVector.broadcast(KMEANS_FLOATS, Float.POSITIVE_INFINITY);
+        FloatVector first = FloatVector.zero(KMEANS_FLOATS);
+        float[] indexes = new float[2 * lanes];
+        int i = 0;
+        for (; i + 2 * lanes <= n; i += 2 * lanes) {
+            FloatVector best0 = infinity, best1 = infinity;
+            FloatVector index0 = first, index1 = first;
+            for (int centroid = 0, at = 0; centroid < k; centroid++, at += w) {
+                FloatVector sum0 = FloatVector.zero(KMEANS_FLOATS), sum1 = FloatVector.zero(KMEANS_FLOATS);
+                for (int j = 0, row = i; j < w; j++, row += n) {
+                    float cj = c[at + j];
+                    FloatVector d0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).sub(cj);
+                    FloatVector d1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).sub(cj);
+                    sum0 = d0.fma(d0, sum0);
+                    sum1 = d1.fma(d1, sum1);
+                }
+                VectorMask<Float> closer0 = sum0.lt(best0), closer1 = sum1.lt(best1);
+                best0 = best0.blend(sum0, closer0);
+                best1 = best1.blend(sum1, closer1);
+                FloatVector id = FloatVector.broadcast(KMEANS_FLOATS, centroid);
+                index0 = index0.blend(id, closer0);
+                index1 = index1.blend(id, closer1);
+            }
+            index0.intoArray(indexes, 0);
+            index1.intoArray(indexes, lanes);
+            for (int t = 0; t < 2 * lanes; t++) {
+                nearest[i + t] = (int) indexes[t];
+            }
+        }
+        for (; i < n; i++) {
+            float best = Float.POSITIVE_INFINITY;
+            int index = 0;
+            for (int centroid = 0, at = 0; centroid < k; centroid++, at += w) {
+                float sum = 0;
+                for (int j = 0, row = i; j < w; j++, row += n) {
+                    float d = p[row] - c[at + j];
+                    sum = Math.fma(d, d, sum);
+                }
+                if (sum < best) {
+                    best = sum;
+                    index = centroid;
+                }
+            }
+            nearest[i] = index;
+        }
+    }
+
+    /**
+     * Lowers minima[mo + i] to the squared distance from point i of the block (p[j * n + i]) to the centroid at
+     * c[co], and returns the sum of the block's updated minima. Two groups of points per step, as above.
+     */
+    private static float updateMinima(float[] p, int n, int w, float[] c, int co, float[] minima, int mo) {
+        int lanes = KMEANS_FLOATS.length();
+        FloatVector total0 = FloatVector.zero(KMEANS_FLOATS), total1 = FloatVector.zero(KMEANS_FLOATS);
+        int i = 0;
+        for (; i + 2 * lanes <= n; i += 2 * lanes) {
+            FloatVector sum0 = FloatVector.zero(KMEANS_FLOATS), sum1 = FloatVector.zero(KMEANS_FLOATS);
+            for (int j = 0, row = i; j < w; j++, row += n) {
+                float cj = c[co + j];
+                FloatVector d0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).sub(cj);
+                FloatVector d1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).sub(cj);
+                sum0 = d0.fma(d0, sum0);
+                sum1 = d1.fma(d1, sum1);
+            }
+            FloatVector min0 = FloatVector.fromArray(KMEANS_FLOATS, minima, mo + i).min(sum0);
+            FloatVector min1 = FloatVector.fromArray(KMEANS_FLOATS, minima, mo + i + lanes).min(sum1);
+            min0.intoArray(minima, mo + i);
+            min1.intoArray(minima, mo + i + lanes);
+            total0 = total0.add(min0);
+            total1 = total1.add(min1);
+        }
+        float total = total0.add(total1).reduceLanes(VectorOperators.ADD);
+        for (; i < n; i++) {
+            float sum = 0;
+            for (int j = 0, row = i; j < w; j++, row += n) {
+                float d = p[row] - c[co + j];
+                sum = Math.fma(d, d, sum);
+            }
+            float min = Math.min(minima[mo + i], sum);
+            minima[mo + i] = min;
+            total += min;
+        }
+        return total;
+    }
+
     void addInPlace64(VectorFloat<?> v1, VectorFloat<?> v2) {
         var a = FloatVector.fromArray(FloatVector.SPECIES_64, arr(v1), 0);
         var b = FloatVector.fromArray(FloatVector.SPECIES_64, arr(v2), 0);
