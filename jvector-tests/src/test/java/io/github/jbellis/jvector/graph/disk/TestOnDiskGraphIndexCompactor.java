@@ -62,6 +62,7 @@ import static io.github.jbellis.jvector.TestUtil.createRandomVectors;
 import static io.github.jbellis.jvector.quantization.KMeansPlusPlusClusterer.UNWEIGHTED;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertFalse;
 
@@ -1000,6 +1001,90 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
                 }
             }
         }
+    }
+
+    /**
+     * Compaction retrains the sources' PQ with their anisotropic threshold, so an anisotropic sidecar stays
+     * anisotropic, and its codes match the retrained model.
+     */
+    @Test
+    public void testCompactKeepsAnisotropicThreshold() throws Exception {
+        int dim = 16;
+        int n = 64;
+        int M = 8;
+        int clusters = 16;
+        float threshold = 0.2f;
+        VectorSimilarityFunction vsf = VectorSimilarityFunction.DOT_PRODUCT;
+
+        List<VectorFloat<?>> vecs0 = createRandomVectors(n, dim);
+        List<VectorFloat<?>> vecs1 = createRandomVectors(n, dim);
+        normalizeAll(vecs0);
+        normalizeAll(vecs1);
+        var ravv0 = new ListRandomAccessVectorValues(vecs0, dim);
+        var ravv1 = new ListRandomAccessVectorValues(vecs1, dim);
+        ProductQuantization pq = ProductQuantization.compute(ravv0, M, clusters, false, threshold, simdExecutor, parallelExecutor);
+        PQVectors pqv0 = (PQVectors) pq.encodeAll(ravv0, simdExecutor);
+        PQVectors pqv1 = (PQVectors) pq.encodeAll(ravv1, simdExecutor);
+        FixedBitSet live0 = new FixedBitSet(n); live0.set(0, n);
+        FixedBitSet live1 = new FixedBitSet(n); live1.set(0, n);
+        Path compressedOut = testDirectory.resolve("aniso_pq_out");
+
+        try (var rs0 = ReaderSupplierFactory.open(buildSimpleSourceGraph(vecs0, dim, vsf, "aniso_src_0"));
+             var rs1 = ReaderSupplierFactory.open(buildSimpleSourceGraph(vecs1, dim, vsf, "aniso_src_1"))) {
+            var compactor = new OnDiskGraphIndexCompactor(
+                    List.of(OnDiskGraphIndex.load(rs0), OnDiskGraphIndex.load(rs1)),
+                    List.<io.github.jbellis.jvector.quantization.CompressedVectors>of(pqv0, pqv1),
+                    List.of(live0, live1),
+                    vsf, null);
+            compactor.compact(testDirectory.resolve("aniso_graph_out"), compressedOut);
+
+            try (var rsCompressed = ReaderSupplierFactory.open(compressedOut); var reader = rsCompressed.get()) {
+                PQVectors merged = PQVectors.load(reader);
+                ProductQuantization mergedPQ = merged.getCompressor();
+                assertEquals("merged PQ anisotropic threshold", threshold, mergedPQ.getAnisotropicThreshold(), 0f);
+                var code = vectorTypeSupport.createByteSequence(M);
+                for (int i = 0; i < n; i++) {
+                    mergedPQ.encodeTo(vecs0.get(i), code);
+                    var stored = merged.get(compactor.ordinalMappers().get(0).oldToNew(i));
+                    for (int b = 0; b < M; b++) {
+                        assertEquals("ord " + i + " code byte " + b, code.get(b), stored.get(b));
+                    }
+                }
+            }
+        }
+    }
+
+    /** Below version 3 an anisotropic sidecar cannot be written, so compaction rejects it before writing anything. */
+    @Test
+    public void testCompactRejectsAnisotropicSidecarBelowVersion3() throws Exception {
+        int dim = 16;
+        int n = 64;
+        VectorSimilarityFunction vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        List<VectorFloat<?>> vecs0 = createRandomVectors(n, dim);
+        List<VectorFloat<?>> vecs1 = createRandomVectors(n, dim);
+        normalizeAll(vecs0);
+        normalizeAll(vecs1);
+        var ravv0 = new ListRandomAccessVectorValues(vecs0, dim);
+        ProductQuantization pq = ProductQuantization.compute(ravv0, 8, 16, false, 0.2f, simdExecutor, parallelExecutor);
+        PQVectors pqv0 = (PQVectors) pq.encodeAll(ravv0, simdExecutor);
+        PQVectors pqv1 = (PQVectors) pq.encodeAll(new ListRandomAccessVectorValues(vecs1, dim), simdExecutor);
+        FixedBitSet live0 = new FixedBitSet(n); live0.set(0, n);
+        FixedBitSet live1 = new FixedBitSet(n); live1.set(0, n);
+        Path graphOut = testDirectory.resolve("aniso_v2_graph_out");
+        Path compressedOut = testDirectory.resolve("aniso_v2_pq_out");
+
+        try (var rs0 = ReaderSupplierFactory.open(buildSimpleSourceGraph(vecs0, dim, vsf, "aniso_v2_src_0"));
+             var rs1 = ReaderSupplierFactory.open(buildSimpleSourceGraph(vecs1, dim, vsf, "aniso_v2_src_1"))) {
+            var compactor = new OnDiskGraphIndexCompactor(
+                    List.of(OnDiskGraphIndex.load(rs0), OnDiskGraphIndex.load(rs1)),
+                    List.<io.github.jbellis.jvector.quantization.CompressedVectors>of(pqv0, pqv1),
+                    List.of(live0, live1),
+                    vsf, null).withVersion(2);
+            var e = assertThrows(IllegalArgumentException.class, () -> compactor.compact(graphOut, compressedOut));
+            assertTrue(e.getMessage(), e.getMessage().contains("version 3 or above"));
+        }
+        assertFalse("no graph written", Files.exists(graphOut));
+        assertFalse("no sidecar written", Files.exists(compressedOut));
     }
 
     /** {@code ProductQuantization.MAGIC}: the first int of a PQ serialized at version 3 or above. */

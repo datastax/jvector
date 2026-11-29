@@ -41,7 +41,7 @@ The compactor assigns the output ordinals; the caller does not choose them. Live
 
 ### Output format version
 
-The sources may be of any on-disk format version the reader supports (2 to 6); the compactor detects each source's version from its file. The output is written at `OnDiskGraphIndex.CURRENT_VERSION` unless `withVersion(int)` asks for another one, so by default a compaction also upgrades old sources. An output that carries fused PQ needs version 6, and one with upper layers version 4 or above; a version that cannot hold the output is rejected when `compact` starts. A sharded compaction writes every shard at the version of the compactor the session was opened on. A compressed sidecar written beside the graph (`compact(graphPath, compressedPath)`) serializes its merged compressor at the same version, so the two files always share one; a PQ with an anisotropic threshold needs version 3 or above.
+The sources may be of any on-disk format version the reader supports (2 to 6); the compactor detects each source's version from its file. The output is written at `OnDiskGraphIndex.CURRENT_VERSION` unless `withVersion(int)` asks for another one, so by default a compaction also upgrades old sources. An output that carries fused PQ needs version 6, and one with upper layers version 4 or above; a version that cannot hold the output is rejected when `compact` starts. A sharded compaction writes every shard at the version of the compactor the session was opened on. A compressed sidecar written beside the graph (`compact(graphPath, compressedPath)`) serializes its merged compressor at the same version, so the two files always share one; a PQ with an anisotropic threshold needs version 3 or above, and `compact` rejects a lower version before it starts.
 
 ### Handling Deleted Nodes
 
@@ -93,7 +93,11 @@ Each source assigns its own local ordinals. The compactor merges the upper layer
 ### PQ Retraining
 
 If the sources carry PQ (FusedPQ, or a compressed sidecar), the compactor retrains the Product Quantization codebook on the combined dataset and re-encodes every live node for the output. This is done by `PQRetrainer`, which
-performs **balanced proportional sampling** across all sources (up to `ProductQuantization.MAX_PQ_TRAINING_SET_SIZE` vectors total, at least 1000 per source). The merge itself does not run on these codes: whatever the sources carry, it runs on the vectors (see "The merge store" below), so the input type determines the output format and nothing else.
+performs **balanced proportional sampling** across all sources (up to `ProductQuantization.MAX_PQ_TRAINING_SET_SIZE` vectors total, at least 1000 per source).
+
+The retrained codebook starts from the first source's model (the first in the list given to the constructor) and keeps its settings: subspaces, centroids per subspace, centering and anisotropic threshold. The other sources' PQ settings are not compared; their nodes are re-encoded under the merged model from their vectors, so the merged settings follow the source order. Sources built with the same settings, such as every segment of one index, merge the same in any order. An anisotropic model is refined with anisotropic k-means, which takes longer than an unweighted refinement.
+
+The merge itself does not run on these codes: whatever the sources carry, it runs on the vectors (see "The merge store" below), so the input type determines the output format and nothing else.
 
 
 ### Neighbor Selection (per node)
