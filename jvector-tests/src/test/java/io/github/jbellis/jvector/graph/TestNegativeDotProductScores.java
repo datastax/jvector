@@ -55,8 +55,8 @@ public class TestNegativeDotProductScores extends LuceneTestCase {
         return vts.createFloatVector(new float[] {1f, 0f});
     }
 
+    /** resume(topK, rerankK) returns the nodes that score below 0. */
     @Test
-    // resume(topK, rerankK) returns the nodes that score below 0
     public void testResumeReturnsNegativeScores() throws IOException {
         // scores from -4.5 to 5.0: nine of the twenty are negative
         var vectors = alongXAxis(-10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
@@ -74,8 +74,8 @@ public class TestNegativeDotProductScores extends LuceneTestCase {
         }
     }
 
+    /** With a reranker, search(scoreProvider, topK, threshold, acceptOrds) reranks and returns negative scores. */
     @Test
-    // with a reranker, search(scoreProvider, topK, threshold, acceptOrds) reranks and returns negative scores
     public void testDefaultRerankFloorKeepsNegativeScores() throws IOException {
         // every score is negative, from -0.5 to -4.5
         var vectors = alongXAxis(-2, -3, -4, -5, -6, -7, -8, -9, -10);
@@ -90,8 +90,8 @@ public class TestNegativeDotProductScores extends LuceneTestCase {
         }
     }
 
+    /** The static search(queryVector, topK, rerankK, ...) returns negative scores. */
     @Test
-    // the static search(queryVector, topK, rerankK, ...) returns negative scores
     public void testStaticSearchReturnsNegativeScores() {
         var vectors = alongXAxis(-2, -3, -4, -5, -6, -7, -8, -9, -10);
         var graph = new TestUtil.FullyConnectedGraphIndex(0, vectors.size());
@@ -99,6 +99,30 @@ public class TestNegativeDotProductScores extends LuceneTestCase {
         assertEquals(5, result.getNodes().length);
         for (int i = 0; i < 5; i++) {
             assertEquals(i, result.getNodes()[i].node);
+        }
+    }
+
+    /** resume() applies the threshold of the search it continues, on either side of 0. */
+    @Test
+    public void testResumeAppliesTheSearchThreshold() throws IOException {
+        // scores (1 + x) / 2 for x from -10 to 9
+        var vectors = alongXAxis(-10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+        var ssp = DefaultSearchScoreProvider.exact(query(), DOT, vectors);
+        for (float threshold : new float[] {-2.0f, 2.0f}) {
+            try (var searcher = new GraphSearcher(new TestUtil.FullyConnectedGraphIndex(0, vectors.size()))) {
+                Set<Integer> returned = new HashSet<>();
+                var result = searcher.search(ssp, 1, 1, threshold, Float.NEGATIVE_INFINITY, Bits.ALL);
+                while (result.getNodes().length > 0) {
+                    for (var ns : result.getNodes()) {
+                        assertTrue("score " + ns.score + " is below the threshold " + threshold, ns.score >= threshold);
+                        assertTrue("returned twice: " + ns.node, returned.add(ns.node));
+                    }
+                    result = searcher.resume(1, 1);
+                }
+                // every node scoring at least the threshold is returned
+                long expected = IntStream.range(-10, 10).filter(x -> (1 + x) / 2.0f >= threshold).count();
+                assertEquals(expected, returned.size());
+            }
         }
     }
 }

@@ -2303,34 +2303,39 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
              ReaderSupplier smallRs = ReaderSupplierFactory.open(smallPath)) {
             List<OnDiskGraphIndex> graphs = new ArrayList<>(List.of(OnDiskGraphIndex.load(largeRs),
                                                                     OnDiskGraphIndex.load(smallRs)));
-            List<FixedBitSet> live = new ArrayList<>();
-            for (var vecs : List.of(large, small)) {
-                var bits = new FixedBitSet(vecs.size());
-                bits.set(0, vecs.size());
-                live.add(bits);
-            }
-            var outputPath = testDirectory.resolve("negative_compacted");
-            new OnDiskGraphIndexCompactor(graphs, live, vsf, null).compact(outputPath);
+            try {
+                List<FixedBitSet> live = new ArrayList<>();
+                for (var vecs : List.of(large, small)) {
+                    var bits = new FixedBitSet(vecs.size());
+                    bits.set(0, vecs.size());
+                    live.add(bits);
+                }
+                var outputPath = testDirectory.resolve("negative_compacted");
+                new OnDiskGraphIndexCompactor(graphs, live, vsf, null).compact(outputPath);
 
-            try (ReaderSupplier rs = ReaderSupplierFactory.open(outputPath);
-                 var merged = OnDiskGraphIndex.load(rs);
-                 var view = merged.getView()) {
-                // find both nodes by their vectors: the merge may renumber them
-                int odd = -1, best = -1;
-                var v = vectorTypeSupport.createFloatVector(dim);
-                for (int n = 0; n < merged.size(0); n++) {
-                    view.getVectorInto(n, v, 0);
-                    if (v.get(0) == -10f) odd = n;
-                    if (v.equals(large.get(0))) best = n;
+                try (ReaderSupplier rs = ReaderSupplierFactory.open(outputPath);
+                     var merged = OnDiskGraphIndex.load(rs);
+                     var view = merged.getView()) {
+                    // find both nodes by their vectors: the merge may renumber them
+                    int odd = -1, best = -1;
+                    var v = vectorTypeSupport.createFloatVector(dim);
+                    for (int n = 0; n < merged.size(0); n++) {
+                        view.getVectorInto(n, v, 0);
+                        if (v.get(0) == -10f) odd = n;
+                        if (v.equals(large.get(0))) best = n;
+                    }
+                    assertTrue("the odd node is missing from the output", odd >= 0);
+                    assertTrue("its best match is missing from the output", best >= 0);
+                    boolean linksBest = false;
+                    var it = view.getNeighborsIterator(0, odd);
+                    while (it.hasNext()) {
+                        linksBest |= it.nextInt() == best;
+                    }
+                    assertTrue("the odd node has no edge to its best match", linksBest);
                 }
-                boolean linksBest = false;
-                var it = view.getNeighborsIterator(0, odd);
-                while (it.hasNext()) {
-                    linksBest |= it.nextInt() == best;
-                }
-                assertTrue("the odd node has no edge to its best match", linksBest);
+            } finally {
+                for (var g : graphs) g.close();
             }
-            for (var g : graphs) g.close();
         }
     }
 }
