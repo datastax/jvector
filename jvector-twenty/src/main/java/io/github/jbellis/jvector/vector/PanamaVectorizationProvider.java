@@ -46,8 +46,10 @@ public class PanamaVectorizationProvider extends VectorizationProvider
             try {
                 return (VectorUtilSupport) Class.forName("io.github.jbellis.jvector.vector.Panama22VectorUtilSupport")
                         .getDeclaredConstructor().newInstance();
-            } catch (ReflectiveOperationException | LinkageError absent) {
+            } catch (ClassNotFoundException absent) {
                 // No native module on the class path: use this module's support.
+            } catch (ReflectiveOperationException | LinkageError e) {
+                LOG.warning("Panama22VectorUtilSupport is present but failed to load, so PQ decoding uses heap rows: " + e);
             }
         }
         return new PanamaVectorUtilSupport();
