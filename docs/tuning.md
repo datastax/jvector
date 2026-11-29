@@ -37,7 +37,7 @@ SearchResult sr = searcher.search(scoreProvider, topK, rerankK, 0.0f, 0.0f, Bits
 | Setting | API | BenchYAML | Effect |
 | --- | --- | --- | --- |
 | Overquery (rerank depth) | `rerankK` = `topK` × overquery | `topKOverquery` | The main recall knob. More candidates raise recall and lower throughput. |
-| Threshold | `threshold` | — | Stops once more results above a similarity are unlikely; useful for "all matches above X" queries. Use `Float.NEGATIVE_INFINITY` with unnormalized `DOT_PRODUCT`. |
+| Threshold | `threshold` | — | Stops once more results above a similarity are unlikely; useful for "all matches above X" queries. Use `Float.NEGATIVE_INFINITY` with unnormalized `DOT_PRODUCT`. `resume()` keeps it. |
 | Filter | `acceptOrds` (`Bits`) | — | Restricts results to accepted nodes. Very selective filters make searches visit more of the graph. |
 | Search pruning | `GraphSearcher` option | `useSearchPruning` | Prunes traversal for supported scorers and similarities. |
 | Queued execution (ASH) | `QueryPreparer`, `BatchingExecutor` | `queryExecution: queued` | Prepares waiting ASH queries together and bounds the work admitted; see [Integrating ASH queries](ash-query-integration.md). |

@@ -266,6 +266,7 @@ public class GraphSearcher implements Closeable {
      *                        find (approximately) all nodes above the given threshold.
      *                        If threshold > 0 then the search will stop when it is probabilistically unlikely
      *                        to find more nodes above the threshold, even if `topK` results have not yet been found.
+     *                        `resume(additionalK, rerankK)` keeps it.
      * @param rerankFloor     (Experimental!) Candidates whose approximate similarity is at least this value
      *                        will be reranked with the exact score (which requires loading a high-res vector from disk)
      *                        and included in the final results.  (Potentially leaving fewer than topK entries
@@ -317,6 +318,7 @@ public class GraphSearcher implements Closeable {
      *                        find (approximately) all nodes above the given threshold.
      *                        If threshold > 0 then the search will stop when it is probabilistically unlikely
      *                        to find more nodes above the threshold, even if `topK` results have not yet been found.
+     *                        `resume(additionalK, rerankK)` keeps it.
      * @param acceptOrds      a Bits instance indicating which nodes are acceptable results.
      *                        If {@link Bits#ALL}, all nodes are acceptable.
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
@@ -358,6 +360,7 @@ public class GraphSearcher implements Closeable {
      *                        find (approximately) all nodes above the given threshold.
      *                        If threshold > 0 then the search will stop when it is probabilistically unlikely
      *                        to find more nodes above the threshold, even if `topK` results have not yet been found.
+     *                        `resume(additionalK, rerankK)` keeps it.
      * @param acceptOrds      a Bits instance indicating which nodes are acceptable results.
      *                        If {@link Bits#ALL}, all nodes are acceptable.
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
@@ -705,7 +708,8 @@ public class GraphSearcher implements Closeable {
      * Experimental!
      * <p>
      * Resume the previous search where it left off and search for the best `additionalK` neighbors.
-     * The threshold of that search still applies; its rerankFloor does not.
+     * The threshold of that search still applies, for every similarity function, so only nodes scoring at least the
+     * threshold are returned; its rerankFloor does not.
      * It is NOT valid to call this method before calling
      * `search`, but `resume` may be called as many times as desired once the search is initialized.
      * <p>
