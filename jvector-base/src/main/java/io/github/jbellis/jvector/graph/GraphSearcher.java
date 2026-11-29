@@ -261,9 +261,9 @@ public class GraphSearcher implements Closeable {
      *                        searched.
      * @param rerankK         the number of (approximately-scored) results to rerank before returning the best `topK`.
      * @param threshold       the minimum similarity to accept; Float.NEGATIVE_INFINITY accepts every node. 0 does too
-     *                        for EUCLIDEAN and COSINE, whose scores are in [0, 1], but not for DOT_PRODUCT on vectors
-     *                        that are not unit length, whose scores are unbounded. May be used with a large topK to
-     *                        find (approximately) all nodes above the given threshold.
+     *                        for EUCLIDEAN and COSINE, whose exact scores are in [0, 1], but not for DOT_PRODUCT on
+     *                        vectors that are not unit length, whose scores are unbounded. May be used with a large
+     *                        topK to find (approximately) all nodes above the given threshold.
      *                        If threshold > 0 then the search will stop when it is probabilistically unlikely
      *                        to find more nodes above the threshold, even if `topK` results have not yet been found.
      *                        `resume(additionalK, rerankK)` keeps it.
@@ -313,9 +313,9 @@ public class GraphSearcher implements Closeable {
      *                        `topK` results have been found, or until the entire graph has been searched.
      * @param rerankK         the number of (approximately-scored) results to rerank before returning the best `topK`.
      * @param threshold       the minimum similarity to accept; Float.NEGATIVE_INFINITY accepts every node. 0 does too
-     *                        for EUCLIDEAN and COSINE, whose scores are in [0, 1], but not for DOT_PRODUCT on vectors
-     *                        that are not unit length, whose scores are unbounded. May be used with a large topK to
-     *                        find (approximately) all nodes above the given threshold.
+     *                        for EUCLIDEAN and COSINE, whose exact scores are in [0, 1], but not for DOT_PRODUCT on
+     *                        vectors that are not unit length, whose scores are unbounded. May be used with a large
+     *                        topK to find (approximately) all nodes above the given threshold.
      *                        If threshold > 0 then the search will stop when it is probabilistically unlikely
      *                        to find more nodes above the threshold, even if `topK` results have not yet been found.
      *                        `resume(additionalK, rerankK)` keeps it.
@@ -355,9 +355,9 @@ public class GraphSearcher implements Closeable {
      * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will continue until at least
      *                        `topK` results have been found, or until the entire graph has been searched.
      * @param threshold       the minimum similarity to accept; Float.NEGATIVE_INFINITY accepts every node. 0 does too
-     *                        for EUCLIDEAN and COSINE, whose scores are in [0, 1], but not for DOT_PRODUCT on vectors
-     *                        that are not unit length, whose scores are unbounded. May be used with a large topK to
-     *                        find (approximately) all nodes above the given threshold.
+     *                        for EUCLIDEAN and COSINE, whose exact scores are in [0, 1], but not for DOT_PRODUCT on
+     *                        vectors that are not unit length, whose scores are unbounded. May be used with a large
+     *                        topK to find (approximately) all nodes above the given threshold.
      *                        If threshold > 0 then the search will stop when it is probabilistically unlikely
      *                        to find more nodes above the threshold, even if `topK` results have not yet been found.
      *                        `resume(additionalK, rerankK)` keeps it.
