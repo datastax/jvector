@@ -151,12 +151,22 @@ public class BinaryQuantization implements VectorCompressor<long[]> {
         return "BinaryQuantization";
     }
 
+    /**
+     * The encoded bits store only signs. For this diagnostic, the mean absolute component
+     * of the original vector gives the least-squares scale for those signs.
+     */
     @Override
     public double reconstructionError(VectorFloat<?> vector) {
+        double scale = 0;
+        for (int i = 0; i < vector.length(); i++) {
+            scale += Math.abs(vector.get(i));
+        }
+        scale /= vector.length();
+
         double sum = 0;
         for (int i = 0; i < vector.length(); i++) {
-            boolean bit = vector.get(i) > 0;
-            double diff = (bit ? 1.0f : 0.0f) - vector.get(i);
+            float value = vector.get(i);
+            double diff = (value > 0 ? scale : -scale) - value;
             sum += diff * diff;
         }
         return sum / vector.length();
