@@ -48,6 +48,7 @@ import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ForkJoinPool;
 import java.util.function.IntFunction;
@@ -325,12 +326,15 @@ public class TestASHMetricMatrix {
     @Test
     public void fusedAndSeparatedOnDiskScoringMatchStandaloneCodes() throws Exception {
         VectorFloat<?>[] data = vectors(500, 41);
-        VectorFloat<?>[] queries = vectors(6, 42);
+        // Enough queries that recall varies little with the landmarks, which k-means picks differently on each run
+        VectorFloat<?>[] queries = vectors(75, 42);
         var values = MockVectorValues.fromValues(data);
         for (var vsf : METRICS) {
             // The graph does not depend on the codes: build it once from exact scores.
             ImmutableGraphIndex graph = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(values, vsf),
                     DIM, 12, 48, 1.2f, 1.2f, true, true).build(values);
+            List<Set<Integer>> tops = new ArrayList<>();
+            for (var q : queries) tops.add(exactTop(vsf, data, q, 10));
             for (int optimizer : OPTIMIZERS) {
                 for (int landmarks : LANDMARKS) {
                     for (int bits = 1; bits <= 9; bits++) {
@@ -338,9 +342,9 @@ public class TestASHMetricMatrix {
                         var encoded = ash.encodeAll(values, ForkJoinPool.commonPool());
                         var separated = reload(encoded);
                         String model = name(vsf, bits, landmarks, optimizer);
-                        checkSeparatedSearch(model, vsf, graph, data, queries, separated);
+                        checkSeparatedSearch(model, vsf, graph, data, queries, tops, separated);
                         for (int bs : BLOCK_SIZES) {
-                            checkFused(model + " block=" + bs, vsf, graph, data, queries, ash, encoded, bs);
+                            checkFused(model + " block=" + bs, vsf, graph, data, queries, tops, ash, encoded, bs);
                         }
                     }
                 }
@@ -349,8 +353,8 @@ public class TestASHMetricMatrix {
     }
 
     private static void checkFused(String model, VectorSimilarityFunction vsf, ImmutableGraphIndex graph,
-                                   VectorFloat<?>[] data, VectorFloat<?>[] queries, AsymmetricHashing ash,
-                                   ASHVectors encoded, int blockSize) throws Exception {
+                                   VectorFloat<?>[] data, VectorFloat<?>[] queries, List<Set<Integer>> tops,
+                                   AsymmetricHashing ash, ASHVectors encoded, int blockSize) throws Exception {
         var path = Files.createTempFile("ash-metric-matrix-", ".index");
         try {
             var suppliers = new EnumMap<FeatureId, IntFunction<Feature.State>>(FeatureId.class);
@@ -365,7 +369,8 @@ public class TestASHMetricMatrix {
                     String where = model + " mode=" + String.join("/", mode);
                     withModes(mode, () -> {
                         int hits = 0;
-                        for (var q : queries) {
+                        for (int qi = 0; qi < queries.length; qi++) {
+                            var q = queries[qi];
                             // Score and search through the searcher's own view, as a search does.
                             try (var searcher = new GraphSearcher(disk)) {
                                 var view = (OnDiskGraphIndex.View) searcher.getView();
@@ -403,7 +408,7 @@ public class TestASHMetricMatrix {
                                 }
                                 var scores = new DefaultSearchScoreProvider(fused, view.rerankerFor(q, vsf));
                                 var result = searcher.search(scores, 10, 40, 0f, 0f, Bits.ALL);
-                                hits += hits(vsf, data, q, result);
+                                hits += hits(tops.get(qi), result);
                                 // A score function from another view finds the same neighbors.
                                 try (var other = (OnDiskGraphIndex.View) disk.getView()) {
                                     var elsewhere = new DefaultSearchScoreProvider(
@@ -444,7 +449,8 @@ public class TestASHMetricMatrix {
 
     /** Separated codes: an on-disk graph with codes held beside it, scored by the reloaded codes. */
     private static void checkSeparatedSearch(String model, VectorSimilarityFunction vsf, ImmutableGraphIndex graph,
-                                             VectorFloat<?>[] data, VectorFloat<?>[] queries, ASHVectors separated)
+                                             VectorFloat<?>[] data, VectorFloat<?>[] queries, List<Set<Integer>> tops,
+                                             ASHVectors separated)
             throws Exception {
         var path = Files.createTempFile("ash-metric-matrix-separated-", ".index");
         try {
@@ -452,9 +458,10 @@ public class TestASHMetricMatrix {
             try (var reader = new SimpleMappedReader.Supplier(path); var disk = OnDiskGraphIndex.load(reader, 0);
                  var view = disk.getView(); var searcher = new GraphSearcher(disk)) {
                 int hits = 0;
-                for (var q : queries) {
+                for (int qi = 0; qi < queries.length; qi++) {
+                    var q = queries[qi];
                     var scores = new DefaultSearchScoreProvider(separated.scoreFunctionFor(q, vsf), view.rerankerFor(q, vsf));
-                    hits += hits(vsf, data, q, searcher.search(scores, 10, 40, 0f, 0f, Bits.ALL));
+                    hits += hits(tops.get(qi), searcher.search(scores, 10, 40, 0f, 0f, Bits.ALL));
                 }
                 checkRecall(model + " separated search", hits, queries.length, separated.getCompressor().bitsPerDimension);
             }
@@ -464,9 +471,7 @@ public class TestASHMetricMatrix {
     }
 
     /** How many of the exact top 10 a search found. */
-    private static int hits(VectorSimilarityFunction vsf, VectorFloat<?>[] data, VectorFloat<?> q,
-                            io.github.jbellis.jvector.graph.SearchResult result) {
-        var expected = exactTop(vsf, data, q, 10);
+    private static int hits(Set<Integer> expected, SearchResult result) {
         int hits = 0;
         for (var ns : result.getNodes()) if (expected.contains(ns.node)) hits++;
         return hits;
@@ -476,7 +481,10 @@ public class TestASHMetricMatrix {
         return Arrays.stream(result.getNodes()).mapToInt(ns -> ns.node).toArray();
     }
 
-    /** A reranked search of a 500-node graph with beam 40 finds most of the exact top 10; 37-dimension 1 and 2-bit codes less. */
+    /**
+     * A reranked search of a 500-node graph with beam 40 finds most of the exact top 10; 1- and 2-bit codes of 37
+     * projected (from 64) dimensions find fewer.
+     */
     private static void checkRecall(String where, int hits, int queries, int bits) {
         double recall = hits / (10.0 * queries);
         assertTrue(where + " recall " + recall, recall >= (bits == 1 ? 0.6 : bits == 2 ? 0.7 : 0.8));
