@@ -33,14 +33,13 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 class PanamaNativeParityTest {
     private static final PanamaVectorUtilSupport PANAMA = new PanamaVectorUtilSupport();
     private static boolean nativeLoaded;
-    // Native's SSE4 tier has no FMA instruction, so it rounds scale * dot before adding the landmark.
-    private static boolean nativeFuses;
+    // Ulps of the summed term magnitudes that native's score may differ from Panama's by.
+    private static final float RAW_ULPS = 2;
 
     @BeforeAll
     static void load() {
         try {
             nativeLoaded = LibraryLoader.loadJvector();
-            nativeFuses = nativeLoaded && !"sse42".equals(new NativeVectorUtilSupport().getActiveIsa());
         } catch (Throwable unavailable) {
             nativeLoaded = false;
         }
@@ -88,34 +87,40 @@ class PanamaNativeParityTest {
                     PANAMA.ashScoreNeighborhood(codes, groups, blockSize, capacity, lut, landmarkDot, dot);
                     PANAMA.ashScoreNeighborhoodEuclidean(codes, groups, blockSize, capacity, lut, landmarkDot, perEstimate, euclidean);
                     int body = (groups + 1) / 2 * blockSize, blockBytes = body + 5 * blockSize;
-                    float[] unfusedDot = new float[capacity], unfusedEuclidean = new float[capacity];
+                    float[] dotTolerance = new float[capacity], euclideanTolerance = new float[capacity];
                     for (int n = 0; n < capacity; n++) {
                         int b = n / blockSize, lane = n % blockSize, at = b * blockBytes;
-                        float even = 0, odd = 0;
+                        float even = 0, odd = 0, terms = 0;
                         for (int g = 0; g < groups; g++) {
                             int nibble = (codes[at + (g / 2) * blockSize + lane] >>> (4 * (g & 1))) & 15;
                             if ((g & 1) == 0) even += lut[g * 16 + nibble]; else odd += lut[g * 16 + nibble];
+                            terms += Math.abs(lut[g * 16 + nibble]);
                         }
-                        float e = Math.fma(half(codes, at + body + 2 * lane), even + odd, landmarkDot)
-                                + half(codes, at + body + 2 * blockSize + 2 * lane);
+                        float scale = half(codes, at + body + 2 * lane), offset = half(codes, at + body + 2 * blockSize + 2 * lane);
+                        float e = Math.fma(scale, even + odd, landmarkDot) + offset;
                         String where = "groups=" + groups + " block=" + blockSize + " capacity=" + capacity + " n=" + n;
                         assertEquals(Math.fma(e, 0.5f, 0.5f), dot[n], where);
                         assertEquals(1f / (1f + Math.max(perEstimate * e, 0f)), euclidean[n], where);
-                        float u = half(codes, at + body + 2 * lane) * (even + odd) + landmarkDot
-                                + half(codes, at + body + 2 * blockSize + 2 * lane);
-                        unfusedDot[n] = Math.fma(u, 0.5f, 0.5f);
-                        unfusedEuclidean[n] = 1f / (1f + Math.max(perEstimate * u, 0f));
+                        // Native may sum in another order or skip FMA (SSE4 has none): allow float rounding of the terms.
+                        float rawTolerance = RAW_ULPS * Math.ulp(Math.abs(scale) * terms + Math.abs(landmarkDot) + Math.abs(offset));
+                        dotTolerance[n] = 0.5f * rawTolerance + Math.ulp(dot[n]);
+                        euclideanTolerance[n] = Math.abs(perEstimate) * rawTolerance + Math.ulp(1f);
                     }
                     if (nativeLoaded && NativeASHKernels.isAvailable()) {
                         float[] nativeDot = new float[capacity];
                         NativeASHKernels.scoreNeighborhood(codes, groups, blockSize, capacity, lut, landmarkDot, 0f, nativeDot);
-                        assertArrayEquals(nativeFuses ? dot : unfusedDot, nativeDot, "native groups=" + groups + " block=" + blockSize);
+                        for (int n = 0; n < capacity; n++) {
+                            assertEquals(dot[n], nativeDot[n], dotTolerance[n],
+                                    "native groups=" + groups + " block=" + blockSize + " n=" + n);
+                        }
                         if (NativeASHKernels.isEuclideanAvailable()) {
                             float[] nativeEuclidean = new float[capacity];
                             NativeASHKernels.scoreNeighborhood(codes, groups, blockSize, capacity, lut, landmarkDot,
                                     perEstimate, nativeEuclidean);
-                            assertArrayEquals(nativeFuses ? euclidean : unfusedEuclidean, nativeEuclidean,
-                                    "native EUCLIDEAN groups=" + groups);
+                            for (int n = 0; n < capacity; n++) {
+                                assertEquals(euclidean[n], nativeEuclidean[n], euclideanTolerance[n],
+                                        "native EUCLIDEAN groups=" + groups + " n=" + n);
+                            }
                         }
                     }
                     codes[body + 4 * blockSize] = 3;
