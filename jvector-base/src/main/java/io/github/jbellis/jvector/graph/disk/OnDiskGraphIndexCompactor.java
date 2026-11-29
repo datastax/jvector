@@ -737,6 +737,10 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     /**
      * Main compaction entry point. Merges all source indexes into a single output index at the
      * specified path, handling PQ retraining if needed, and writing header, all layers, and footer.
+     * <p>
+     * A retrained fused PQ starts from the first source's model and keeps its settings (subspaces, clusters,
+     * centering and anisotropic threshold); the other sources' PQ settings are not compared, and every node is
+     * re-encoded from its vector under the merged model.
      */
     @Experimental
     public void compact(Path outputPath) throws FileNotFoundException {
@@ -768,8 +772,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      * {@code graphPath} and the merged compressed vectors to {@code compressedPath}.
      * <p>
      * The compressor is retrained on a balanced sample of merged source vectors, then every live
-     * node is re-encoded against the new codebook. Requires that {@code sourceCompressed} was
-     * supplied to the constructor.
+     * node is re-encoded against the new codebook. It starts from the first source's compressor and keeps its
+     * settings; for PQ these are the subspaces, clusters, centering and anisotropic threshold, and the other
+     * sources' settings are not compared. Requires that {@code sourceCompressed} was supplied to the constructor.
      *
      * @throws IllegalArgumentException before any work if the merged compressor cannot be written at the output
      *         version, such as a PQ with an anisotropic threshold below version 3

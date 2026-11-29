@@ -191,6 +191,9 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
      *
      * @param lloydsRounds number of Lloyd's iterations to run against
      *                     the new data.  Suggested values are 1 or 2.
+     * @param anisotropicThreshold the threshold the refined PQ clusters with and keeps; pass
+     *                     {@link #getAnisotropicThreshold()} to keep this one's.  Anisotropic rounds cost more than
+     *                     unweighted ones and need unit-length vectors.
      */
     public ProductQuantization refine(RandomAccessVectorValues ravv,
                                       int lloydsRounds,
