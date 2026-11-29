@@ -152,8 +152,11 @@ public class BinaryQuantization implements VectorCompressor<long[]> {
     }
 
     /**
-     * The encoded bits store only signs. For this diagnostic, the mean absolute component
-     * of the original vector gives the least-squares scale for those signs.
+     * BQ stores only signs. This reports the scale-invariant (shape) error: the mean squared
+     * error after applying the least-squares scale for the stored signs, which is the mean
+     * absolute component of the vector. The scale isn't stored, because Hamming scoring ignores
+     * magnitude, so this measures only the direction lost by keeping signs. It is not the error
+     * of a decoded vector, since BQ has no decoder.
      */
     @Override
     public double reconstructionError(VectorFloat<?> vector) {
