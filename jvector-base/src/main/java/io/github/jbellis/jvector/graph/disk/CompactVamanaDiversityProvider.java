@@ -115,7 +115,7 @@ final class CompactVamanaDiversityProvider {
 
     /**
      * Checks if a candidate is diverse enough by ensuring it's closer to the base node
-     * than to any already-selected neighbor (scaled by alpha threshold).
+     * than to any already-selected neighbor, using {@link VamanaDiversityProvider#diversityThreshold}.
      */
     private boolean isDiverse(OnDiskGraphIndex.View cView, int cNode, VectorFloat<?> cVec, float cScore, float alpha, SelectedVecCache selectedCache) {
         // the same sign-aware threshold as the graph builder's

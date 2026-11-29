@@ -83,7 +83,7 @@ public class VamanaDiversityProvider implements DiversityProvider {
      * base node is pruned. Alpha above 1 always loosens the test: a non-negative score is multiplied by alpha, and a
      * negative one, which DOT_PRODUCT gives for vectors that are not unit length, is divided by it. This is
      * RobustPrune with distance 1 / score for positive scores and -score for negative ones. For a score of at least
-     * 0 (including -0.0), and for NaN, the result is exactly {@code score * alpha}.
+     * 0 (including -0.0) the result is exactly {@code score * alpha}, as before; a NaN score gives NaN.
      */
     public static float diversityThreshold(float score, float alpha) {
         return score >= 0 ? score * alpha : score / alpha;

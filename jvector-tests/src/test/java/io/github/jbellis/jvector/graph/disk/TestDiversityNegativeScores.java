@@ -116,7 +116,7 @@ public class TestDiversityNegativeScores extends RandomizedTest {
      * distance -score keeps c2 (1.2 * 0.9 = 1.08 > 1.0); the old threshold, -1.0 * 1.2 = -1.2, pruned it.
      */
     @Test
-    public void negativeScoresGetAlphasLooserTest() throws IOException {
+    public void alphaLoosensTheCheckForNegativeScores() throws IOException {
         var vectors = List.of(vector(1, 0), vector(-2, -4), vector(-3, 2.2f));
         assertEquals(-0.5f, DOT.compare(vectors.get(0), vectors.get(1)), 1e-6f);
         assertEquals(-1.0f, DOT.compare(vectors.get(0), vectors.get(2)), 1e-6f);
@@ -170,21 +170,18 @@ public class TestDiversityNegativeScores extends RandomizedTest {
         }
     }
 
-    private float jitter() {
-        return (getRandom().nextFloat() - 0.5f) * 0.04f;
-    }
-
-    private static long count(List<Integer> nodes, int from, int to) {
-        return nodes.stream().filter(n -> n >= from && n < to).count();
-    }
-
     /** The same geometry with positive scores still behaves as before: alpha 1.2 keeps the farther candidate. */
     @Test
-    public void positiveScoresKeepTheirBehavior() {
+    public void positiveScoresKeepTheirBehavior() throws IOException {
         // scores: base-c1 0.9, base-c2 0.5, c1-c2 0.55; pruned at alpha 1 (0.55 > 0.5), kept at 1.2 (0.55 <= 0.6)
         var vectors = List.of(vector(1, 0), vector(0.8f, 0.2f), vector(0, 0.5f));
-        assertEquals(List.of(1), selectWithBuilderProvider(vectors, 0, new int[] {1, 2}, 2, 1.0f));
-        assertEquals(List.of(1, 2), selectWithBuilderProvider(vectors, 0, new int[] {1, 2}, 2, 1.2f));
+        int[] candidates = {1, 2};
+        assertEquals(List.of(1), selectWithBuilderProvider(vectors, 0, candidates, 2, 1.0f));
+        assertEquals(List.of(1, 2), selectWithBuilderProvider(vectors, 0, candidates, 2, 1.2f));
+        try (var index = new WrittenIndex(vectors)) {
+            assertEquals(List.of(1), index.selectWithCompactorProvider(0, candidates, 2, 1.0f));
+            assertEquals(List.of(1, 2), index.selectWithCompactorProvider(0, candidates, 2, 1.2f));
+        }
     }
 
     /**
@@ -233,6 +230,14 @@ public class TestDiversityNegativeScores extends RandomizedTest {
             v[d] = (float) (v[d] / Math.sqrt(norm) * length);
         }
         return vts.createFloatVector(v);
+    }
+
+    private float jitter() {
+        return (getRandom().nextFloat() - 0.5f) * 0.04f;
+    }
+
+    private static long count(List<Integer> nodes, int from, int to) {
+        return nodes.stream().filter(n -> n >= from && n < to).count();
     }
 
     private static VectorFloat<?> vector(float x, float y) {
