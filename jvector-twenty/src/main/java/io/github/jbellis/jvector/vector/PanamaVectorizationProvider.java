@@ -32,14 +32,25 @@ public class PanamaVectorizationProvider extends VectorizationProvider
     private final VectorTypeSupport vectorTypeSupport;
 
     public PanamaVectorizationProvider() {
-        this(new PanamaVectorUtilSupport());
-    }
-
-    /** For Panama support with more capable JDKs' features (see Panama22VectorizationProvider). */
-    protected PanamaVectorizationProvider(VectorUtilSupport vectorUtilSupport) {
-        this.vectorUtilSupport = vectorUtilSupport;
+        this.vectorUtilSupport = vectorUtilSupport();
         LOG.info("Preferred f32 species is " + FloatVector.SPECIES_PREFERRED.vectorBitSize());
         this.vectorTypeSupport = new ArrayVectorProvider();
+    }
+
+    /**
+     * On JDK 22 and later, the support in the native module (Panama22VectorUtilSupport) when it is present: it adds
+     * aligned off-heap PQ decoding and uses no native code. Otherwise this module's support.
+     */
+    private static VectorUtilSupport vectorUtilSupport() {
+        if (Runtime.version().feature() >= 22) {
+            try {
+                return (VectorUtilSupport) Class.forName("io.github.jbellis.jvector.vector.Panama22VectorUtilSupport")
+                        .getDeclaredConstructor().newInstance();
+            } catch (ReflectiveOperationException | LinkageError absent) {
+                // No native module on the class path: use this module's support.
+            }
+        }
+        return new PanamaVectorUtilSupport();
     }
 
     @Override

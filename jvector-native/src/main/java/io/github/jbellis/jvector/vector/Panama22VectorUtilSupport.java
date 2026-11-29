@@ -42,6 +42,9 @@ class Panama22VectorUtilSupport extends PanamaVectorUtilSupport {
     // Codes that are not heap byte arrays are copied here first (a code is one byte per subspace).
     private static final ThreadLocal<byte[]> CODE = ThreadLocal.withInitial(() -> new byte[256]);
 
+    /** PanamaVectorizationProvider creates this reflectively, from the same package, on JDK 22 and later. */
+    Panama22VectorUtilSupport() {}
+
     @Override
     public Object pqDecodeScratch(int floats) {
         return Arena.ofAuto().allocate(4L * floats, 64);

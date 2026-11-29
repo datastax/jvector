@@ -21,9 +21,16 @@ import org.junit.jupiter.api.Test;
 import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 /** PQ decoding into aligned off-heap rows (JDK 22+) matches decoding into heap rows (JDK 20), for every width. */
 class Panama22DecodeTest {
+    @Test
+    void panamaProviderUsesTheJdk22Support() {
+        // This module is compiled for JDK 22, so the Panama provider must find its support here.
+        assertInstanceOf(Panama22VectorUtilSupport.class, new PanamaVectorizationProvider().getVectorUtilSupport());
+    }
+
     @Test
     void segmentRowsMatchHeapRows() {
         var heap = new PanamaVectorUtilSupport();
