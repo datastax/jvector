@@ -376,14 +376,14 @@ public abstract class PQVectors implements CompressedVectors {
         int i = similarityFunction.ordinal();
         var decoder = diversityDecoders.get(i);
         if (decoder != null || (noDiversityDecoder & (1 << i)) != 0) return decoder;
-        // Racing threads may each create one; either is equivalent.
         decoder = PQDiversityDecoder.create(this, similarityFunction);
         if (decoder == null) {
             synchronized (diversityDecoders) {
                 noDiversityDecoder |= 1 << i;
             }
-        } else {
-            diversityDecoders.set(i, decoder);
+        } else if (!diversityDecoders.compareAndSet(i, null, decoder)) {
+            // Another thread created one first: share it, so the threads' rows keep one owner.
+            decoder = diversityDecoders.get(i);
         }
         return decoder;
     }
@@ -393,14 +393,16 @@ public abstract class PQVectors implements CompressedVectors {
         // A build makes one of these per candidate for a few comparisons, so it does no setup: each comparison
         // reads these vectors' centroid-pair table (wide subspaces), rows decoded once per prune (PQDiversityDecoder),
         // or the model's codebooks.
-        var node1Chunk = getChunk(node1);
-        var node1Offset = getOffsetInChunk(node1);
         // The table path is a separate copy of the switch below, so each lambda calls one scorer and stays small
         // enough for the JIT to inline.
         var table = pairTable(similarityFunction);
-        if (table != null) return tableDiversityFunctionFor(node1Chunk, node1Offset, similarityFunction, table);
+        if (table != null) {
+            return tableDiversityFunctionFor(getChunk(node1), getOffsetInChunk(node1), similarityFunction, table);
+        }
         var decoder = diversityDecoder(similarityFunction);
         if (decoder != null) return decoder.scoreFunctionFor(node1);
+        var node1Chunk = getChunk(node1);
+        var node1Offset = getOffsetInChunk(node1);
         var layout = pq.codebookLayout();
         int clusterCount = pq.getClusterCount();
 

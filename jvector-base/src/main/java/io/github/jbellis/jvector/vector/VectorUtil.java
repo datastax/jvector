@@ -328,10 +328,12 @@ public final class VectorUtil {
                                    otherOffset, result);
   }
 
+  /** See {@link VectorUtilSupport#pqScratchDot}: {@code length} is a multiple of 64 floats. */
   public static float pqScratchDot(Object scratch, int offset1, int offset2, int length) {
     return impl.pqScratchDot(scratch, offset1, offset2, length);
   }
 
+  /** See {@link VectorUtilSupport#pqScratchSquareDistance}: {@code length} is a multiple of 64 floats. */
   public static float pqScratchSquareDistance(Object scratch, int offset1, int offset2, int length) {
     return impl.pqScratchSquareDistance(scratch, offset1, offset2, length);
   }

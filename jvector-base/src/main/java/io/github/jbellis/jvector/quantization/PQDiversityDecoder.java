@@ -89,8 +89,8 @@ final class PQDiversityDecoder {
 
     private float similarity(Scratch scratch, int candidate, int other) {
         // Rows belong to one decoder: score functions from different decoders may be used in turn on one thread. Callers
-        // that never mark prunes also start over here once the rows grow large.
-        if (scratch.owner != id || scratch.rowCount > MAX_ROWS) scratch.reset(id, rowLength, subspaces * width);
+        // that never mark prunes also start over here once the rows would outgrow MAX_ROWS (a comparison adds up to two).
+        if (scratch.owner != id || scratch.rowCount + 2 > MAX_ROWS) scratch.reset(id, rowLength, subspaces * width);
         scratch.reserve(2);
         int o = row(scratch, other);
         int c = scratch.find(candidate);
@@ -99,7 +99,7 @@ final class PQDiversityDecoder {
             float[] compared = scratch.compared;
             float dot = VectorUtil.pqDecodeAndCompare(codebooks, clusterCount, width, subspaces, vectors.getChunk(candidate),
                     vectors.getOffsetInChunk(candidate), scratch.rows, c * rowLength, o * rowLength, compared);
-            scratch.inverseNorms[c] = (float) (1 / Math.sqrt(compared[0]));
+            if (cosine) scratch.inverseNorms[c] = (float) (1 / Math.sqrt(compared[0]));
             return euclidean ? 1 / (1 + compared[1]) : score(scratch, dot, c, o);
         }
         if (euclidean) {
@@ -121,7 +121,7 @@ final class PQDiversityDecoder {
         r = scratch.add(node);
         float norm = VectorUtil.pqDecode(codebooks, clusterCount, width, subspaces, vectors.getChunk(node),
                 vectors.getOffsetInChunk(node), scratch.rows, r * rowLength);
-        scratch.inverseNorms[r] = (float) (1 / Math.sqrt(norm));
+        if (cosine) scratch.inverseNorms[r] = (float) (1 / Math.sqrt(norm));
         return r;
     }
 
@@ -160,7 +160,8 @@ final class PQDiversityDecoder {
          */
         void reserve(int n) {
             if (rowCount + n <= capacity) return;
-            int grown = Math.max(64, Integer.highestOneBit(rowCount + n) * 2);
+            // The next power of two that fits, so prunes within MAX_ROWS never hold more than MAX_ROWS rows.
+            int grown = Math.max(64, Integer.highestOneBit(rowCount + n - 1) << 1);
             rows = VectorUtil.pqDecodeScratch(grown * rowLength);
             inverseNorms = new float[grown];
             slotNodes = new int[2 * grown];

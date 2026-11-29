@@ -531,7 +531,8 @@ public interface VectorUtilSupport {
   /**
    * As {@link #pqDecode}, also comparing the decoded vector with the one already in {@code scratch} at
    * {@code otherOffset}. Returns their dot product; {@code result[0]} receives the decoded vector's squared norm and
-   * {@code result[1]} the squared distance between the two.
+   * {@code result[1]} the squared distance between the two. One pass serves every similarity: it is bound by the
+   * codebook reads, so the extra arithmetic costs little.
    */
   default float pqDecodeAndCompare(VectorFloat<?> codebooks, int clusterCount, int width, int subspaces,
                                    ByteSequence<?> code, int codeOffset, Object scratch, int offset,
@@ -539,12 +540,18 @@ public interface VectorUtilSupport {
     throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
   }
 
-  /** The dot product of two decoded vectors in {@link #pqDecodeScratch} scratch. */
+  /**
+   * The dot product of two decoded vectors in {@link #pqDecodeScratch} scratch; {@code length} is a multiple of 64
+   * floats (rows are padded with zeros to one).
+   */
   default float pqScratchDot(Object scratch, int offset1, int offset2, int length) {
     throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
   }
 
-  /** The squared distance between two decoded vectors in {@link #pqDecodeScratch} scratch. */
+  /**
+   * The squared distance between two decoded vectors in {@link #pqDecodeScratch} scratch; {@code length} is a
+   * multiple of 64 floats (rows are padded with zeros to one).
+   */
   default float pqScratchSquareDistance(Object scratch, int offset1, int offset2, int length) {
     throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
   }

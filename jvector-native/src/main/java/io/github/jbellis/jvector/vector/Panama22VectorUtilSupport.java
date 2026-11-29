@@ -81,11 +81,13 @@ class Panama22VectorUtilSupport extends PanamaVectorUtilSupport {
 
     @Override
     public float pqScratchDot(Object scratch, int offset1, int offset2, int length) {
+        assert (length & 63) == 0 : length;
         return rowDot((MemorySegment) scratch, 4L * offset1, 4L * offset2, length);
     }
 
     @Override
     public float pqScratchSquareDistance(Object scratch, int offset1, int offset2, int length) {
+        assert (length & 63) == 0 : length;
         return rowSquareDistance((MemorySegment) scratch, 4L * offset1, 4L * offset2, length);
     }
 
@@ -94,7 +96,7 @@ class Panama22VectorUtilSupport extends PanamaVectorUtilSupport {
         if (code.get() instanceof byte[]) return (byte[]) code.get();
         byte[] bytes = CODE.get();
         if (bytes.length < subspaces) CODE.set(bytes = new byte[subspaces]);
-        MemorySegment.copy((MemorySegment) code.get(), ValueLayout.JAVA_BYTE, offset, bytes, 0, subspaces);
+        MemorySegment.copy((MemorySegment) code.get(), ValueLayout.JAVA_BYTE, code.offset() + offset, bytes, 0, subspaces);
         return bytes;
     }
 
