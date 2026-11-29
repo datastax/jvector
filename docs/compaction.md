@@ -128,10 +128,12 @@ Candidates are sorted by exact score (descending). The compactor selects up to `
 for alpha in [1.0, 1.2]:
     for each candidate c (highest score first):
         if c is already selected: skip
-        if ∀ selected neighbor j: similarity(c, j) ≤ score(c) × alpha:
+        if ∀ selected neighbor j: similarity(c, j) ≤ threshold(score(c), alpha):
             select c
     if |selected| == maxDegree: stop
 ```
+
+`threshold(s, alpha)` is `s × alpha` for `s ≥ 0` and `s ÷ alpha` for a negative `s` (DOT_PRODUCT on vectors that are not unit length), so a larger alpha always keeps more candidates; the graph builder uses the same threshold (`VamanaDiversityProvider.diversityThreshold`). When the score and the similarity have the same sign this is Vamana's RobustPrune; with mixed signs the candidate is pruned, at every alpha, only if its score is the negative one.
 
 ### Cell join
 

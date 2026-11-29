@@ -19,6 +19,7 @@ package io.github.jbellis.jvector.graph.disk;
 import java.util.*;
 import java.util.concurrent.*;
 import io.github.jbellis.jvector.graph.*;
+import io.github.jbellis.jvector.graph.diversity.VamanaDiversityProvider;
 import io.github.jbellis.jvector.util.*;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -114,15 +115,17 @@ final class CompactVamanaDiversityProvider {
 
     /**
      * Checks if a candidate is diverse enough by ensuring it's closer to the base node
-     * than to any already-selected neighbor (scaled by alpha threshold).
+     * than to any already-selected neighbor, using {@link VamanaDiversityProvider#diversityThreshold}.
      */
     private boolean isDiverse(OnDiskGraphIndex.View cView, int cNode, VectorFloat<?> cVec, float cScore, float alpha, SelectedVecCache selectedCache) {
+        // the same sign-aware threshold as the graph builder's
+        float threshold = VamanaDiversityProvider.diversityThreshold(cScore, alpha);
         for (int j = 0; j < selectedCache.size; j++) {
             if (selectedCache.views[j] == cView && selectedCache.nodes[j] == cNode) {
                 return false; // already selected; don't add a duplicate
             }
             float sim = vsf.compare(cVec, selectedCache.vecs[j]);
-            if (sim > cScore * alpha) {
+            if (sim > threshold) {
                 return false;
             }
         }
