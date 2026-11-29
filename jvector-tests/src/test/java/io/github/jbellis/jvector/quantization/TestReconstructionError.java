@@ -111,12 +111,15 @@ public class TestReconstructionError extends RandomizedTest {
 
     @Test
     public void testBinaryQuantizationErrorMatchesStoredBits() {
-        // (0.6, -0.8) encodes to bits (1, 0), which restore to (1, 0): ((1 - 0.6)^2 + (0 + 0.8)^2) / 2 = 0.4
+        // (0.6, -0.8) restores to (0.7, -0.7), giving a mean squared error of 0.01.
         var bq = new BinaryQuantization(2);
         var v = vectorTypeSupport.createFloatVector(2);
+        assertEquals(0, bq.reconstructionError(v), 0);
         v.set(0, 0.6f);
+        v.set(1, -0.6f);
+        assertEquals(0, bq.reconstructionError(v), 0);
         v.set(1, -0.8f);
-        assertEquals(0.4, bq.reconstructionError(v), 1e-6);
+        assertEquals(0.01, bq.reconstructionError(v), 1e-6);
 
         // 100 dimensions spans two 64-bit words of the encoding
         for (int dimensions : new int[] {32, 100}) {
@@ -126,14 +129,18 @@ public class TestReconstructionError extends RandomizedTest {
             for (int i = 0; i < ravv.size(); i++) {
                 var vector = ravv.getVector(i);
                 long[] bits = bq.encode(vector);
+                double scale = 0;
+                for (int d = 0; d < dimensions; d++) {
+                    scale += Math.abs(vector.get(d));
+                }
+                scale /= dimensions;
                 double sum = 0;
                 for (int d = 0; d < dimensions; d++) {
-                    double restored = (bits[d / 64] >>> (d % 64) & 1) == 1 ? 1 : 0;
+                    double restored = (bits[d / 64] >>> (d % 64) & 1) == 1 ? scale : -scale;
                     double diff = restored - vector.get(d);
                     sum += diff * diff;
                 }
                 double expected = sum / dimensions;
-                // only the float rounding of each difference separates the two
                 assertEquals(expected, bq.reconstructionError(vector), 1e-6 * expected);
                 assertEquals(expected, errors[i], 1e-6 * expected);
             }

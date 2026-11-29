@@ -83,6 +83,10 @@ public interface VectorCompressor<T> {
      * Compute the mean squared error (MSE) for the given vector.
      *
      * MSE = (sum of squared errors over all dimensions) / (number of dimensions)
+     * <p>
+     * Compressors that decode (PQ, NVQ) report the error of the decoded vector. BQ has no decoder
+     * and reports the error at the best scale for its stored signs, a best case that isn't
+     * directly comparable with decoded error.
      * @param vector the vector to compute the reconstruction error for
      * @return the reconstruction error for the given vector
      */
