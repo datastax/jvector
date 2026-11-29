@@ -105,7 +105,7 @@ VectorFloat<?> query = dataset.getQueryVectors().get(0);
 SearchScoreProvider ssp = DefaultSearchScoreProvider.exact(query, vsf, graphRavv);
 // A slightly more complex overload of `search` which adds three extra parameters.
 // Right now we only care about `rerankK`.
-SearchResult sr = searcher.search(ssp, topK, rerankK, 0.0f, 0.0f, Bits.ALL);
+SearchResult sr = searcher.search(ssp, topK, rerankK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
 ```
 
 The code from this tutorial is available in [`DiskIntro.java`](../../jvector-examples/src/main/java/io/github/jbellis/jvector/example/tutorial/DiskIntro.java). Run it from the root of this repo using
