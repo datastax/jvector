@@ -33,7 +33,7 @@ import jdk.incubator.vector.VectorOperators;
 /**
  * VectorUtilSupport using Highway kernels and inherited Panama operations.
  */
-class NativeVectorUtilSupport extends PanamaVectorUtilSupport
+class NativeVectorUtilSupport extends Panama22VectorUtilSupport
 {
     private static final boolean REQUIRE_NATIVE_ASH = "native".equalsIgnoreCase(
             System.getProperty("jvector.vectorization_provider", "").trim());

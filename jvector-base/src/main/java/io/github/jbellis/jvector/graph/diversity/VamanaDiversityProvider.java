@@ -44,6 +44,7 @@ public class VamanaDiversityProvider implements DiversityProvider {
      * @return the fraction of short edges (neighbors within alpha=1.0)
      */
     public double retainDiverse(NodeArray neighbors, int maxDegree, int diverseBefore, BitSet selected) {
+        scoreProvider.beginDiversityPrune();
         for (int i = 0; i < min(diverseBefore, maxDegree); i++) {
             selected.set(i);
         }

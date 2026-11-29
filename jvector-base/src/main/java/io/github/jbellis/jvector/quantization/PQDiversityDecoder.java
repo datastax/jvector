@@ -1,0 +1,196 @@
+/*
+ * Copyright DataStax, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.github.jbellis.jvector.quantization;
+
+import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.util.RamUsageEstimator;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorUtil;
+import io.github.jbellis.jvector.vector.types.VectorFloat;
+
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Scores diversity from PQ codes decoded once per prune. A prune compares each candidate with up to a few dozen
+ * neighbors; scoring each pair from the codebooks reads both vectors' centroids at scattered positions, while this
+ * decodes each vector once into a row of dense floats and compares rows. A candidate's first comparison decodes it in
+ * the same pass. Scores equal the pair kernel's up to float rounding. Immutable and shared by building threads; each
+ * thread decodes into its own scratch.
+ */
+final class PQDiversityDecoder {
+    // A thread runs one prune at a time, so all decoders on a thread share one scratch: memory stays at the threads'
+    // largest prunes, however many indexes are building.
+    private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
+    private static final int MAX_ROWS = 256;
+    // Identifies the decoder a scratch's rows belong to, without the scratch keeping the decoder (and its vectors) alive.
+    private static final AtomicLong IDS = new AtomicLong();
+
+    private final long id = IDS.incrementAndGet();
+    private static final long SHALLOW_BYTES = RamUsageEstimator.shallowSizeOfInstance(PQDiversityDecoder.class);
+
+    private final PQVectors vectors;
+    // Which similarity, as flags: dot product when neither is set.
+    private final boolean euclidean, cosine;
+    private final VectorFloat<?> codebooks;
+    private final int clusterCount, width, subspaces, rowLength;
+
+    private PQDiversityDecoder(PQVectors vectors, VectorSimilarityFunction similarity, int width) {
+        var pq = vectors.pq;
+        this.vectors = vectors;
+        this.euclidean = similarity == VectorSimilarityFunction.EUCLIDEAN;
+        this.cosine = similarity == VectorSimilarityFunction.COSINE;
+        this.codebooks = pq.codebookLayout().codebooks;
+        this.clusterCount = pq.getClusterCount();
+        this.width = width;
+        this.subspaces = pq.getSubspaceCount();
+        // Rows are padded with zeros to a multiple of 64 floats, so any provider's row comparisons can run in whole
+        // vectors; the padding adds nothing to a dot product or distance.
+        this.rowLength = (subspaces * width + 63) & ~63;
+    }
+
+    /** A decoder for these vectors, or null when their codebooks don't support it (the pair kernel scores them). */
+    static PQDiversityDecoder create(PQVectors vectors, VectorSimilarityFunction similarity) {
+        var layout = vectors.pq.codebookLayout();
+        int width = layout.minWidth;
+        // Only uniform, unpadded layouts: subspace m's centroids start at clusterCount * width * m.
+        if (width != layout.maxWidth || layout.dimBase.length == 0 || !VectorUtil.pqDecodeSupported(width)) return null;
+        return new PQDiversityDecoder(vectors, similarity, width);
+    }
+
+    /** This decoder alone: its codebooks and vectors belong to the PQVectors, and its rows to the building threads. */
+    long ramBytesUsed() {
+        return SHALLOW_BYTES;
+    }
+
+    /** Forgets the decoded vectors, so a prune never reads a code that changed after an earlier one decoded it. */
+    void reset() {
+        SCRATCH.get().reset(id, rowLength, subspaces * width);
+    }
+
+    ScoreFunction.ApproximateScoreFunction scoreFunctionFor(int candidate) {
+        var scratch = SCRATCH.get();
+        return other -> similarity(scratch, candidate, other);
+    }
+
+    private float similarity(Scratch scratch, int candidate, int other) {
+        // Rows belong to one decoder: score functions from different decoders may be used in turn on one thread. Callers
+        // that never mark prunes also start over here once the rows grow large.
+        if (scratch.owner != id || scratch.rowCount > MAX_ROWS) scratch.reset(id, rowLength, subspaces * width);
+        scratch.reserve(2);
+        int o = row(scratch, other);
+        int c = scratch.find(candidate);
+        if (c < 0) {
+            c = scratch.add(candidate);
+            float[] compared = scratch.compared;
+            float dot = VectorUtil.pqDecodeAndCompare(codebooks, clusterCount, width, subspaces, vectors.getChunk(candidate),
+                    vectors.getOffsetInChunk(candidate), scratch.rows, c * rowLength, o * rowLength, compared);
+            scratch.inverseNorms[c] = (float) (1 / Math.sqrt(compared[0]));
+            return euclidean ? 1 / (1 + compared[1]) : score(scratch, dot, c, o);
+        }
+        if (euclidean) {
+            return 1 / (1 + VectorUtil.pqScratchSquareDistance(scratch.rows, c * rowLength, o * rowLength, rowLength));
+        }
+        return score(scratch, VectorUtil.pqScratchDot(scratch.rows, c * rowLength, o * rowLength, rowLength), c, o);
+    }
+
+    // Same scaling as PQVectors.diversityFunctionFor's pair-kernel scores.
+    private float score(Scratch scratch, float dot, int c, int o) {
+        if (!cosine) return (1 + dot) / 2;
+        return (1 + dot * scratch.inverseNorms[c] * scratch.inverseNorms[o]) / 2;
+    }
+
+    /** The row holding node, decoding it first if needed. */
+    private int row(Scratch scratch, int node) {
+        int r = scratch.find(node);
+        if (r >= 0) return r;
+        r = scratch.add(node);
+        float norm = VectorUtil.pqDecode(codebooks, clusterCount, width, subspaces, vectors.getChunk(node),
+                vectors.getOffsetInChunk(node), scratch.rows, r * rowLength);
+        scratch.inverseNorms[r] = (float) (1 / Math.sqrt(norm));
+        return r;
+    }
+
+    /** One thread's decoded rows, and an open-addressing map from node to row valid only for the current prune. */
+    private static final class Scratch {
+        final float[] compared = new float[2];
+        long owner;
+        int rowLength, decodedLength, rowCount, capacity;
+        Object rows; // the provider's decode scratch (VectorUtil.pqDecodeScratch), capacity rows of rowLength floats
+        float[] inverseNorms = new float[0];
+        // Power-of-two length; a slot is in use only while its stamp equals the current prune.
+        int[] slotNodes = new int[2], slotRows = new int[2], slotPrunes = new int[2];
+        int prune = 1;
+
+        void reset(long owner, int rowLength, int decodedLength) {
+            this.owner = owner;
+            // Fresh (zeroed) rows when the layout changes, so the padding after each decoded vector stays zero.
+            if (rowLength != this.rowLength || decodedLength != this.decodedLength) {
+                this.rowLength = rowLength;
+                this.decodedLength = decodedLength;
+                capacity = 0;
+                rows = null;
+            }
+            rowCount = 0;
+            if (prune == Integer.MAX_VALUE) {
+                // Never let a stamp from an old prune match a new one.
+                Arrays.fill(slotPrunes, 0);
+                prune = 0;
+            }
+            prune++;
+        }
+
+        /**
+         * Room for n more rows. Growing forgets this prune's rows (they are decoded again on use), so it happens only
+         * before a comparison reads any.
+         */
+        void reserve(int n) {
+            if (rowCount + n <= capacity) return;
+            int grown = Math.max(64, Integer.highestOneBit(rowCount + n) * 2);
+            rows = VectorUtil.pqDecodeScratch(grown * rowLength);
+            inverseNorms = new float[grown];
+            slotNodes = new int[2 * grown];
+            slotRows = new int[2 * grown];
+            slotPrunes = new int[2 * grown];
+            capacity = grown;
+            rowCount = 0;
+            prune = 1;
+        }
+
+        int find(int node) {
+            int mask = slotNodes.length - 1;
+            for (int i = mix(node) & mask; slotPrunes[i] == prune; i = (i + 1) & mask) {
+                if (slotNodes[i] == node) return slotRows[i];
+            }
+            return -1;
+        }
+
+        /** A new row for a node not yet in this prune's map; reserve() has made room. */
+        int add(int node) {
+            int mask = slotNodes.length - 1, i = mix(node) & mask;
+            while (slotPrunes[i] == prune) i = (i + 1) & mask;
+            slotNodes[i] = node;
+            slotRows[i] = rowCount;
+            slotPrunes[i] = prune;
+            return rowCount++;
+        }
+
+        private static int mix(int node) {
+            return node * 0x9E3779B9;
+        }
+    }
+}

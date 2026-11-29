@@ -1,0 +1,148 @@
+/*
+ * Copyright DataStax, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.github.jbellis.jvector.quantization;
+
+import com.carrotsearch.randomizedtesting.RandomizedTest;
+import com.carrotsearch.randomizedtesting.annotations.ThreadLeakScope;
+import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorUtil;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.VectorFloat;
+import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
+import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.ForkJoinPool;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+
+/**
+ * Diversity scores from decoded PQ vectors (PQDiversityDecoder) match the pair kernel's for every similarity, at the
+ * subspace widths the providers decode, for immutable and mutable vectors of a model with a non-zero global centroid.
+ */
+@ThreadLeakScope(ThreadLeakScope.Scope.NONE)
+public class TestPQDiversityDecoding extends RandomizedTest {
+    private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
+    private static final int SUBSPACES = 16, VECTORS = 2000;
+
+    @Test
+    public void testScoresMatchPairKernel() {
+        for (int width : new int[] {6, 8, 12}) {
+            var random = new Random(width);
+            int dimension = SUBSPACES * width;
+            List<VectorFloat<?>> vectors = randomVectors(random, dimension);
+            var ravv = new ListRandomAccessVectorValues(vectors, dimension);
+            var pq = ProductQuantization.compute(ravv, SUBSPACES, 256, true);
+            var mutable = new MutablePQVectors(pq);
+            for (int i = 0; i < VECTORS; i++) mutable.encodeAndSet(i, vectors.get(i));
+            for (PQVectors pqv : new PQVectors[] {pq.encodeAll(ravv, ForkJoinPool.commonPool()), mutable}) {
+                for (var vsf : VectorSimilarityFunction.values()) {
+                    if (VectorUtil.pqDecodeSupported(width)) {
+                        assertNotNull("width " + width + " should decode", PQDiversityDecoder.create(pqv, vsf));
+                    }
+                    for (int prune = 0; prune < 100; prune++) {
+                        pqv.beginDiversityPrune();
+                        int[] neighbors = random.ints(8, 0, VECTORS).toArray();
+                        // Several candidates per prune, so neighbors and candidates are reused as rows.
+                        for (int c = 0; c < 4; c++) {
+                            int candidate = random.nextInt(VECTORS);
+                            var scores = pqv.diversityFunctionFor(candidate, vsf);
+                            for (int neighbor : neighbors) {
+                                assertEquals("width " + width + " " + vsf + " " + candidate + "/" + neighbor,
+                                             pairScore(pqv, vsf, candidate, neighbor), scores.similarityTo(neighbor), 1e-5f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Prunes larger than the decoder's row limit, and score functions of two vector sets used in turn on one thread. */
+    @Test
+    public void testLargePrunesAndInterleavedVectors() {
+        int width = 8, dimension = SUBSPACES * width;
+        var random = new Random(7);
+        List<VectorFloat<?>> vectors = randomVectors(random, dimension);
+        var ravv = new ListRandomAccessVectorValues(vectors, dimension);
+        var pq = ProductQuantization.compute(ravv, SUBSPACES, 256, true);
+        PQVectors first = pq.encodeAll(ravv, ForkJoinPool.commonPool());
+        var second = new MutablePQVectors(pq);
+        for (int i = 0; i < VECTORS; i++) second.encodeAndSet(i, vectors.get((i + 1) % VECTORS));
+        for (var vsf : VectorSimilarityFunction.values()) {
+            first.beginDiversityPrune();
+            var a = first.diversityFunctionFor(3, vsf);
+            var b = second.diversityFunctionFor(3, vsf);
+            for (int i = 0; i < VECTORS; i++) {
+                assertEquals(vsf + " first " + i, pairScore(first, vsf, 3, i), a.similarityTo(i), 1e-5f);
+                assertEquals(vsf + " second " + i, pairScore(second, vsf, 3, i), b.similarityTo(i), 1e-5f);
+            }
+        }
+    }
+
+    /** A code that changes between prunes is decoded again. */
+    @Test
+    public void testNewPruneSeesChangedCodes() {
+        int width = 8, dimension = SUBSPACES * width;
+        var random = new Random(42);
+        List<VectorFloat<?>> vectors = randomVectors(random, dimension);
+        var pq = ProductQuantization.compute(new ListRandomAccessVectorValues(vectors, dimension), SUBSPACES, 256, true);
+        var pqv = new MutablePQVectors(pq);
+        for (int i = 0; i < VECTORS; i++) pqv.encodeAndSet(i, vectors.get(i));
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        pqv.beginDiversityPrune();
+        pqv.diversityFunctionFor(0, vsf).similarityTo(1);
+        pqv.encodeAndSet(1, vectors.get(2));
+        pqv.beginDiversityPrune();
+        assertEquals(pairScore(pqv, vsf, 0, 1), pqv.diversityFunctionFor(0, vsf).similarityTo(1), 1e-5f);
+    }
+
+    private static List<VectorFloat<?>> randomVectors(Random random, int dimension) {
+        List<VectorFloat<?>> vectors = new ArrayList<>();
+        for (int i = 0; i < VECTORS; i++) {
+            var v = vts.createFloatVector(dimension);
+            for (int d = 0; d < dimension; d++) v.set(d, (float) random.nextGaussian() * 0.1f + 0.3f);
+            vectors.add(v);
+        }
+        return vectors;
+    }
+
+    /** The pair kernel's score, scaled as PQVectors.diversityFunctionFor scales it. */
+    private static float pairScore(PQVectors pqv, VectorSimilarityFunction vsf, int a, int b) {
+        var pq = pqv.pq;
+        var layout = pq.codebookLayout();
+        var chunkA = pqv.getChunk(a);
+        var chunkB = pqv.getChunk(b);
+        int offsetA = pqv.getOffsetInChunk(a), offsetB = pqv.getOffsetInChunk(b);
+        float pair = VectorUtil.pqCodePairSimilarity(vsf != VectorSimilarityFunction.EUCLIDEAN, layout.codebooks,
+                pq.getClusterCount(), layout.subspaceOffsets, layout.subspaceWidths, layout.minWidth, layout.maxWidth,
+                layout.dimBase, chunkA, offsetA, chunkB, offsetB);
+        switch (vsf) {
+            case DOT_PRODUCT:
+                return (1 + pair) / 2;
+            case COSINE:
+                float norms = pq.reconstructedSquaredNorm(chunkA, offsetA) * pq.reconstructedSquaredNorm(chunkB, offsetB);
+                return (1 + pair / (float) Math.sqrt(norms)) / 2;
+            default:
+                return 1 / (1 + pair);
+        }
+    }
+}

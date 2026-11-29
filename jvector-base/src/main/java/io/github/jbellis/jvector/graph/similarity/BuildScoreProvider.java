@@ -122,6 +122,13 @@ public interface BuildScoreProvider {
     }
 
     /**
+     * Called at the start of each diversity prune, before its {@link #diversityScoreFunctionFor} calls. Providers that
+     * keep per-prune state reset it here.
+     */
+    default void beginDiversityPrune() {
+    }
+
+    /**
      * Returns a BSP that performs exact score comparisons using the given RandomAccessVectorValues and VectorSimilarityFunction.
      *
      * Helper method for the special case that mapping between graph node IDs and ravv ordinals is the identity function.
@@ -235,6 +242,11 @@ public interface BuildScoreProvider {
             @Override
             public void releaseBuildCaches() {
                 pqv.releaseBuildCaches();
+            }
+
+            @Override
+            public void beginDiversityPrune() {
+                pqv.beginDiversityPrune();
             }
 
             @Override

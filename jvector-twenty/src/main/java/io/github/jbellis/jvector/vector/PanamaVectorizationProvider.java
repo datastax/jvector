@@ -32,7 +32,12 @@ public class PanamaVectorizationProvider extends VectorizationProvider
     private final VectorTypeSupport vectorTypeSupport;
 
     public PanamaVectorizationProvider() {
-        this.vectorUtilSupport = new PanamaVectorUtilSupport();
+        this(new PanamaVectorUtilSupport());
+    }
+
+    /** For Panama support with more capable JDKs' features (see Panama22VectorizationProvider). */
+    protected PanamaVectorizationProvider(VectorUtilSupport vectorUtilSupport) {
+        this.vectorUtilSupport = vectorUtilSupport;
         LOG.info("Preferred f32 species is " + FloatVector.SPECIES_PREFERRED.vectorBitSize());
         this.vectorTypeSupport = new ArrayVectorProvider();
     }

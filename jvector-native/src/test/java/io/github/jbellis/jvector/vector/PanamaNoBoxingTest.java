@@ -46,7 +46,8 @@ class PanamaNoBoxingTest {
     private static final int FREQ_INLINE_SIZE = 325;    // C2 FreqInlineSize: never inlined above this
 
     private static final Class<?>[] PANAMA_CLASSES = {PanamaVectorUtilSupport.class, PanamaASHKernels.class,
-            PanamaASHProjection.class, PanamaASHProjection.Int8.class, PanamaASHProjection.Fp16.class};
+            PanamaASHProjection.class, PanamaASHProjection.Int8.class, PanamaASHProjection.Fp16.class,
+            Panama22VectorUtilSupport.class};
 
     private static final String VF = "Lio/github/jbellis/jvector/vector/types/VectorFloat;";
     private static final String BS = "Lio/github/jbellis/jvector/vector/types/ByteSequence;";
@@ -68,6 +69,10 @@ class PanamaNoBoxingTest {
             "nvqDotProduct8bit", "nvqSquareL2Distance8bit", "nvqQuantize8bit",
             "dotProduct(" + VF + "I" + VF + "II)F", "squareDistance(" + VF + "I" + VF + "II)F",
             "dotProduct(" + BS + BS + ")F", "squareDistance(" + BS + BS + ")F", "cosine(" + BS + BS + ")F",
+            "pqDecodeCompare8", "pqDecodeCompare12", "pqDecodeCompare6", "decodeDot8", "decodeDot12", "decodeDot6",
+            "rowDot", "rowSquareDistance",
+            // Not listed: pqDecode8/12/6 and decode8/12/6 decode one code and stay below the limit; they take and return
+            // only arrays, segments and primitives, so inlining them cannot box a vector.
     };
 
     @Test

@@ -54,7 +54,7 @@ public class ImmutablePQVectors extends PQVectors {
     /** Cached vector storage, the centroid-pair tables created so far, and the model. Allocates nothing. */
     @Override
     public long ramBytesUsed() {
-        return retainedBytes + pairTableBytes() + pq.ramBytesUsed();
+        return retainedBytes + pairTableBytes() + diversityDecoderBytes() + pq.ramBytesUsed();
     }
 
     @Override

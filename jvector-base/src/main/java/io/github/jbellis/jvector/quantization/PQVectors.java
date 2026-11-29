@@ -53,6 +53,10 @@ public abstract class PQVectors implements CompressedVectors {
     // product and cosine, index 1 squared distance. Created on first use and kept with these vectors, not the model,
     // so a model shared with searchers does not keep a build's tables.
     private final AtomicReferenceArray<VectorFloat<?>> pairTables = new AtomicReferenceArray<>(2);
+    // Decode-once diversity scorers (see PQDiversityDecoder) by similarity, created on first use; a set bit in
+    // noDiversityDecoder marks a similarity whose codes the pair kernel scores instead.
+    private final AtomicReferenceArray<PQDiversityDecoder> diversityDecoders = new AtomicReferenceArray<>(VectorSimilarityFunction.values().length);
+    private volatile int noDiversityDecoder;
 
     protected PQVectors(ProductQuantization pq) {
         this.pq = pq;
@@ -356,16 +360,47 @@ public abstract class PQVectors implements CompressedVectors {
         }
     }
 
+    /**
+     * Starts a new diversity prune on this thread: {@link #diversityFunctionFor} may reuse the vectors it decoded
+     * within a prune, never across prunes.
+     */
+    public void beginDiversityPrune() {
+        for (int i = 0; i < diversityDecoders.length(); i++) {
+            var decoder = diversityDecoders.get(i);
+            if (decoder != null) decoder.reset();
+        }
+    }
+
+    /** The decoder for the similarity, or null when the pair kernel scores these codes. */
+    private PQDiversityDecoder diversityDecoder(VectorSimilarityFunction similarityFunction) {
+        int i = similarityFunction.ordinal();
+        var decoder = diversityDecoders.get(i);
+        if (decoder != null || (noDiversityDecoder & (1 << i)) != 0) return decoder;
+        // Racing threads may each create one; either is equivalent.
+        decoder = PQDiversityDecoder.create(this, similarityFunction);
+        if (decoder == null) {
+            synchronized (diversityDecoders) {
+                noDiversityDecoder |= 1 << i;
+            }
+        } else {
+            diversityDecoders.set(i, decoder);
+        }
+        return decoder;
+    }
+
     @Override
     public ScoreFunction.ApproximateScoreFunction diversityFunctionFor(int node1, VectorSimilarityFunction similarityFunction) {
         // A build makes one of these per candidate for a few comparisons, so it does no setup: each comparison
-        // reads these vectors' centroid-pair table (wide subspaces) or the model's codebooks.
+        // reads these vectors' centroid-pair table (wide subspaces), rows decoded once per prune (PQDiversityDecoder),
+        // or the model's codebooks.
         var node1Chunk = getChunk(node1);
         var node1Offset = getOffsetInChunk(node1);
         // The table path is a separate copy of the switch below, so each lambda calls one scorer and stays small
         // enough for the JIT to inline.
         var table = pairTable(similarityFunction);
         if (table != null) return tableDiversityFunctionFor(node1Chunk, node1Offset, similarityFunction, table);
+        var decoder = diversityDecoder(similarityFunction);
+        if (decoder != null) return decoder.scoreFunctionFor(node1);
         var layout = pq.codebookLayout();
         int clusterCount = pq.getClusterCount();
 
@@ -566,7 +601,18 @@ public abstract class PQVectors implements CompressedVectors {
      */
     @Override
     public long ramBytesUsed() {
-        return pq.ramBytesUsed() + storageBytes() + pairTableBytes();
+        return pq.ramBytesUsed() + storageBytes() + pairTableBytes() + diversityDecoderBytes();
+    }
+
+    /** The decode-once diversity scorers' slots and the scorers themselves (their scratch is per thread, not here). */
+    protected long diversityDecoderBytes() {
+        long bytes = RamUsageEstimator.shallowSizeOf(diversityDecoders)
+                + RamUsageEstimator.sizeOfArray(diversityDecoders.length(), RamUsageEstimator.NUM_BYTES_OBJECT_REF);
+        for (int i = 0; i < diversityDecoders.length(); i++) {
+            var decoder = diversityDecoders.get(i);
+            if (decoder != null) bytes += decoder.ramBytesUsed();
+        }
+        return bytes;
     }
 
     /**

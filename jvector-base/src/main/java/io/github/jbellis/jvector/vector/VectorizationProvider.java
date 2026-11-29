@@ -75,6 +75,15 @@ public abstract class VectorizationProvider {
   /** The minimal version of Java that has the bugfix for JDK-8301190. */
   private static final Version VERSION_JDK8301190_FIXED = Version.parse("20.0.2");
 
+  /** The JDK 22+ Panama provider where its classes are present (the native module), else the JDK 20 one. */
+  private static Class<?> panamaProviderClass() throws ClassNotFoundException {
+    try {
+      return Class.forName("io.github.jbellis.jvector.vector.Panama22VectorizationProvider");
+    } catch (ClassNotFoundException | UnsupportedClassVersionError e) {
+      return Class.forName("io.github.jbellis.jvector.vector.PanamaVectorizationProvider");
+    }
+  }
+
   // visible for tests
   static VectorizationProvider lookup(boolean testMode) {
     String forcedProvider = System.getProperty("jvector.vectorization_provider");
@@ -84,7 +93,7 @@ public abstract class VectorizationProvider {
           return new DefaultVectorizationProvider();
         case "panama":
           try {
-            return (VectorizationProvider) Class.forName("io.github.jbellis.jvector.vector.PanamaVectorizationProvider").getConstructor().newInstance();
+            return (VectorizationProvider) panamaProviderClass().getConstructor().newInstance();
           } catch (Throwable e) {
             throw new RuntimeException("Failed to load forced PanamaVectorizationProvider", e);
           }
@@ -161,7 +170,7 @@ public abstract class VectorizationProvider {
       }
 
       try {
-        var provider = (VectorizationProvider) Class.forName("io.github.jbellis.jvector.vector.PanamaVectorizationProvider").getConstructor().newInstance();
+        var provider = (VectorizationProvider) panamaProviderClass().getConstructor().newInstance();
         LOG.info("Java incubating Vector API enabled. Using PanamaVectorizationProvider.");
         return provider;
       } catch (UnsupportedOperationException uoe) {

@@ -308,6 +308,34 @@ public final class VectorUtil {
     return impl.pqCodePairUsesTable(minWidth);
   }
 
+  public static boolean pqDecodeSupported(int width) {
+    return impl.pqDecodeSupported(width);
+  }
+
+  public static Object pqDecodeScratch(int floats) {
+    return impl.pqDecodeScratch(floats);
+  }
+
+  public static float pqDecode(VectorFloat<?> codebooks, int clusterCount, int width, int subspaces,
+                               ByteSequence<?> code, int codeOffset, Object scratch, int offset) {
+    return impl.pqDecode(codebooks, clusterCount, width, subspaces, code, codeOffset, scratch, offset);
+  }
+
+  public static float pqDecodeAndCompare(VectorFloat<?> codebooks, int clusterCount, int width, int subspaces,
+                                         ByteSequence<?> code, int codeOffset, Object scratch, int offset,
+                                         int otherOffset, float[] result) {
+    return impl.pqDecodeAndCompare(codebooks, clusterCount, width, subspaces, code, codeOffset, scratch, offset,
+                                   otherOffset, result);
+  }
+
+  public static float pqScratchDot(Object scratch, int offset1, int offset2, int length) {
+    return impl.pqScratchDot(scratch, offset1, offset2, length);
+  }
+
+  public static float pqScratchSquareDistance(Object scratch, int offset1, int offset2, int length) {
+    return impl.pqScratchSquareDistance(scratch, offset1, offset2, length);
+  }
+
   public static float pqCodePairSimilarity(boolean dot, VectorFloat<?> codebooks, int clusterCount,
                                           int[] subspaceOffsets, int[] subspaceWidths, int minWidth, int maxWidth, int[] dimBase,
                                           ByteSequence<?> code1, int offset1, ByteSequence<?> code2, int offset2) {
