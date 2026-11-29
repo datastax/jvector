@@ -330,17 +330,27 @@ public class KMeansPlusPlusClusterer {
         for (int b = 0; b < blocks.length; b++) {
             int from = b * BLOCK, count = Math.min(BLOCK, pointCount - from);
             var block = vectorTypeSupport.createFloatVector(count * dimension);
-            for (int i = 0; i < count; i++) {
-                var vector = point.apply(from + i);
-                for (int j = 0; j < dimension; j++) {
-                    float x = vector.get(offset + j);
-                    assert Float.isFinite(x) : "point " + (from + i) + " contains non-finite value";
-                    block.set(j * count + i, x);
-                }
-            }
+            fillBlock(point, from, count, offset, dimension, block);
             blocks[b] = block;
         }
         return blocks;
+    }
+
+    /**
+     * Copies one block for {@link #blocks}. A method of its own, called once per block, so the JIT compiles it from
+     * whole calls; as a loop inside blocks, it was compiled on stack mid-call with the block loop's exit unseen, and
+     * every thread deoptimized when it left that loop.
+     */
+    private static void fillBlock(IntFunction<VectorFloat<?>> point, int from, int count, int offset, int dimension,
+                                  VectorFloat<?> block) {
+        for (int i = 0; i < count; i++) {
+            var vector = point.apply(from + i);
+            for (int j = 0; j < dimension; j++) {
+                float x = vector.get(offset + j);
+                assert Float.isFinite(x) : "point " + (from + i) + " contains non-finite value";
+                block.set(j * count + i, x);
+            }
+        }
     }
 
     /** Copies point i out of the blocks into dest at destOffset. */

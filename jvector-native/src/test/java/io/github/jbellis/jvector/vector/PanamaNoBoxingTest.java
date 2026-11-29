@@ -57,6 +57,7 @@ class PanamaNoBoxingTest {
             "ashSymmetricOffsetBinary", "ashMaskedAddFlat", "ashMaskedAdd4",
             "pairDot8", "pairDistance8", "pairDot4", "pairDistance4", "pairDot2", "pairDistance2",
             "pairPadded512", "pairPadded256", "pairPadded128", "pairPadded64", "pairTable512", "pairTable256",
+            "closestCentroidsGroup", "updateMinima",
     };
 
     @Test

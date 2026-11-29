@@ -470,25 +470,8 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         VectorFloat<?> block = vectorTypeSupport.createFloatVector(maxWidth * count);
         int[] nearest = new int[count];
         for (int m = 0; m < M; m++) {
-            int width = subvectorSizesAndOffsets[m][0], offset = subvectorSizesAndOffsets[m][1];
-            for (int i = 0; i < count; i++) {
-                VectorFloat<?> vector = vectors[i];
-                for (int j = 0; j < width; j++) {
-                    float x = 0;
-                    if (vector != null) {
-                        x = vector.get(offset + j);
-                        if (globalCentroid != null) {
-                            x -= globalCentroid.get(offset + j);
-                        }
-                    }
-                    block.set(j * count + i, x);
-                }
-            }
-            if (!VectorUtil.tryClosestCentroids(block, count, width, codebooks[m], clusterCount, nearest)) {
+            if (!encodeSubspace(m, vectors, count, block, nearest, codes)) {
                 return false;
-            }
-            for (int i = 0; i < count; i++) {
-                codes[i].set(m, (byte) nearest[i]);
             }
         }
         for (int i = 0; i < count; i++) {
@@ -497,6 +480,37 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
             } else {
                 recordCode(codes[i], 0);
             }
+        }
+        return true;
+    }
+
+    /**
+     * Encodes subspace m of the block's vectors: copies their coordinates, less the global centroid's (a null vector as
+     * zeros), into block, then writes each one's nearest centroid. A method of its own, called once per subspace, so the
+     * JIT compiles it from whole calls; as a loop inside encodeBlockUnweighted, it was compiled on stack mid-call with
+     * the subspace loop's exit unseen, and every thread deoptimized when it left that loop.
+     */
+    private boolean encodeSubspace(int m, VectorFloat<?>[] vectors, int count, VectorFloat<?> block, int[] nearest,
+                                   ByteSequence<?>[] codes) {
+        int width = subvectorSizesAndOffsets[m][0], offset = subvectorSizesAndOffsets[m][1];
+        for (int i = 0; i < count; i++) {
+            VectorFloat<?> vector = vectors[i];
+            for (int j = 0; j < width; j++) {
+                float x = 0;
+                if (vector != null) {
+                    x = vector.get(offset + j);
+                    if (globalCentroid != null) {
+                        x -= globalCentroid.get(offset + j);
+                    }
+                }
+                block.set(j * count + i, x);
+            }
+        }
+        if (!VectorUtil.tryClosestCentroids(block, count, width, codebooks[m], clusterCount, nearest)) {
+            return false;
+        }
+        for (int i = 0; i < count; i++) {
+            codes[i].set(m, (byte) nearest[i]);
         }
         return true;
     }
