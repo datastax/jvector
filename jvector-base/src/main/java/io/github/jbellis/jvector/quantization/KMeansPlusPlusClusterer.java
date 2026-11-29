@@ -27,6 +27,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.IntFunction;
 
 import static io.github.jbellis.jvector.util.MathUtil.square;
 import static io.github.jbellis.jvector.vector.VectorUtil.*;
@@ -56,10 +57,12 @@ public class KMeansPlusPlusClusterer {
     // number of centroids to compute
     private final int k;
 
-    // the points to train on
+    // the points to train on; null when given only as blocks, which unweighted clustering needs alone
     private final VectorFloat<?>[] points;
-    // the same points in blocks of up to BLOCK, each stored one dimension per row (see byDimension)
+    // the same points in blocks of up to BLOCK, each stored one dimension per row (see blocks)
     private final VectorFloat<?>[] blocks;
+    private final int pointCount;
+    private final int dimension;
     // the cluster each point is assigned to
     private final int[] assignments;
     // the centroids of each cluster, as one big k*M-dimension vector
@@ -87,7 +90,8 @@ public class KMeansPlusPlusClusterer {
     }
 
     private KMeansPlusPlusClusterer(VectorFloat<?>[] points, VectorFloat<?>[] blocks, int k, float anisotropicThreshold) {
-        this(points, blocks, chooseInitialCentroids(points, blocks, k), anisotropicThreshold);
+        this(points, blocks, points.length, dimensionOf(points),
+             chooseInitialCentroids(blocks, points.length, dimensionOf(points), k), anisotropicThreshold);
     }
 
     /**
@@ -103,11 +107,26 @@ public class KMeansPlusPlusClusterer {
      *        anisotropicThreshold is only valid when the supplied points are normalized to unit length.
      */
     public KMeansPlusPlusClusterer(VectorFloat<?>[] points, VectorFloat<?> centroids, float anisotropicThreshold) {
-        this(points, byDimension(points), centroids, anisotropicThreshold);
+        this(points, byDimension(points), points.length, points[0].length(), centroids, anisotropicThreshold);
     }
 
-    private KMeansPlusPlusClusterer(VectorFloat<?>[] points, VectorFloat<?>[] blocks, VectorFloat<?> centroids,
-                                    float anisotropicThreshold) {
+    /**
+     * Unweighted k-means over {@code pointCount} points of the given dimension held only in blocks (see
+     * {@link #blocks}), with k-means++ seeding. Callers whose points are parts of other vectors, like PQ subspaces,
+     * then need not copy each point into a vector of its own.
+     */
+    static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, int k) {
+        return new KMeansPlusPlusClusterer(null, blocks, pointCount, dimension,
+                                           chooseInitialCentroids(blocks, pointCount, dimension, k), UNWEIGHTED);
+    }
+
+    /** As {@link #ofBlocks(VectorFloat[], int, int, int)}, starting from the given centroids (which are copied). */
+    static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, VectorFloat<?> centroids) {
+        return new KMeansPlusPlusClusterer(null, blocks, pointCount, dimension, centroids, UNWEIGHTED);
+    }
+
+    private KMeansPlusPlusClusterer(VectorFloat<?>[] points, VectorFloat<?>[] blocks, int pointCount, int dimension,
+                                    VectorFloat<?> centroids, float anisotropicThreshold) {
         if (Float.isNaN(anisotropicThreshold) || anisotropicThreshold < -1.0 || anisotropicThreshold >= 1.0) {
             // We use the weight function I(t >= T) from section 3.2 of the AVQ paper, which only considers
             // quantization loss when the dot product is above a threshold T.  For unit vectors, the dot product
@@ -115,9 +134,14 @@ public class KMeansPlusPlusClusterer {
             throw new IllegalArgumentException("Valid range for anisotropic threshold T is -1.0 <= t < 1.0");
         }
 
+        if (points == null && anisotropicThreshold != UNWEIGHTED) {
+            throw new IllegalArgumentException("Anisotropic clustering needs the points as vectors");
+        }
         this.points = points;
         this.blocks = blocks;
-        this.k = centroids.length() / points[0].length();
+        this.pointCount = pointCount;
+        this.dimension = dimension;
+        this.k = centroids.length() / dimension;
         this.centroids = centroids.copy();
         assertFinite(this.centroids);
         this.anisotropicThreshold = anisotropicThreshold;
@@ -126,9 +150,9 @@ public class KMeansPlusPlusClusterer {
         // initialize with empty vectors
         centroidNums = new VectorFloat<?>[k];
         for (int i = 0; i < centroidNums.length; i++) {
-            centroidNums[i] = vectorTypeSupport.createFloatVector(points[0].length());
+            centroidNums[i] = vectorTypeSupport.createFloatVector(dimension);
         }
-        assignments = new int[points.length];
+        assignments = new int[pointCount];
 
         initializeAssignedPoints();
     }
@@ -156,7 +180,7 @@ public class KMeansPlusPlusClusterer {
      */
     public VectorFloat<?> cluster(int unweightedIterations, int anisotropicIterations) {
 
-        final int n = points.length;
+        final int n = pointCount;
         final int threshold = Math.max(1, (int) (0.01 * n));
 
         // ------------------------------------------------------------
@@ -247,27 +271,25 @@ public class KMeansPlusPlusClusterer {
      *
      * @return an array of initial centroids.
      */
-    private static VectorFloat<?> chooseInitialCentroids(VectorFloat<?>[] points, VectorFloat<?>[] blocks, int k) {
+    private static VectorFloat<?> chooseInitialCentroids(VectorFloat<?>[] blocks, int pointCount, int dimension, int k) {
         if (k <= 0) {
             throw new IllegalArgumentException("Number of clusters must be positive.");
         }
-        if (k > points.length) {
-            throw new IllegalArgumentException(String.format("Number of clusters %d cannot exceed number of points %d", k, points.length));
+        if (k > pointCount) {
+            throw new IllegalArgumentException(String.format("Number of clusters %d cannot exceed number of points %d", k, pointCount));
         }
 
         var random = ThreadLocalRandom.current();
-        int dimension = points[0].length();
         VectorFloat<?> centroids = vectorTypeSupport.createFloatVector(k * dimension);
 
-        float[] distances = new float[points.length];
+        float[] distances = new float[pointCount];
         Arrays.fill(distances, Float.MAX_VALUE);
         VectorFloat<?> minima = vectorTypeSupport.createFloatVector(distances);
         float[] blockSums = new float[blocks.length];
 
         // Choose the first centroid randomly
-        VectorFloat<?> firstCentroid = points[random.nextInt(points.length)];
-        centroids.copyFrom(firstCentroid, 0, 0, dimension);
-        updateMinima(blocks, points.length, dimension, centroids, 0, minima, blockSums);
+        copyPoint(blocks, pointCount, dimension, random.nextInt(pointCount), centroids, 0);
+        updateMinima(blocks, pointCount, dimension, centroids, 0, minima, blockSums);
 
         // For each subsequent centroid
         for (int i = 1; i < k; i++) {
@@ -278,34 +300,40 @@ public class KMeansPlusPlusClusterer {
 
             int selectedIdx = select(minima, blockSums, random.nextFloat() * totalDistance);
             if (selectedIdx == -1) {
-                selectedIdx = random.nextInt(points.length);
+                selectedIdx = random.nextInt(pointCount);
             }
 
-            VectorFloat<?> nextCentroid = points[selectedIdx];
-            centroids.copyFrom(nextCentroid, 0, i * dimension, dimension);
+            copyPoint(blocks, pointCount, dimension, selectedIdx, centroids, i * dimension);
 
             // Update distances, but only if the new centroid provides a closer distance
-            updateMinima(blocks, points.length, dimension, centroids, i * dimension, minima, blockSums);
+            updateMinima(blocks, pointCount, dimension, centroids, i * dimension, minima, blockSums);
         }
         assertFinite(centroids);
         return centroids;
     }
 
-    /**
-     * Copies the points into blocks of up to BLOCK points, each stored one dimension per row: coordinate j of the
-     * block's point i is at j * count + i. The k-means kernels then put one point in each SIMD lane, so a point's
-     * dimension (often 2-8 in PQ subspaces) is only a loop count.
-     */
+    private static int dimensionOf(VectorFloat<?>[] points) {
+        return points.length == 0 ? 0 : points[0].length();
+    }
+
     private static VectorFloat<?>[] byDimension(VectorFloat<?>[] points) {
-        int dimension = points.length == 0 ? 0 : points[0].length();
-        var blocks = new VectorFloat<?>[(points.length + BLOCK - 1) / BLOCK];
+        return blocks(i -> points[i], points.length, 0, dimensionOf(points));
+    }
+
+    /**
+     * Copies coordinates [offset, offset + dimension) of the points into blocks of up to BLOCK points, each stored one
+     * dimension per row: coordinate j of the block's point i is at j * count + i. The k-means kernels then put one
+     * point in each SIMD lane, so a point's dimension (often 2-8 in PQ subspaces) is only a loop count.
+     */
+    static VectorFloat<?>[] blocks(IntFunction<VectorFloat<?>> point, int pointCount, int offset, int dimension) {
+        var blocks = new VectorFloat<?>[(pointCount + BLOCK - 1) / BLOCK];
         for (int b = 0; b < blocks.length; b++) {
-            int from = b * BLOCK, count = Math.min(BLOCK, points.length - from);
+            int from = b * BLOCK, count = Math.min(BLOCK, pointCount - from);
             var block = vectorTypeSupport.createFloatVector(count * dimension);
             for (int i = 0; i < count; i++) {
-                var point = points[from + i];
+                var vector = point.apply(from + i);
                 for (int j = 0; j < dimension; j++) {
-                    float x = point.get(j);
+                    float x = vector.get(offset + j);
                     assert Float.isFinite(x) : "point " + (from + i) + " contains non-finite value";
                     block.set(j * count + i, x);
                 }
@@ -313,6 +341,14 @@ public class KMeansPlusPlusClusterer {
             blocks[b] = block;
         }
         return blocks;
+    }
+
+    /** Copies point i out of the blocks into dest at destOffset. */
+    private static void copyPoint(VectorFloat<?>[] blocks, int pointCount, int dimension, int i, VectorFloat<?> dest, int destOffset) {
+        int b = i / BLOCK, t = i - b * BLOCK, count = Math.min(BLOCK, pointCount - b * BLOCK);
+        for (int j = 0; j < dimension; j++) {
+            dest.set(destOffset + j, blocks[b].get(j * count + t));
+        }
     }
 
     /** Lowers each point's minimum to its squared distance from one centroid; records each block's sum of minima. */
@@ -357,7 +393,6 @@ public class KMeansPlusPlusClusterer {
 
     /** Writes the closest centroid of each point of block b, which holds count points, into nearest. */
     private void closestCentroids(int b, int count, int[] nearest) {
-        int dimension = points[0].length();
         if (VectorUtil.tryClosestCentroids(blocks[b], count, dimension, centroids, k, nearest)) {
             return;
         }
@@ -380,21 +415,33 @@ public class KMeansPlusPlusClusterer {
     }
 
     /**
+     * Adds point t of a block holding count points to newSum and, when oldSum is not null, subtracts it from oldSum:
+     * the same per-coordinate float additions as adding and subtracting the point as a vector.
+     */
+    private void addToSum(VectorFloat<?> block, int count, int t, VectorFloat<?> newSum, VectorFloat<?> oldSum) {
+        for (int j = 0, at = t; j < dimension; j++, at += count) {
+            float x = block.get(at);
+            newSum.set(j, newSum.get(j) + x);
+            if (oldSum != null) {
+                oldSum.set(j, oldSum.get(j) - x);
+            }
+        }
+    }
+
+    /**
      * Assigns points to the nearest cluster.  The results are stored as ordinals in `assignments`.
      * This method should only be called once after initial centroids are chosen.
      */
     private void initializeAssignedPoints() {
         int[] nearest = new int[BLOCK];
         for (int b = 0; b < blocks.length; b++) {
-            int from = b * BLOCK, count = Math.min(BLOCK, points.length - from);
+            int from = b * BLOCK, count = Math.min(BLOCK, pointCount - from);
             closestCentroids(b, count, nearest);
             for (int t = 0; t < count; t++) {
-                int i = from + t;
-                VectorFloat<?> point = points[i];
                 var newAssignment = nearest[t];
                 centroidDenoms[newAssignment] = centroidDenoms[newAssignment] + 1;
-                addInPlace(centroidNums[newAssignment], point);
-                assignments[i] = newAssignment;
+                addToSum(blocks[b], count, t, centroidNums[newAssignment], null);
+                assignments[from + t] = newAssignment;
             }
         }
     }
@@ -413,21 +460,17 @@ public class KMeansPlusPlusClusterer {
         int[] nearest = new int[BLOCK];
 
         for (int b = 0; b < blocks.length; b++) {
-            int from = b * BLOCK, count = Math.min(BLOCK, points.length - from);
+            int from = b * BLOCK, count = Math.min(BLOCK, pointCount - from);
             closestCentroids(b, count, nearest);
             for (int t = 0; t < count; t++) {
                 int i = from + t;
-                VectorFloat<?> point = points[i];
                 var oldAssignment = assignments[i];
                 var newAssignment = nearest[t];
 
                 if (newAssignment != oldAssignment) {
                     centroidDenoms[oldAssignment] = centroidDenoms[oldAssignment] - 1;
                     centroidDenoms[newAssignment] = centroidDenoms[newAssignment] + 1;
-                    if (!VectorUtil.trySubtractAddInPlace(centroidNums[oldAssignment], centroidNums[newAssignment], point)) {
-                        subInPlace(centroidNums[oldAssignment], point);
-                        addInPlace(centroidNums[newAssignment], point);
-                    }
+                    addToSum(blocks[b], count, t, centroidNums[newAssignment], centroidNums[oldAssignment]);
                     assignments[i] = newAssignment;
                     changedCount++;
                 }
@@ -526,7 +569,7 @@ public class KMeansPlusPlusClusterer {
 
     private void initializeCentroidToRandomPoint(int i) {
         var random = ThreadLocalRandom.current();
-        centroids.copyFrom(points[random.nextInt(points.length)], 0, i * points[0].length(), points[0].length());
+        copyPoint(blocks, pointCount, dimension, random.nextInt(pointCount), centroids, i * dimension);
     }
 
     // Uses the algorithm given in appendix 7.5 of "Accelerating Large-Scale Inference with Anisotropic Vector Quantization"

@@ -18,6 +18,7 @@ package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
+import io.github.jbellis.jvector.graph.BatchedVectorValues;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.VectorAccess;
 import io.github.jbellis.jvector.graph.disk.CompactionContext;
@@ -179,6 +180,26 @@ public abstract class PQVectors implements CompressedVectors {
         // Encode the vectors in parallel into the compressed data chunks
         // The changes are concurrent, but because they are coordinated and do not overlap, we can use parallel streams
         // and then we are guaranteed safe publication because we join the thread after completion.
+        if (!(ravv instanceof BatchedVectorValues) && !ravv.isValueShared()) {
+            // In-memory vectors can be held a block at a time without copies, so encode them in blocks: one
+            // subspace at a time with the vectors in SIMD lanes.
+            var local = ravv.threadLocalSupplier();
+            int blocks = (vectorCount + ProductQuantization.ENCODE_BLOCK - 1) / ProductQuantization.ENCODE_BLOCK;
+            simdExecutor.submit(() -> IntStream.range(0, blocks).parallel().forEach(b -> {
+                var values = local.get();
+                int first = b * ProductQuantization.ENCODE_BLOCK;
+                int count = Math.min(ProductQuantization.ENCODE_BLOCK, vectorCount - first);
+                var vectors = new VectorFloat<?>[count];
+                var codes = new ByteSequence<?>[count];
+                for (int i = 0; i < count; i++) {
+                    vectors[i] = values.getVector(ordinalsMapping.applyAsInt(first + i));
+                    codes[i] = PQVectors.get(chunks, first + i, layout.fullChunkVectors, pq.getSubspaceCount());
+                }
+                pq.encodeBlock(vectors, count, codes);
+            })).join();
+            return new ImmutablePQVectors(pq, chunks, vectorCount, layout.fullChunkVectors, false);
+        }
+
         VectorAccess.VectorConsumer encode = (ordinal, vector) -> {
             var slice = PQVectors.get(chunks, ordinal, layout.fullChunkVectors, pq.getSubspaceCount());
             if (vector != null)

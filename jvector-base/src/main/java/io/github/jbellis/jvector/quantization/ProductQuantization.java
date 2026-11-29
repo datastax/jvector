@@ -218,8 +218,10 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         var vectors = vectorsMutable; // "effectively final" to make the closure happy
 
         Callable<VectorFloat<?>[]> callable = () -> IntStream.range(0, M).parallel().mapToObj(m -> {
-            VectorFloat<?>[] subvectors = extractSubvectors(vectors, m, subvectorSizesAndOffsets);
-            var clusterer = new KMeansPlusPlusClusterer(subvectors, codebooks[m], anisotropicThreshold);
+            var clusterer = anisotropicThreshold == UNWEIGHTED
+                    ? KMeansPlusPlusClusterer.ofBlocks(subvectorBlocks(vectors, m, subvectorSizesAndOffsets), vectors.size(),
+                                                       subvectorSizesAndOffsets[m][0], codebooks[m])
+                    : new KMeansPlusPlusClusterer(extractSubvectors(vectors, m, subvectorSizesAndOffsets), codebooks[m], anisotropicThreshold);
             return clusterer.cluster(anisotropicThreshold == UNWEIGHTED ? lloydsRounds : 0,
                                      anisotropicThreshold == UNWEIGHTED ? 0 : lloydsRounds);
         }).toArray(VectorFloat<?>[]::new);
@@ -436,6 +438,67 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         for (int m = 0; m < M; m++) {
             dest.set(m, (byte) closestCentroidIndex(vector, m, codebooks[m]));
         }
+    }
+
+    /** Vectors per block in bulk encoding (see {@link #encodeBlock}). */
+    static final int ENCODE_BLOCK = 2048;
+
+    /**
+     * Encodes {@code count} vectors at once into {@code codes}, as {@link #encodeTo} would encode each one; a null
+     * vector gets a zero code. Unweighted codes take one subspace at a time with the vectors in SIMD lanes, using the
+     * same block kernel as k-means training. Anisotropic codes, or a provider without that kernel, use encodeTo.
+     */
+    void encodeBlock(VectorFloat<?>[] vectors, int count, ByteSequence<?>[] codes) {
+        if (anisotropicThreshold > UNWEIGHTED || !encodeBlockUnweighted(vectors, count, codes)) {
+            for (int i = 0; i < count; i++) {
+                if (vectors[i] == null) {
+                    codes[i].zero();
+                } else {
+                    encodeTo(vectors[i], codes[i]);
+                }
+            }
+        }
+    }
+
+    /** Returns false, leaving codes to be overwritten, when the provider has no block kernel. */
+    private boolean encodeBlockUnweighted(VectorFloat<?>[] vectors, int count, ByteSequence<?>[] codes) {
+        int maxWidth = 0;
+        for (int[] sizeAndOffset : subvectorSizesAndOffsets) {
+            maxWidth = Math.max(maxWidth, sizeAndOffset[0]);
+        }
+        // coordinate j of the block's vector i at j * count + i, as the kernel expects
+        VectorFloat<?> block = vectorTypeSupport.createFloatVector(maxWidth * count);
+        int[] nearest = new int[count];
+        for (int m = 0; m < M; m++) {
+            int width = subvectorSizesAndOffsets[m][0], offset = subvectorSizesAndOffsets[m][1];
+            for (int i = 0; i < count; i++) {
+                VectorFloat<?> vector = vectors[i];
+                for (int j = 0; j < width; j++) {
+                    float x = 0;
+                    if (vector != null) {
+                        x = vector.get(offset + j);
+                        if (globalCentroid != null) {
+                            x -= globalCentroid.get(offset + j);
+                        }
+                    }
+                    block.set(j * count + i, x);
+                }
+            }
+            if (!VectorUtil.tryClosestCentroids(block, count, width, codebooks[m], clusterCount, nearest)) {
+                return false;
+            }
+            for (int i = 0; i < count; i++) {
+                codes[i].set(m, (byte) nearest[i]);
+            }
+        }
+        for (int i = 0; i < count; i++) {
+            if (vectors[i] == null) {
+                codes[i].zero();
+            } else {
+                recordCode(codes[i], 0);
+            }
+        }
+        return true;
     }
 
     /**
@@ -672,11 +735,18 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     static VectorFloat<?>[] createCodebooks(List<VectorFloat<?>> vectors, int[][] subvectorSizeAndOffset, int clusters, float anisotropicThreshold, ForkJoinPool simdExecutor) {
         int M = subvectorSizeAndOffset.length;
         Callable<VectorFloat<?>[]> callable = () -> IntStream.range(0, M).parallel().mapToObj(m -> {
-            VectorFloat<?>[] subvectors = extractSubvectors(vectors, m, subvectorSizeAndOffset);
-            var clusterer = new KMeansPlusPlusClusterer(subvectors, clusters, anisotropicThreshold);
+            var clusterer = anisotropicThreshold == UNWEIGHTED
+                    ? KMeansPlusPlusClusterer.ofBlocks(subvectorBlocks(vectors, m, subvectorSizeAndOffset), vectors.size(),
+                                                       subvectorSizeAndOffset[m][0], clusters)
+                    : new KMeansPlusPlusClusterer(extractSubvectors(vectors, m, subvectorSizeAndOffset), clusters, anisotropicThreshold);
             return clusterer.cluster(K_MEANS_ITERATIONS, anisotropicThreshold == UNWEIGHTED ? 0 : K_MEANS_ITERATIONS);
         }).toArray(VectorFloat<?>[]::new);
         return simdExecutor.submit(callable).join();
+    }
+
+    /** Subspace m of the vectors in k-means blocks, without a vector per subvector (unweighted clustering needs none). */
+    private static VectorFloat<?>[] subvectorBlocks(List<VectorFloat<?>> vectors, int m, int[][] subvectorSizeAndOffset) {
+        return KMeansPlusPlusClusterer.blocks(vectors::get, vectors.size(), subvectorSizeAndOffset[m][1], subvectorSizeAndOffset[m][0]);
     }
 
     /**
