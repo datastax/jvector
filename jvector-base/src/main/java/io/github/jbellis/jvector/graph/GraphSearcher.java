@@ -70,6 +70,8 @@ public class GraphSearcher implements Closeable {
     private Bits acceptOrds;
     private SearchScoreProvider scoreProvider;
     private CachingReranker cachingReranker;
+    // the layer-0 threshold of the last search or resume, which resume(additionalK, rerankK) applies again
+    private float resumeThreshold = Float.NEGATIVE_INFINITY;
 
     private boolean pruneSearch;
     private boolean boundCandidates = true;
@@ -212,7 +214,8 @@ public class GraphSearcher implements Closeable {
     public static SearchResult search(VectorFloat<?> queryVector, int topK, int rerankK, RandomAccessVectorValues vectors, VectorSimilarityFunction similarityFunction, ImmutableGraphIndex graph, Bits acceptOrds) {
         try (var searcher = new GraphSearcher(graph)) {
             var ssp = DefaultSearchScoreProvider.exact(queryVector, similarityFunction, vectors);
-            return searcher.search(ssp, topK, rerankK, 0.f, 0.f, acceptOrds);
+            // NEGATIVE_INFINITY, not 0.0f: DOT_PRODUCT scores of non-unit vectors can be negative
+            return searcher.search(ssp, topK, rerankK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, acceptOrds);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
@@ -257,18 +260,19 @@ public class GraphSearcher implements Closeable {
      *                        continue until at least `topK` results have been found, or until the entire graph has been
      *                        searched.
      * @param rerankK         the number of (approximately-scored) results to rerank before returning the best `topK`.
-     * @param threshold       the minimum similarity (0..1) to accept; 0 will accept everything for EUCLIDEAN and COSINE.
-     *                        DOT_PRODUCT is not bounded unless callers pre-normalize vectors to unit length and
-     *                        requires Float.NEGATIVE_INFINITY rather than 0. May be used with a large topK to find
-     *                        (approximately) all nodes above the given threshold.
+     * @param threshold       the minimum similarity to accept; Float.NEGATIVE_INFINITY accepts every node. 0 does too
+     *                        for EUCLIDEAN and COSINE, whose exact scores are in [0, 1], but not for DOT_PRODUCT on
+     *                        vectors that are not unit length, whose scores are unbounded. May be used with a large
+     *                        topK to find (approximately) all nodes above the given threshold.
      *                        If threshold > 0 then the search will stop when it is probabilistically unlikely
      *                        to find more nodes above the threshold, even if `topK` results have not yet been found.
+     *                        `resume(additionalK, rerankK)` keeps it.
      * @param rerankFloor     (Experimental!) Candidates whose approximate similarity is at least this value
      *                        will be reranked with the exact score (which requires loading a high-res vector from disk)
      *                        and included in the final results.  (Potentially leaving fewer than topK entries
      *                        in the results.)  Other candidates will be discarded, but will be potentially
      *                        resurfaced if `resume` is called.  This is intended for use when combining results
-     *                        from multiple indexes.
+     *                        from multiple indexes. Float.NEGATIVE_INFINITY reranks every candidate.
      * @param acceptOrds      a Bits instance indicating which nodes are acceptable results.
      *                        If {@link Bits#ALL}, all nodes are acceptable.
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
@@ -305,15 +309,17 @@ public class GraphSearcher implements Closeable {
      *
      * @param scoreProvider   provides functions to return the similarity of a given node to the query vector
      * @param entry           the entry point to the graph. Assumed to be not null.
-     * @param topK            the number of results to look for. With threshold=0, the search will continue until at least
-     *                        `topK` results have been found, or until the entire graph has been searched.
+     * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will
+     *                        continue until at least `topK` results have been found, or until the entire graph has
+     *                        been searched.
      * @param rerankK         the number of (approximately-scored) results to rerank before returning the best `topK`.
-     * @param threshold       the minimum similarity (0..1) to accept; 0 will accept everything for EUCLIDEAN and COSINE.
-     *                        DOT_PRODUCT is not bounded unless callers pre-normalize vectors to unit length and
-     *                        requires Float.NEGATIVE_INFINITY rather than 0. May be used with a large topK to find
-     *                        (approximately) all nodes above the given threshold.
+     * @param threshold       the minimum similarity to accept; Float.NEGATIVE_INFINITY accepts every node. 0 does too
+     *                        for EUCLIDEAN and COSINE, whose exact scores are in [0, 1], but not for DOT_PRODUCT on
+     *                        vectors that are not unit length, whose scores are unbounded. May be used with a large
+     *                        topK to find (approximately) all nodes above the given threshold.
      *                        If threshold > 0 then the search will stop when it is probabilistically unlikely
      *                        to find more nodes above the threshold, even if `topK` results have not yet been found.
+     *                        `resume(additionalK, rerankK)` keeps it.
      * @param acceptOrds      a Bits instance indicating which nodes are acceptable results.
      *                        If {@link Bits#ALL}, all nodes are acceptable.
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
@@ -342,19 +348,21 @@ public class GraphSearcher implements Closeable {
         }
 
         // Now do the main search at layer 0
-        searchLayer0(topK, rerankK, threshold);;
+        searchLayer0(topK, rerankK, threshold);
     }
 
     /**
      * @param scoreProvider   provides functions to return the similarity of a given node to the query vector
-     * @param topK            the number of results to look for. With threshold=0, the search will continue until at least
-     *                        `topK` results have been found, or until the entire graph has been searched.
-     * @param threshold       the minimum similarity (0..1) to accept; 0 will accept everything for EUCLIDEAN and COSINE.
-     *                        DOT_PRODUCT is not bounded unless callers pre-normalize vectors to unit length and
-     *                        requires Float.NEGATIVE_INFINITY rather than 0. May be used with a large topK to find
-     *                        (approximately) all nodes above the given threshold.
+     * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will
+     *                        continue until at least `topK` results have been found, or until the entire graph has
+     *                        been searched.
+     * @param threshold       the minimum similarity to accept; Float.NEGATIVE_INFINITY accepts every node. 0 does too
+     *                        for EUCLIDEAN and COSINE, whose exact scores are in [0, 1], but not for DOT_PRODUCT on
+     *                        vectors that are not unit length, whose scores are unbounded. May be used with a large
+     *                        topK to find (approximately) all nodes above the given threshold.
      *                        If threshold > 0 then the search will stop when it is probabilistically unlikely
      *                        to find more nodes above the threshold, even if `topK` results have not yet been found.
+     *                        `resume(additionalK, rerankK)` keeps it.
      * @param acceptOrds      a Bits instance indicating which nodes are acceptable results.
      *                        If {@link Bits#ALL}, all nodes are acceptable.
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
@@ -365,14 +373,16 @@ public class GraphSearcher implements Closeable {
                                int topK,
                                float threshold,
                                Bits acceptOrds) {
-        return search(scoreProvider, topK, topK, threshold, 0.0f, acceptOrds);
+        // a rerank floor of NEGATIVE_INFINITY, not 0.0f: DOT_PRODUCT scores of non-unit vectors can be negative
+        return search(scoreProvider, topK, topK, threshold, Float.NEGATIVE_INFINITY, acceptOrds);
     }
 
 
     /**
      * @param scoreProvider   provides functions to return the similarity of a given node to the query vector
-     * @param topK            the number of results to look for. With threshold=0, the search will continue until at least
-     *                        `topK` results have been found, or until the entire graph has been searched.
+     * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will
+     *                        continue until at least `topK` results have been found, or until the entire graph has
+     *                        been searched.
      * @param acceptOrds      a Bits instance indicating which nodes are acceptable results.
      *                        If {@link Bits#ALL}, all nodes are acceptable.
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
@@ -401,6 +411,7 @@ public class GraphSearcher implements Closeable {
         // save search parameters for potential later resume
         initializeScoreProvider(scoreProvider);
         this.acceptOrds = Bits.intersectionOf(rawAcceptOrds, view.liveNodes());
+        this.resumeThreshold = Float.NEGATIVE_INFINITY;
 
         // reset the scratch data structures
         approximateResults.clear();
@@ -438,7 +449,7 @@ public class GraphSearcher implements Closeable {
      *
      * @param scoreProvider       the current query's scoring/approximation logic
      * @param rerankK             how many results to over-query for approximate ranking
-     * @param threshold           similarity threshold, or 0f if none
+     * @param threshold           similarity threshold, or Float.NEGATIVE_INFINITY if none
      * @param level               which layer to search
      *                            <p>
      *                            Modifies the internal search state.
@@ -569,6 +580,7 @@ public class GraphSearcher implements Closeable {
     }
 
     private void searchLayer0(int topK, int rerankK, float threshold) {
+        resumeThreshold = threshold;
         // rR is persistent to save on allocations
         rerankedResults.clear();
         rerankedResults.setMaxSize(topK);
@@ -699,6 +711,8 @@ public class GraphSearcher implements Closeable {
      * Experimental!
      * <p>
      * Resume the previous search where it left off and search for the best `additionalK` neighbors.
+     * The threshold of that search still applies, for every similarity function, so only nodes scoring at least the
+     * threshold are returned; its rerankFloor does not.
      * It is NOT valid to call this method before calling
      * `search`, but `resume` may be called as many times as desired once the search is initialized.
      * <p>
@@ -709,7 +723,8 @@ public class GraphSearcher implements Closeable {
         visitedCount = 0;
         expandedCount = 0;
         expandedCountBaseLayer = 0;
-        return resume(additionalK, rerankK, 0.0f, 0.0f);
+        // the rerank floor is NEGATIVE_INFINITY, not 0.0f: DOT_PRODUCT scores of non-unit vectors can be negative
+        return resume(additionalK, rerankK, resumeThreshold, Float.NEGATIVE_INFINITY);
     }
 
     @Override

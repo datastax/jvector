@@ -81,7 +81,7 @@ final class HelloASHQueuedSearch {
                      var searcher = searchers.get();
                      var view = (ImmutableGraphIndex.ScoringView) searcher.getView();
                      request.result = searcher.search(view.scoreProviderFor(request.prepared, true),
-                             10, 20, 0.0f, 0.0f, Bits.ALL);
+                             10, 20, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
                  }
 
                  public void complete(Request request, Throwable failure) {

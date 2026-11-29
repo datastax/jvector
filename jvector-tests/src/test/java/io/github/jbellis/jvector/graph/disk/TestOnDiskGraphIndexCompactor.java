@@ -188,9 +188,15 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
      * Returns the path to the written graph file.
      */
     private Path buildSimpleSourceGraph(List<VectorFloat<?>> vecs, int dim, VectorSimilarityFunction vsf, String name) throws IOException {
+        return buildSimpleSourceGraph(vecs, dim, vsf, name, false);
+    }
+
+    private Path buildSimpleSourceGraph(List<VectorFloat<?>> vecs, int dim, VectorSimilarityFunction vsf, String name,
+                                        boolean addHierarchy) throws IOException {
         RandomAccessVectorValues ravv = new ListRandomAccessVectorValues(vecs, dim);
         var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, vsf);
-        var builder = new GraphIndexBuilder(bsp, dim, 4, 20, 1.2f, 1.2f, false, true, simdExecutor, parallelExecutor);
+        var builder = new GraphIndexBuilder(bsp, dim, 4, 20, 1.2f, 1.2f, addHierarchy, true,
+                                            simdExecutor, parallelExecutor);
         for (int i = 0; i < vecs.size(); i++) {
             builder.addGraphNode(i, vecs.get(i));
         }
@@ -2360,5 +2366,110 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
         @Override public void read(float[] floats, int offset, int count) throws IOException { fault.check(); r.read(floats, offset, count); }
         @Override public void close() throws IOException { r.close(); }
         @Override public long length() throws IOException { return r.length(); }
+    }
+
+    /**
+     * With DOT_PRODUCT and non-unit vectors, scores are (1 + dot) / 2 and can be negative. A node that scores
+     * negative against every node of the other source is still linked to its best match there when compacted.
+     */
+    @Test
+    public void testCompactLinksNodeWithOnlyNegativeSimilarities() throws Exception {
+        checkCompactLinksNodeWithOnlyNegativeSimilarities(false);
+    }
+
+    /**
+     * As above with hierarchical sources. Their level-0 candidates come from the cell join rather than a search; at
+     * level 1 the odd node and its best match both exist, so the upper-layer search must link them too.
+     */
+    @Test
+    public void testCompactLinksNodeWithOnlyNegativeSimilaritiesHierarchical() throws Exception {
+        checkCompactLinksNodeWithOnlyNegativeSimilarities(true);
+    }
+
+    private void checkCompactLinksNodeWithOnlyNegativeSimilarities(boolean addHierarchy) throws Exception {
+        int dim = 2;
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        // the larger source lies on an arc of radius 10 from angle 1 radian down to 0; the smaller holds the odd vector
+        // (-10, 0), whose dot product with each vector of the larger source is -100 cos(angle), so between -54 and
+        // -100, best for the arc's end at angle 1. At level 0 a node searches the larger sources, and only that
+        // search scores the odd node against them. The smaller source also holds 12 vectors near length 20 opposite
+        // that best match, so it has an upper layer when built with one; they score far below the odd node's best
+        // match against it, so they cannot prune that edge. The odd node and its best match are both added second:
+        // the builders draw levels from a fixed seed, and its second draw puts a node at level 1.
+        List<VectorFloat<?>> large = new ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            double angle = 1 - i / 49.0;
+            large.add(vectorTypeSupport.createFloatVector(new float[] {(float) (10 * Math.cos(angle)),
+                                                                       (float) (10 * Math.sin(angle))}));
+        }
+        Collections.swap(large, 0, 1);
+        VectorFloat<?> bestVec = large.get(1);
+        VectorFloat<?> oddVec = vectorTypeSupport.createFloatVector(new float[] {-10f, 0f});
+        List<VectorFloat<?>> small = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            double angle = Math.PI + 1 + (i - 5.5) * 0.01;
+            small.add(vectorTypeSupport.createFloatVector(new float[] {(float) (20 * Math.cos(angle)),
+                                                                       (float) (20 * Math.sin(angle))}));
+        }
+        small.add(1, oddVec);
+
+        String suffix = addHierarchy ? "_hier" : "";
+        Path largePath = buildSimpleSourceGraph(large, dim, vsf, "negative_large" + suffix, addHierarchy);
+        Path smallPath = buildSimpleSourceGraph(small, dim, vsf, "negative_small" + suffix, addHierarchy);
+        try (ReaderSupplier largeRs = ReaderSupplierFactory.open(largePath);
+             ReaderSupplier smallRs = ReaderSupplierFactory.open(smallPath)) {
+            List<OnDiskGraphIndex> graphs = new ArrayList<>(List.of(OnDiskGraphIndex.load(largeRs),
+                                                                    OnDiskGraphIndex.load(smallRs)));
+            try {
+                for (var g : graphs) assertEquals(addHierarchy, g.isHierarchical());
+                List<FixedBitSet> live = new ArrayList<>();
+                for (var vecs : List.of(large, small)) {
+                    var bits = new FixedBitSet(vecs.size());
+                    bits.set(0, vecs.size());
+                    live.add(bits);
+                }
+                var outputPath = testDirectory.resolve("negative_compacted" + suffix);
+                new OnDiskGraphIndexCompactor(graphs, live, vsf, null).compact(outputPath);
+
+                try (ReaderSupplier rs = ReaderSupplierFactory.open(outputPath);
+                     var merged = OnDiskGraphIndex.load(rs);
+                     var view = merged.getView()) {
+                    // find both nodes by their vectors: the merge may renumber them
+                    int odd = -1, best = -1;
+                    var v = vectorTypeSupport.createFloatVector(dim);
+                    for (int n = 0; n < merged.size(0); n++) {
+                        view.getVectorInto(n, v, 0);
+                        if (v.equals(oddVec)) odd = n;
+                        if (v.equals(bestVec)) best = n;
+                    }
+                    assertTrue("the odd node is missing from the output", odd >= 0);
+                    assertTrue("its best match is missing from the output", best >= 0);
+                    assertTrue("the odd node has no edge to its best match", hasEdge(view, 0, odd, best));
+                    if (addHierarchy) {
+                        assertTrue("the odd node is not at level 1", atLevel(merged, 1, odd));
+                        assertTrue("its best match is not at level 1", atLevel(merged, 1, best));
+                        assertTrue("the odd node has no level-1 edge to its best match", hasEdge(view, 1, odd, best));
+                    }
+                }
+            } finally {
+                for (var g : graphs) g.close();
+            }
+        }
+    }
+    private static boolean hasEdge(OnDiskGraphIndex.View view, int level, int from, int to) {
+        var it = view.getNeighborsIterator(level, from);
+        while (it.hasNext()) {
+            if (it.nextInt() == to) return true;
+        }
+        return false;
+    }
+
+    private static boolean atLevel(OnDiskGraphIndex graph, int level, int node) {
+        if (level > graph.getMaxLevel()) return false;
+        var it = graph.getNodes(level);
+        while (it.hasNext()) {
+            if (it.nextInt() == node) return true;
+        }
+        return false;
     }
 }
