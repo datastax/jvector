@@ -289,7 +289,8 @@ public final class CompactionBench {
                     // the graph's own vectors: compacted ordinals are not rows of baseVectors
                     var ssp = new DefaultSearchScoreProvider(view.rerankerFor(queryVectors.get(i), vsf));
                     long t0 = System.nanoTime();
-                    SearchResult result = searcher.search(ssp, TOP_K, TOP_K, 0f, 0f, Bits.ALL);
+                    SearchResult result = searcher.search(ssp, TOP_K, TOP_K,
+                                                          Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
                     long elapsed = System.nanoTime() - t0;
                     latenciesNanos[i] = elapsed;
                     totalNanos += elapsed;

@@ -930,7 +930,7 @@ public class CompactorBenchmark {
                     var rerank = view.rerankerFor(queryVectors.get(n), similarityFunction);
                     SearchScoreProvider ssp = new DefaultSearchScoreProvider(asf, rerank);
                     long startNs = System.nanoTime();
-                    result = searcher.search(ssp, 10, 10, 0.0f, 0.0f, Bits.ALL);
+                    result = searcher.search(ssp, 10, 10, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
                     searchLatenciesNs[n] = System.nanoTime() - startNs;
                 }
                 else {
@@ -938,7 +938,7 @@ public class CompactorBenchmark {
                     var rerank = view.rerankerFor(queryVectors.get(n), similarityFunction);
                     SearchScoreProvider ssp = new DefaultSearchScoreProvider(rerank);
                     long startNs = System.nanoTime();
-                    result = searcher.search(ssp, 10, 10, 0.0f, 0.0f, Bits.ALL);
+                    result = searcher.search(ssp, 10, 10, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
                     searchLatenciesNs[n] = System.nanoTime() - startNs;
                 }
                 retrieved.add(result);

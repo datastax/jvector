@@ -179,7 +179,8 @@ public class LargerThanMemory {
                         var reranker = graphRavv.rerankerFor(query, vsf);
                         SearchScoreProvider ssp = new DefaultSearchScoreProvider(asf, reranker);
 
-                        SearchResult sr = searcher.search(ssp, topK, rerankK, 0.0f, 0.0f, Bits.ALL);
+                        SearchResult sr = searcher.search(ssp, topK, rerankK,
+                                                          Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
                         results.add(sr);
                     }
 

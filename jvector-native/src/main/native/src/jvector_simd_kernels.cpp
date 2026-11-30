@@ -1086,6 +1086,87 @@ HWY_FLATTEN float assemble_and_sum_pq_f32(
                                 k, blockSize, hn::ScalableTag<float>{});
 }
 
+// ---------------------------------------------------------------------------
+// pq_code_pair_f32: the dot product (dot != 0) or squared distance of the
+// vectors two PQ codes encode, read from the codebooks. Every subspace is
+// `width` floats (Java pads with zeros) and subspace m starts at
+// codebooks + m * clusterCount * width. One loop for every width: registers of
+// the largest power of two dividing the width, up to the hardware width, and
+// four subspaces at a time with separate totals so the multiply-adds overlap.
+// ---------------------------------------------------------------------------
+template <bool kDot, class V>
+HWY_INLINE void PQPairStep(V x, V y, V &acc)
+{
+    if constexpr (kDot) {
+        acc = hn::MulAdd(x, y, acc);
+    } else {
+        const auto t = hn::Sub(x, y);
+        acc = hn::MulAdd(t, t, acc);
+    }
+}
+
+template <bool kDot, class D>
+HWY_INLINE float PQPairLoop(D d, const float *HWY_RESTRICT cb, size_t stride, size_t width, size_t subspaces,
+                            const uint8_t *HWY_RESTRICT c1, const uint8_t *HWY_RESTRICT c2)
+{
+    const size_t N = hn::Lanes(d);
+    auto a0 = hn::Zero(d), a1 = hn::Zero(d), a2 = hn::Zero(d), a3 = hn::Zero(d);
+    size_t m = 0;
+    for (; m + 4 <= subspaces; m += 4) {
+        const float *base = cb + m * stride;
+        const float *x0 = base + c1[m] * width, *y0 = base + c2[m] * width;
+        base += stride;
+        const float *x1 = base + c1[m + 1] * width, *y1 = base + c2[m + 1] * width;
+        base += stride;
+        const float *x2 = base + c1[m + 2] * width, *y2 = base + c2[m + 2] * width;
+        base += stride;
+        const float *x3 = base + c1[m + 3] * width, *y3 = base + c2[m + 3] * width;
+        for (size_t t = 0; t < width; t += N) {
+            PQPairStep<kDot>(hn::LoadU(d, x0 + t), hn::LoadU(d, y0 + t), a0);
+            PQPairStep<kDot>(hn::LoadU(d, x1 + t), hn::LoadU(d, y1 + t), a1);
+            PQPairStep<kDot>(hn::LoadU(d, x2 + t), hn::LoadU(d, y2 + t), a2);
+            PQPairStep<kDot>(hn::LoadU(d, x3 + t), hn::LoadU(d, y3 + t), a3);
+        }
+    }
+    // The last 1-3 subspaces add into a0.
+    for (; m < subspaces; m++) {
+        const float *x = cb + m * stride + c1[m] * width, *y = cb + m * stride + c2[m] * width;
+        for (size_t t = 0; t < width; t += N) PQPairStep<kDot>(hn::LoadU(d, x + t), hn::LoadU(d, y + t), a0);
+    }
+    return hn::ReduceSum(d, hn::Add(hn::Add(a0, a1), hn::Add(a2, a3)));
+}
+
+template <bool kDot>
+HWY_INLINE float PQCodePair(const float *HWY_RESTRICT cb, int k, size_t width, size_t subspaces,
+                            const uint8_t *HWY_RESTRICT c1, const uint8_t *HWY_RESTRICT c2)
+{
+    const size_t stride = static_cast<size_t>(k) * width;
+    // width & (0 - width) is the largest power of two that divides width, so registers never cross a centroid.
+    const size_t lanes = std::min(hn::Lanes(hn::ScalableTag<float>{}), width & (0 - width));
+    // Only the register width differs between branches; the loop is the same.
+    if (lanes >= 16) return PQPairLoop<kDot>(HWY_CAPPED(float, 16){}, cb, stride, width, subspaces, c1, c2);
+    if (lanes >= 8) return PQPairLoop<kDot>(HWY_CAPPED(float, 8){}, cb, stride, width, subspaces, c1, c2);
+    if (lanes >= 4) return PQPairLoop<kDot>(HWY_CAPPED(float, 4){}, cb, stride, width, subspaces, c1, c2);
+    if (lanes >= 2) return PQPairLoop<kDot>(HWY_CAPPED(float, 2){}, cb, stride, width, subspaces, c1, c2);
+    return PQPairLoop<kDot>(HWY_CAPPED(float, 1){}, cb, stride, width, subspaces, c1, c2);
+}
+
+HWY_FLATTEN float pq_code_pair_f32(
+        const float    *HWY_RESTRICT codebooks,
+        int             clusterCount,
+        int             width,
+        size_t          subspaceCount,
+        const uint8_t  *HWY_RESTRICT code1, int offset1,
+        const uint8_t  *HWY_RESTRICT code2, int offset2,
+        int             dot)
+{
+    code1 += offset1;
+    code2 += offset2;
+    const size_t w = static_cast<size_t>(width);
+    return dot ? PQCodePair<true>(codebooks, clusterCount, w, subspaceCount, code1, code2)
+               : PQCodePair<false>(codebooks, clusterCount, w, subspaceCount, code1, code2);
+}
+
 // HWY_RESTRICT is not needed here: `baseOffsets` (unsigned char*) is a different type
 // from `partialSums` and `aMagnitude` (float*), so strict-aliasing already guarantees
 // the compiler that writes through one cannot affect loads from the other. All three
@@ -1913,6 +1994,273 @@ HWY_FLATTEN int64_t nvq_cosine_8bit_packed(const float   *HWY_RESTRICT vector,
     memcpy(&sum_bits,  &sum,  sizeof(float));
     memcpy(&bmag_bits, &bMag, sizeof(float));
     return ((int64_t)bmag_bits << 32) | (int64_t)(uint32_t)sum_bits;
+}
+
+// =============================================================================
+// Int8 byte-vector similarity kernels
+// =============================================================================
+//
+// These kernels operate on signed int8 (int8_t) vectors — e.g. the output of
+// scalar quantization.  The generic path here (compiled for SSE4.2, AVX2, AVX3)
+// widens i8→i16 using ReorderWidenMulAccumulate, then accumulates into i32.
+//
+// On the AVX3_DL (Ice Lake+) tier these implementations are overridden in
+// jvector_avx3_dl_kernels.cpp with raw AVX-512 VNNI intrinsics — processing
+// 64 bytes per VPDPBUSD clock in a single instruction.
+// =============================================================================
+
+// Horizontal dot product of two signed int8 vectors.
+HWY_FLATTEN float dot_product_i8(const int8_t *HWY_RESTRICT a, size_t aoffset,
+                                  const int8_t *HWY_RESTRICT b, size_t boffset,
+                                  size_t length)
+{
+    a += aoffset;
+    b += boffset;
+    const hn::ScalableTag<int8_t>                     d8;
+    const hn::RepartitionToWideX2<decltype(d8)>       d32; // int32, lanes = len(d8)/4
+    const hn::Repartition<int16_t, decltype(d32)>     d16; // int16
+    const size_t lanes8 = hn::Lanes(d8);
+
+    // Four independent accumulators hide the multi-cycle MADD latency.
+    auto acc0 = hn::Zero(d32), acc1 = hn::Zero(d32);
+    auto acc2 = hn::Zero(d32), acc3 = hn::Zero(d32);
+    auto acc0h = hn::Zero(d32), acc1h = hn::Zero(d32);
+    auto acc2h = hn::Zero(d32), acc3h = hn::Zero(d32);
+    size_t i = 0;
+    for (; i + 4 * lanes8 <= length; i += 4 * lanes8) {
+        auto va0 = hn::LoadU(d8, a + i);
+        auto vb0 = hn::LoadU(d8, b + i);
+        auto va1 = hn::LoadU(d8, a + i + lanes8);
+        auto vb1 = hn::LoadU(d8, b + i + lanes8);
+        auto va2 = hn::LoadU(d8, a + i + 2*lanes8);
+        auto vb2 = hn::LoadU(d8, b + i + 2*lanes8);
+        auto va3 = hn::LoadU(d8, a + i + 3*lanes8);
+        auto vb3 = hn::LoadU(d8, b + i + 3*lanes8);
+
+        // Promote to i16 and accumulate using ReorderWidenMulAccumulate (2 i16s -> 1 i32)
+        acc0 = hn::ReorderWidenMulAccumulate(d32, hn::PromoteLowerTo(d16, va0), hn::PromoteLowerTo(d16, vb0), acc0, acc0h);
+        acc0 = hn::ReorderWidenMulAccumulate(d32, hn::PromoteUpperTo(d16, va0), hn::PromoteUpperTo(d16, vb0), acc0, acc0h);
+        acc1 = hn::ReorderWidenMulAccumulate(d32, hn::PromoteLowerTo(d16, va1), hn::PromoteLowerTo(d16, vb1), acc1, acc1h);
+        acc1 = hn::ReorderWidenMulAccumulate(d32, hn::PromoteUpperTo(d16, va1), hn::PromoteUpperTo(d16, vb1), acc1, acc1h);
+        acc2 = hn::ReorderWidenMulAccumulate(d32, hn::PromoteLowerTo(d16, va2), hn::PromoteLowerTo(d16, vb2), acc2, acc2h);
+        acc2 = hn::ReorderWidenMulAccumulate(d32, hn::PromoteUpperTo(d16, va2), hn::PromoteUpperTo(d16, vb2), acc2, acc2h);
+        acc3 = hn::ReorderWidenMulAccumulate(d32, hn::PromoteLowerTo(d16, va3), hn::PromoteLowerTo(d16, vb3), acc3, acc3h);
+        acc3 = hn::ReorderWidenMulAccumulate(d32, hn::PromoteUpperTo(d16, va3), hn::PromoteUpperTo(d16, vb3), acc3, acc3h);
+    }
+    auto acc  = hn::Add(hn::Add(acc0,  acc1),  hn::Add(acc2,  acc3));
+    auto acch = hn::Add(hn::Add(acc0h, acc1h), hn::Add(acc2h, acc3h));
+    acc = hn::Add(acc, acch);
+
+    for (; i + lanes8 <= length; i += lanes8) {
+        auto va = hn::LoadU(d8, a + i);
+        auto vb = hn::LoadU(d8, b + i);
+        auto dummy_hi = hn::Zero(d32);
+        acc = hn::ReorderWidenMulAccumulate(d32, hn::PromoteLowerTo(d16, va), hn::PromoteLowerTo(d16, vb), acc, dummy_hi);
+        acc = hn::Add(acc, dummy_hi);
+        dummy_hi = hn::Zero(d32);
+        acc = hn::ReorderWidenMulAccumulate(d32, hn::PromoteUpperTo(d16, va), hn::PromoteUpperTo(d16, vb), acc, dummy_hi);
+        acc = hn::Add(acc, dummy_hi);
+    }
+    int32_t result = hn::ReduceSum(d32, acc);
+    for (; i < length; i++) result += (int32_t)a[i] * (int32_t)b[i];
+    return (float)result;
+}
+
+// Sum of squared differences of two signed int8 vectors.
+// Promote i8→i16, subtract in i16, then ReorderWidenMulAccumulate into i32.
+HWY_FLATTEN float euclidean_i8(const int8_t *HWY_RESTRICT a, size_t aoffset,
+                                const int8_t *HWY_RESTRICT b, size_t boffset,
+                                size_t length)
+{
+    a += aoffset;
+    b += boffset;
+    const hn::ScalableTag<int8_t>                     d8;
+    const hn::RepartitionToWideX2<decltype(d8)>       d32; // int32, lanes = len(d8)/4
+    const size_t lanes8 = hn::Lanes(d8);
+
+    auto acc0 = hn::Zero(d32), acc0h = hn::Zero(d32);
+    auto acc1 = hn::Zero(d32), acc1h = hn::Zero(d32);
+    auto acc2 = hn::Zero(d32), acc2h = hn::Zero(d32);
+    auto acc3 = hn::Zero(d32), acc3h = hn::Zero(d32);
+    size_t i = 0;
+    for (; i + 4 * lanes8 <= length; i += 4 * lanes8) {
+#define DO_EUCL_BLOCK(off, lo_var, hi_var)                                                   \
+        {                                                                                    \
+            const hn::RepartitionToWide<decltype(d8)> _d16;                                 \
+            auto _va8     = hn::LoadU(d8, a + i + (off));                                   \
+            auto _vb8     = hn::LoadU(d8, b + i + (off));                                   \
+            auto _diff_lo = hn::Sub(hn::PromoteLowerTo(_d16, _va8),                         \
+                                    hn::PromoteLowerTo(_d16, _vb8));                         \
+            auto _diff_hi = hn::Sub(hn::PromoteUpperTo(_d16, _va8),                         \
+                                    hn::PromoteUpperTo(_d16, _vb8));                         \
+            lo_var = hn::ReorderWidenMulAccumulate(d32, _diff_lo, _diff_lo, lo_var, hi_var); \
+            lo_var = hn::ReorderWidenMulAccumulate(d32, _diff_hi, _diff_hi, lo_var, hi_var); \
+        }
+        DO_EUCL_BLOCK(0,          acc0, acc0h)
+        DO_EUCL_BLOCK(lanes8,     acc1, acc1h)
+        DO_EUCL_BLOCK(2*lanes8,   acc2, acc2h)
+        DO_EUCL_BLOCK(3*lanes8,   acc3, acc3h)
+#undef DO_EUCL_BLOCK
+    }
+    auto acc  = hn::Add(hn::Add(acc0,  acc1),  hn::Add(acc2,  acc3));
+    auto acch = hn::Add(hn::Add(acc0h, acc1h), hn::Add(acc2h, acc3h));
+    acc = hn::Add(acc, acch);
+    for (; i + lanes8 <= length; i += lanes8) {
+        const hn::RepartitionToWide<decltype(d8)> d16;
+        auto va8     = hn::LoadU(d8, a + i);
+        auto vb8     = hn::LoadU(d8, b + i);
+        auto diff_lo = hn::Sub(hn::PromoteLowerTo(d16, va8), hn::PromoteLowerTo(d16, vb8));
+        auto diff_hi = hn::Sub(hn::PromoteUpperTo(d16, va8), hn::PromoteUpperTo(d16, vb8));
+        auto dummy_hi = hn::Zero(d32);
+        acc = hn::ReorderWidenMulAccumulate(d32, diff_lo, diff_lo, acc, dummy_hi);
+        acc = hn::Add(acc, dummy_hi);
+        dummy_hi = hn::Zero(d32);
+        acc = hn::ReorderWidenMulAccumulate(d32, diff_hi, diff_hi, acc, dummy_hi);
+        acc = hn::Add(acc, dummy_hi);
+    }
+    int32_t result = hn::ReduceSum(d32, acc);
+    for (; i < length; i++) {
+        int32_t d = (int32_t)a[i] - (int32_t)b[i];
+        result += d * d;
+    }
+    return (float)result;
+}
+
+// Cosine similarity of two signed int8 vectors.
+// Computes dot(a,b), dot(a,a), dot(b,b) in parallel over a single pass.
+HWY_FLATTEN float cosine_i8(const int8_t *HWY_RESTRICT a, size_t aoffset,
+                             const int8_t *HWY_RESTRICT b, size_t boffset,
+                             size_t length)
+{
+    a += aoffset;
+    b += boffset;
+    const hn::ScalableTag<int8_t>                     d8;
+    const hn::RepartitionToWideX2<decltype(d8)>       d32;
+    const hn::Repartition<int16_t, decltype(d32)>     d16;
+    const size_t lanes8 = hn::Lanes(d8);
+
+    auto dot       = hn::Zero(d32);
+    auto doth      = hn::Zero(d32);
+    auto normA     = hn::Zero(d32);
+    auto normAh    = hn::Zero(d32);
+    auto normB     = hn::Zero(d32);
+    auto normBh    = hn::Zero(d32);
+
+    size_t i = 0;
+    for (; i + lanes8 <= length; i += lanes8) {
+        auto va = hn::LoadU(d8, a + i);
+        auto vb = hn::LoadU(d8, b + i);
+        auto va_lo = hn::PromoteLowerTo(d16, va);
+        auto va_hi = hn::PromoteUpperTo(d16, va);
+        auto vb_lo = hn::PromoteLowerTo(d16, vb);
+        auto vb_hi = hn::PromoteUpperTo(d16, vb);
+
+        dot   = hn::ReorderWidenMulAccumulate(d32, va_lo, vb_lo, dot, doth);
+        dot   = hn::ReorderWidenMulAccumulate(d32, va_hi, vb_hi, dot, doth);
+        normA = hn::ReorderWidenMulAccumulate(d32, va_lo, va_lo, normA, normAh);
+        normA = hn::ReorderWidenMulAccumulate(d32, va_hi, va_hi, normA, normAh);
+        normB = hn::ReorderWidenMulAccumulate(d32, vb_lo, vb_lo, normB, normBh);
+        normB = hn::ReorderWidenMulAccumulate(d32, vb_hi, vb_hi, normB, normBh);
+    }
+
+    dot   = hn::Add(dot, doth);
+    normA = hn::Add(normA, normAh);
+    normB = hn::Add(normB, normBh);
+
+    int64_t dotResult   = (int64_t)hn::ReduceSum(d32, dot);
+    int64_t normAResult = (int64_t)hn::ReduceSum(d32, normA);
+    int64_t normBResult = (int64_t)hn::ReduceSum(d32, normB);
+
+    for (; i < length; i++) {
+        int32_t ai = a[i], bi = b[i];
+        dotResult   += ai * bi;
+        normAResult += ai * ai;
+        normBResult += bi * bi;
+    }
+    return (float)(dotResult / sqrt((double)normAResult * (double)normBResult));
+}
+
+// Query table for one PQ subspace from its transposed codebook: transposed[t * clusterCount + c] is dimension t of
+// centroid c, so each vector holds one dimension of consecutive centroids and every centroid's score builds up lane
+// by lane with multiply-adds against the broadcast query value, with no horizontal reductions. Four vectors of
+// centroids are in flight; the last centroids use a partial vector. The query is centered here, query[t] - center[t].
+// Writes clusterCount floats to out.
+template <DistanceType DT>
+HWY_INLINE void calculate_partial_sums_transposed(const float *HWY_RESTRICT transposed,
+                                                  size_t size,
+                                                  int clusterCount,
+                                                  const float *HWY_RESTRICT query,
+                                                  const float *HWY_RESTRICT center,
+                                                  float *HWY_RESTRICT out)
+{
+    const hn::ScalableTag<float> df;
+    const size_t N = hn::Lanes(df);
+    const size_t k = static_cast<size_t>(clusterCount);
+    size_t c = 0;
+    for (; c + 4 * N <= k; c += 4 * N) {
+        auto a0 = hn::Zero(df), a1 = hn::Zero(df), a2 = hn::Zero(df), a3 = hn::Zero(df);
+        const float *row = transposed + c;
+        for (size_t t = 0; t < size; ++t, row += k) {
+            const auto x = hn::Set(df, query[t] - center[t]);
+            if constexpr (DT == DistanceType::DotProduct) {
+                a0 = hn::MulAdd(hn::LoadU(df, row), x, a0);
+                a1 = hn::MulAdd(hn::LoadU(df, row + N), x, a1);
+                a2 = hn::MulAdd(hn::LoadU(df, row + 2 * N), x, a2);
+                a3 = hn::MulAdd(hn::LoadU(df, row + 3 * N), x, a3);
+            } else {
+                const auto d0 = hn::Sub(hn::LoadU(df, row), x);
+                const auto d1 = hn::Sub(hn::LoadU(df, row + N), x);
+                const auto d2 = hn::Sub(hn::LoadU(df, row + 2 * N), x);
+                const auto d3 = hn::Sub(hn::LoadU(df, row + 3 * N), x);
+                a0 = hn::MulAdd(d0, d0, a0);
+                a1 = hn::MulAdd(d1, d1, a1);
+                a2 = hn::MulAdd(d2, d2, a2);
+                a3 = hn::MulAdd(d3, d3, a3);
+            }
+        }
+        hn::StoreU(a0, df, out + c);
+        hn::StoreU(a1, df, out + c + N);
+        hn::StoreU(a2, df, out + c + 2 * N);
+        hn::StoreU(a3, df, out + c + 3 * N);
+    }
+    for (; c < k; c += N) {
+        const size_t n = std::min(N, k - c);
+        auto a = hn::Zero(df);
+        const float *row = transposed + c;
+        for (size_t t = 0; t < size; ++t, row += k) {
+            const auto x = hn::Set(df, query[t] - center[t]);
+            if constexpr (DT == DistanceType::DotProduct) {
+                a = hn::MulAdd(hn::LoadN(df, row, n), x, a);
+            } else {
+                const auto diff = hn::Sub(hn::LoadN(df, row, n), x);
+                a = hn::MulAdd(diff, diff, a);
+            }
+        }
+        hn::StoreN(a, df, out + c, n);
+    }
+}
+
+HWY_FLATTEN void calculate_partial_sums_transposed_f32(const float *transposed,
+                                                       const int *subspaceSizes,
+                                                       const int *subspaceOffsets,
+                                                       int subspaceCount,
+                                                       int clusterCount,
+                                                       const float *query,
+                                                       const float *center,
+                                                       int dot,
+                                                       float *partialSums)
+{
+    // The whole table in one call: subspace m starts at clusterCount * subspaceOffsets[m] in transposed.
+    for (int m = 0; m < subspaceCount; ++m) {
+        const size_t size = static_cast<size_t>(subspaceSizes[m]);
+        const size_t offset = static_cast<size_t>(subspaceOffsets[m]);
+        const float *t = transposed + static_cast<size_t>(clusterCount) * offset;
+        float *out = partialSums + static_cast<size_t>(m) * static_cast<size_t>(clusterCount);
+        if (dot)
+            calculate_partial_sums_transposed<DistanceType::DotProduct>(t, size, clusterCount, query + offset, center + offset, out);
+        else
+            calculate_partial_sums_transposed<DistanceType::Euclidean>(t, size, clusterCount, query + offset, center + offset, out);
+    }
 }
 
 }  // namespace JV_ISA

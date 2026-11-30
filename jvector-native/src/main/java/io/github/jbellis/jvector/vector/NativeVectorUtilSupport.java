@@ -17,6 +17,7 @@
 package io.github.jbellis.jvector.vector;
 
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.nio.ByteOrder;
 import java.util.Objects;
 
@@ -26,13 +27,13 @@ import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import jdk.incubator.vector.ByteVector;
 import jdk.incubator.vector.FloatVector;
-import jdk.incubator.vector.VectorMask;
-import jdk.incubator.vector.VectorSpecies;
+import jdk.incubator.vector.IntVector;
+import jdk.incubator.vector.VectorOperators;
 
 /**
  * VectorUtilSupport using Highway kernels and inherited Panama operations.
  */
-class NativeVectorUtilSupport extends PanamaVectorUtilSupport
+class NativeVectorUtilSupport extends Panama22VectorUtilSupport
 {
     private static final boolean REQUIRE_NATIVE_ASH = "native".equalsIgnoreCase(
             System.getProperty("jvector.vectorization_provider", "").trim());
@@ -72,6 +73,30 @@ class NativeVectorUtilSupport extends PanamaVectorUtilSupport
         }
     }
 
+    // The bulk kernels inherited from the Panama provider would not reproduce the native single-pair results, so
+    // score one pair at a time with the native kernels.
+
+    @Override
+    public void dotProduct(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+        for (int i = 0; i < count; i++) {
+            results[i] = dotProduct(q, targets[i]);
+        }
+    }
+
+    @Override
+    public void cosine(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+        for (int i = 0; i < count; i++) {
+            results[i] = cosine(q, targets[i]);
+        }
+    }
+
+    @Override
+    public void squareDistance(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+        for (int i = 0; i < count; i++) {
+            results[i] = squareDistance(q, targets[i]);
+        }
+    }
+
     @Override
     public int setBlasThreadsLocal(int threads) {
         return NativeBlasThreads.set(threads);
@@ -98,6 +123,19 @@ class NativeVectorUtilSupport extends PanamaVectorUtilSupport
     @Override
     public boolean tryUpdateKMeansDistances(VectorFloat<?>[] points, VectorFloat<?> centroid,
                                            VectorFloat<?> minima, VectorFloat<?> scratch) {
+        if (tryVectorKMeansUpdate(points, centroid, minima, scratch)) return true;
+        // Other dimensions: score in Java. The caller's generic loop would make one native call per
+        // point, and for small PQ subspaces each call costs more than the distance it computes.
+        for (int i = 0; i < points.length; i++) {
+            scratch.set(i, super.squareDistance(points[i], 0, centroid, 0, centroid.length()));
+        }
+        super.minInPlace(minima, scratch);
+        return true;
+    }
+
+    /** The dedicated 8-float update for this JVM's vector width; false, leaving outputs alone, when it can't run. */
+    boolean tryVectorKMeansUpdate(VectorFloat<?>[] points, VectorFloat<?> centroid,
+                                  VectorFloat<?> minima, VectorFloat<?> scratch) {
         return NativeKMeansInitialization.update(points, centroid, minima, scratch);
     }
 
@@ -119,6 +157,30 @@ class NativeVectorUtilSupport extends PanamaVectorUtilSupport
     @Override
     public VectorFloat<?> nvqSub(VectorFloat<?> a, int aOffset, VectorFloat<?> b, int bOffset, int length) {
         return NativeNVQArithmetic.sub(a, aOffset, b, bOffset, length);
+    }
+
+    @Override
+    public float dotProduct(ByteSequence<?> a, ByteSequence<?> b) {
+        return NativeSimdOps.dot_product_i8(
+                ((MemorySegmentByteSequence) a).get(), (long) a.offset(),
+                ((MemorySegmentByteSequence) b).get(), (long) b.offset(),
+                (long) a.length());
+    }
+
+    @Override
+    public float squareDistance(ByteSequence<?> a, ByteSequence<?> b) {
+        return NativeSimdOps.euclidean_i8(
+                ((MemorySegmentByteSequence) a).get(), (long) a.offset(),
+                ((MemorySegmentByteSequence) b).get(), (long) b.offset(),
+                (long) a.length());
+    }
+
+    @Override
+    public float cosine(ByteSequence<?> a, ByteSequence<?> b) {
+        return NativeSimdOps.cosine_i8(
+                ((MemorySegmentByteSequence) a).get(), (long) a.offset(),
+                ((MemorySegmentByteSequence) b).get(), (long) b.offset(),
+                (long) a.length());
     }
 
     @Override
@@ -145,7 +207,8 @@ class NativeVectorUtilSupport extends PanamaVectorUtilSupport
     @Override
     public float ashSymmetricDotAt(byte[] aCodes, int aOffset, byte[] bCodes, int bOffset,
                                    int dimensions, int bits) {
-        return NativeASHSymmetricKernels.hasPairKernel()
+        // The native kernels take 2- and 4-bit codes; Panama decodes the other widths.
+        return NativeASHSymmetricKernels.hasPairKernel() && (bits == 2 || bits == 4)
                 ? NativeASHSymmetricKernels.dotAt(aCodes, aOffset, bCodes, bOffset, dimensions, bits)
                 : super.ashSymmetricDotAt(aCodes, aOffset, bCodes, bOffset, dimensions, bits);
     }
@@ -158,7 +221,7 @@ class NativeVectorUtilSupport extends PanamaVectorUtilSupport
     @Override
     public void ashSymmetricDotRows(byte[] query, int queryOffset, byte[] rows, int stride, int count,
                                     int dimensions, int bits, float[] out) {
-        if (NativeASHSymmetricKernels.hasRowsKernel())
+        if (NativeASHSymmetricKernels.hasRowsKernel() && (bits == 2 || bits == 4))
             NativeASHSymmetricKernels.dotRows(query, queryOffset, rows, stride, count, dimensions, bits, out);
         else super.ashSymmetricDotRows(query, queryOffset, rows, stride, count, dimensions, bits, out);
     }
@@ -288,38 +351,6 @@ class NativeVectorUtilSupport extends PanamaVectorUtilSupport
     }
 
     @Override
-    protected FloatVector fromVectorFloat(VectorSpecies<Float> SPEC, VectorFloat<?> vector, int offset) {
-        return FloatVector.fromMemorySegment(SPEC, ((MemorySegmentVectorFloat) vector).get(), vector.offset(offset), ByteOrder.LITTLE_ENDIAN);
-    }
-
-    @Override
-    protected FloatVector fromVectorFloat(VectorSpecies<Float> SPEC, VectorFloat<?> vector, int offset, int[] indices, int indicesOffset) {
-        throw new UnsupportedOperationException("Assembly not supported with memory segments.");
-    }
-
-    @Override
-    protected void intoVectorFloat(FloatVector vector, VectorFloat<?> v, int offset) {
-        // MemorySegmentVectorFloat is heap-backed: use its array store intrinsic directly.
-        // This also avoids the intoMemorySegment compiler failure observed on JDK 22.
-        vector.intoArray(((MemorySegmentVectorFloat) v).array(), offset);
-    }
-
-    @Override
-    protected ByteVector fromByteSequence(VectorSpecies<Byte> SPEC, ByteSequence<?> vector, int offset) {
-        return ByteVector.fromMemorySegment(SPEC, ((MemorySegmentByteSequence) vector).get(), offset, ByteOrder.LITTLE_ENDIAN);
-    }
-
-    @Override
-    protected void intoByteSequence(ByteVector vector, ByteSequence<?> v, int offset) {
-        vector.intoMemorySegment(((MemorySegmentByteSequence) v).get(), offset, ByteOrder.LITTLE_ENDIAN);
-    }
-
-    @Override
-    protected void intoByteSequence(ByteVector vector, ByteSequence<?> v, int offset, VectorMask<Byte> mask) {
-        vector.intoMemorySegment(((MemorySegmentByteSequence) v).get(), offset, ByteOrder.LITTLE_ENDIAN, mask);
-    }
-
-    @Override
     public float assembleAndSum(VectorFloat<?> data, int dataBase, ByteSequence<?> baseOffsets) {
         return assembleAndSum(data, dataBase, baseOffsets, 0, baseOffsets.length());
     }
@@ -426,6 +457,71 @@ class NativeVectorUtilSupport extends PanamaVectorUtilSupport
     }
 
     @Override
+    public float pqCodePairSimilarity(boolean dot, VectorFloat<?> codebooks, int clusterCount,
+                                      int[] subspaceOffsets, int[] subspaceWidths, int minWidth, int maxWidth, int[] dimBase,
+                                      ByteSequence<?> code1, int offset1, ByteSequence<?> code2, int offset2) {
+        // Padded layouts take one native call per pair; 1-float layouts keep the Panama gather, which is as fast.
+        // The type checks are defensive: this provider's own codes are always segment-backed.
+        if (minWidth != maxWidth || (minWidth & 1) != 0
+                || !(code1 instanceof MemorySegmentByteSequence) || !(code2 instanceof MemorySegmentByteSequence)) {
+            return super.pqCodePairSimilarity(dot, codebooks, clusterCount, subspaceOffsets, subspaceWidths,
+                    minWidth, maxWidth, dimBase, code1, offset1, code2, offset2);
+        }
+        // Cheap checks: the native loop reads subspaceOffsets.length bytes of each code.
+        assert offset1 >= 0 && offset1 + subspaceOffsets.length <= code1.length() : "code1 too short";
+        assert offset2 >= 0 && offset2 + subspaceOffsets.length <= code2.length() : "code2 too short";
+        // The codebooks live with the model, so their cached view is made once.
+        return NativeSimdOps.pq_code_pair_f32(((MemorySegmentVectorFloat) codebooks).get(),
+                clusterCount, minWidth, subspaceOffsets.length,
+                ((MemorySegmentByteSequence) code1).get(), offset1,
+                ((MemorySegmentByteSequence) code2).get(), offset2,
+                dot ? 1 : 0);
+    }
+
+    /** 1-float subspaces: the Panama gather, loading this provider's memory-segment codes in its own body. */
+    @Override
+    protected float pairOneFloat(boolean dot, float[] cb, int[] dimBase,
+                                 ByteSequence<?> code1, int offset1, ByteSequence<?> code2, int offset2) {
+        if (!(code1 instanceof MemorySegmentByteSequence) || !(code2 instanceof MemorySegmentByteSequence)) {
+            return super.pairOneFloat(dot, cb, dimBase, code1, offset1, code2, offset2);
+        }
+        return pairGatherOneFloat(dot, cb, dimBase, PAIR_INDICES.get(), ((MemorySegmentByteSequence) code1).get(), offset1,
+                                  ((MemorySegmentByteSequence) code2).get(), offset2);
+    }
+
+    /** As Panama's 1-float gather, with the codes loaded from memory segments. */
+    private static float pairGatherOneFloat(boolean dot, float[] cb, int[] dimBase, int[] indices,
+                                            MemorySegment c1, int o1, MemorySegment c2, int o2) {
+        int dim = dimBase.length;
+        FloatVector acc = FloatVector.zero(PAIR_FLOATS), d;
+        int j = 0;
+        for (; j + PAIR_LANES <= dim; j += PAIR_LANES) {
+            IntVector lanesBase = IntVector.fromArray(PAIR_INTS, dimBase, j);
+            ((IntVector) ByteVector.fromMemorySegment(PAIR_BYTES, c1, o1 + j, ByteOrder.LITTLE_ENDIAN)
+                    .convertShape(VectorOperators.B2I, PAIR_INTS, 0))
+                    .lanewise(VectorOperators.AND, 0xff).lanewise(VectorOperators.ADD, lanesBase).intoArray(indices, 0);
+            ((IntVector) ByteVector.fromMemorySegment(PAIR_BYTES, c2, o2 + j, ByteOrder.LITTLE_ENDIAN)
+                    .convertShape(VectorOperators.B2I, PAIR_INTS, 0))
+                    .lanewise(VectorOperators.AND, 0xff).lanewise(VectorOperators.ADD, lanesBase).intoArray(indices, PAIR_LANES);
+            FloatVector x = FloatVector.fromArray(PAIR_FLOATS, cb, 0, indices, 0);
+            FloatVector y = FloatVector.fromArray(PAIR_FLOATS, cb, 0, indices, PAIR_LANES);
+            if (dot) {
+                acc = x.lanewise(VectorOperators.FMA, y, acc);
+            } else {
+                d = x.lanewise(VectorOperators.SUB, y);
+                acc = d.lanewise(VectorOperators.FMA, d, acc);
+            }
+        }
+        float tail = 0;
+        for (; j < dim; j++) {
+            float x = cb[dimBase[j] + Byte.toUnsignedInt(c1.get(ValueLayout.JAVA_BYTE, o1 + j))];
+            float y = cb[dimBase[j] + Byte.toUnsignedInt(c2.get(ValueLayout.JAVA_BYTE, o2 + j))];
+            tail += dot ? x * y : (x - y) * (x - y);
+        }
+        return acc.reduceLanes(VectorOperators.ADD) + tail;
+    }
+
+    @Override
     public float assembleAndSumPQ(
             VectorFloat<?> codebookPartialSums,
             int subspaceCount,                  // = M
@@ -459,43 +555,37 @@ class NativeVectorUtilSupport extends PanamaVectorUtilSupport
 
     @Override
     public float squareDistance(VectorFloat<?> v1, VectorFloat<?> v2) {
-        return NativeSimdOps.euclidean_f32(((MemorySegmentVectorFloat) v1).get(), 0,
-                                          ((MemorySegmentVectorFloat) v2).get(), 0,
-                                          v1.length());
+        return squareDistance(v1, 0, v2, 0, v1.length());
     }
 
     @Override
     public float squareDistance(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, int length) {
-        return NativeSimdOps.euclidean_f32(((MemorySegmentVectorFloat) v1).get(), v1offset,
-                                          ((MemorySegmentVectorFloat) v2).get(), v2offset,
+        return NativeSimdOps.euclidean_f32(MemorySegment.ofArray(((MemorySegmentVectorFloat) v1).array()), v1offset,
+                                          MemorySegment.ofArray(((MemorySegmentVectorFloat) v2).array()), v2offset,
                                           length);
     }
 
     @Override
     public float cosine(VectorFloat<?> v1, VectorFloat<?> v2) {
-        return NativeSimdOps.cosine_f32(((MemorySegmentVectorFloat) v1).get(), 0,
-                                       ((MemorySegmentVectorFloat) v2).get(), 0,
-                                       v1.length());
+        return cosine(v1, 0, v2, 0, v1.length());
     }
 
     @Override
     public float cosine(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, int length) {
-        return NativeSimdOps.cosine_f32(((MemorySegmentVectorFloat) v1).get(), v1offset,
-                                       ((MemorySegmentVectorFloat) v2).get(), v2offset,
+        return NativeSimdOps.cosine_f32(MemorySegment.ofArray(((MemorySegmentVectorFloat) v1).array()), v1offset,
+                                       MemorySegment.ofArray(((MemorySegmentVectorFloat) v2).array()), v2offset,
                                        length);
     }
 
     @Override
     public float dotProduct(VectorFloat<?> v1, VectorFloat<?> v2) {
-        return NativeSimdOps.dot_product_f32(((MemorySegmentVectorFloat) v1).get(), 0,
-                                             ((MemorySegmentVectorFloat) v2).get(), 0,
-                                             v1.length());
+        return dotProduct(v1, 0, v2, 0, v1.length());
     }
 
     @Override
     public float dotProduct(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, int length) {
-        return NativeSimdOps.dot_product_f32(((MemorySegmentVectorFloat) v1).get(), v1offset,
-                                             ((MemorySegmentVectorFloat) v2).get(), v2offset,
+        return NativeSimdOps.dot_product_f32(MemorySegment.ofArray(((MemorySegmentVectorFloat) v1).array()), v1offset,
+                                             MemorySegment.ofArray(((MemorySegmentVectorFloat) v2).array()), v2offset,
                                              length);
     }
 
@@ -509,9 +599,11 @@ class NativeVectorUtilSupport extends PanamaVectorUtilSupport
         if ((long) centroidCount * dimension > centroids.length()) {
             throw new IndexOutOfBoundsException("centroids do not contain centroidCount vectors");
         }
+        // Uncached heap segments, as for the f32 distances, so encoding retains no views. The JIT removes these
+        // short-lived views.
         return NativeSimdOps.closest_centroid_f32(
-                ((MemorySegmentVectorFloat) point).get(), pointOffset,
-                ((MemorySegmentVectorFloat) centroids).get(), centroidCount, dimension);
+                MemorySegment.ofArray(((MemorySegmentVectorFloat) point).array()), pointOffset,
+                MemorySegment.ofArray(((MemorySegmentVectorFloat) centroids).array()), centroidCount, dimension);
     }
 
     @Override
@@ -543,6 +635,41 @@ class NativeVectorUtilSupport extends PanamaVectorUtilSupport
         }
         NativeSimdOps.subtract_add_in_place_f32(oldSegment, newSegment, pointSegment, point.length());
         return true;
+    }
+
+    @Override
+    public boolean supportsTransposedPartialSums() {
+        return true;
+    }
+
+    /** The whole table in one downcall, with the same transposed-codebook kernel as Panama's, written in C. */
+    @Override
+    public void calculatePartialSumsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
+                                               int clusterCount, VectorFloat<?> query, VectorFloat<?> center,
+                                               VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
+        int dot;
+        switch (vsf) {
+            case DOT_PRODUCT: dot = 1; break;
+            case EUCLIDEAN: dot = 0; break;
+            default: throw new UnsupportedOperationException("Unsupported similarity function " + vsf);
+        }
+        int subspaces = subspaceSizes.length;
+        long dimension = 0; // long, so a huge size plus offset cannot wrap past the checks below
+        if (subspaceOffsets.length != subspaces) throw new IllegalArgumentException("subspace sizes and offsets differ in length");
+        for (int m = 0; m < subspaces; m++) {
+            if (subspaceSizes[m] < 0 || subspaceOffsets[m] < 0) throw new IllegalArgumentException("negative subspace size or offset");
+            dimension = Math.max(dimension, (long) subspaceSizes[m] + subspaceOffsets[m]);
+        }
+        Objects.checkFromIndexSize(0, dimension, query.length());
+        Objects.checkFromIndexSize(0, dimension, center.length());
+        Objects.checkFromIndexSize(0, (long) clusterCount * dimension, transposed.length());
+        Objects.checkFromIndexSize(0, (long) clusterCount * subspaces, partialSums.length());
+        // A critical downcall, like every binding here, so a GC safepoint waits until it returns. This one runs
+        // clusterCount * dimension multiply-adds per query, still far shorter than a GC pause.
+        NativeSimdOps.calculate_partial_sums_transposed_f32(((MemorySegmentVectorFloat) transposed).get(),
+                MemorySegment.ofArray(subspaceSizes), MemorySegment.ofArray(subspaceOffsets), subspaces, clusterCount,
+                ((MemorySegmentVectorFloat) query).get(), ((MemorySegmentVectorFloat) center).get(), dot,
+                ((MemorySegmentVectorFloat) partialSums).get());
     }
 
     @Override

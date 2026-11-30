@@ -76,12 +76,13 @@ public interface VectorUtilSupport {
     throw new UnsupportedOperationException("Symmetric ASH SIMD is unavailable on this backend");
   }
 
-  /** Whether {@link #ashSymmetricDotAt} is implemented (2- and 4-bit codes at array offsets). */
+  /** Whether {@link #ashSymmetricDotAt} is implemented (2- to 9-bit codes at array offsets). */
   default boolean supportsAshSymmetricDotAt() { return false; }
 
   /**
-   * Symmetric 2/4-bit packed dot product of codes stored at offsets inside larger arrays.
-   * Same result as {@link #ashSymmetricDot} on the corresponding standalone code arrays.
+   * Symmetric packed dot product of 2- to 9-bit codes stored at offsets inside larger arrays. For 2 and 4 bits, the
+   * same result as {@link #ashSymmetricDot} on the corresponding standalone code arrays; offset-binary codes (3 and 5
+   * to 9 bits) give the exact sum of their decoded products.
    */
   default float ashSymmetricDotAt(byte[] aCodes, int aOffset, byte[] bCodes, int bOffset,
                                   int dimensions, int bits) {
@@ -92,7 +93,7 @@ public interface VectorUtilSupport {
   default boolean supportsAshSymmetricDotRows() { return false; }
 
   /**
-   * Symmetric 2/4-bit dot products of one code against {@code count} codes stored {@code stride} bytes apart from
+   * Symmetric dot products of one code against {@code count} codes stored {@code stride} bytes apart from
    * the start of {@code rows}: {@code out[i]} equals {@link #ashSymmetricDotAt} of the query and row {@code i}.
    * Requires {@link #supportsAshSymmetricDotAt()}.
    */
@@ -135,6 +136,32 @@ public interface VectorUtilSupport {
   /** As {@link #ashCanonicalLutDot(byte[], int, float[])} for the code starting at {@code codeOffset}. */
   default float ashCanonicalLutDot(byte[] code, int codeOffset, int groups, float[] lut) {
     return ASHLutScoring.dotCanonical(code, codeOffset, groups, lut);
+  }
+
+  /** Whether {@link #ashOffsetBinaryDot} has a SIMD kernel that decodes fields directly, without a query LUT. */
+  default boolean supportsAshOffsetBinaryDot() { return false; }
+
+  /**
+   * Dot product of a projected query with an offset-binary code (3 and 5 to 9 bits): dimension {@code j} is the
+   * unsigned {@code bits}-bit field at bits {@code [j*bits, (j+1)*bits)} of the little-endian code starting at
+   * {@code codeOffset}, with value {@code field - (2^bits - 1) / 2}. Its sum order is fixed, so a code scores the
+   * same before and after the JIT compiles the kernel. Requires {@link #supportsAshOffsetBinaryDot()}.
+   */
+  default float ashOffsetBinaryDot(float[] query, byte[] code, int codeOffset, int dimensions, int bits) {
+    throw new UnsupportedOperationException("Offset-binary ASH SIMD is unavailable on this backend");
+  }
+
+  /** Whether {@link #ashOffsetBinaryInt8Dot} has a SIMD kernel. */
+  default boolean supportsAshOffsetBinaryInt8Dot() { return false; }
+
+  /**
+   * Exact integer dot product of an INT8 query with one lane of a FusedASH field-block neighborhood (3 and 5 to 9
+   * bits): unit {@code u} holds 8 unsigned {@code bits}-bit fields in {@code bits} bytes at
+   * {@code offset + u * unitStride}, and {@code digits[u * 8 + k]} (an INT8 value) multiplies field {@code k}. Requires
+   * {@link #supportsAshOffsetBinaryInt8Dot()}.
+   */
+  default long ashOffsetBinaryInt8Dot(byte[] codes, int offset, int unitStride, int units, int bits, int[] digits) {
+    throw new UnsupportedOperationException("Offset-binary INT8 ASH SIMD is unavailable on this backend");
   }
 
   /** Dot product of a projected query with a canonical signed-magnitude 2/4-bit code. */
@@ -296,6 +323,31 @@ public interface VectorUtilSupport {
   float squareDistance(VectorFloat<?> a, int aoffset, VectorFloat<?> b, int boffset, int length);
 
   /**
+   * Computes {@code dotProduct(q, targets[i])} into {@code results[i]} for each {@code i < count}. Implementations may
+   * score several targets in one pass, which overlaps their memory loads; each result must equal the one the
+   * two-argument method returns for the same pair. All vectors must have the length of {@code q}.
+   */
+  default void dotProduct(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+    for (int i = 0; i < count; i++) {
+      results[i] = dotProduct(q, targets[i]);
+    }
+  }
+
+  /** The bulk form of {@link #cosine(VectorFloat, VectorFloat)}, with the contract of the bulk dotProduct. */
+  default void cosine(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+    for (int i = 0; i < count; i++) {
+      results[i] = cosine(q, targets[i]);
+    }
+  }
+
+  /** The bulk form of {@link #squareDistance(VectorFloat, VectorFloat)}, with the contract of the bulk dotProduct. */
+  default void squareDistance(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+    for (int i = 0; i < count; i++) {
+      results[i] = squareDistance(q, targets[i]);
+    }
+  }
+
+  /**
    * Optionally finds the closest contiguous centroid in one bulk operation.
    * Returns {@code -1} when unsupported so callers can retain their Java loop
    * in its original compilation context. Supported implementations retain the
@@ -336,6 +388,40 @@ public interface VectorUtilSupport {
   default boolean tryUpdateKMeansDistances(VectorFloat<?>[] points, VectorFloat<?> centroid,
                                            VectorFloat<?> minima, VectorFloat<?> scratch) {
     return false;
+  }
+
+  /**
+   * Optionally writes, for each of {@code count} points stored one dimension per row in {@code block}
+   * (coordinate j of point i at {@code j * count + i}), the index of its closest contiguous centroid by squared L2
+   * distance into {@code nearest[i]}. Equal distances keep the first centroid. Implementations validate the regions.
+   * Returns false without writing when unsupported.
+   */
+  default boolean tryClosestCentroids(VectorFloat<?> block, int count, int dimension,
+                                      VectorFloat<?> centroids, int centroidCount, int[] nearest) {
+    return false;
+  }
+
+  /**
+   * As {@link #tryClosestCentroids}, by the anisotropic loss of unit-length points: for point x and centroid c,
+   * {@code pcm * p * p + (|c|^2 - 2 c.x + |x|^2 - p * p)} with {@code p = c.x - |x|^2}. {@code pointNormsSquared[i]}
+   * holds |x|^2 for point i and {@code centroidNormsSquared[c]} holds |c|^2. Returns false without writing when
+   * unsupported.
+   */
+  default boolean tryClosestCentroidsAnisotropic(VectorFloat<?> block, int count, int dimension, VectorFloat<?> pointNormsSquared,
+                                                 VectorFloat<?> centroids, VectorFloat<?> centroidNormsSquared,
+                                                 int centroidCount, float parallelCostMultiplier, int[] nearest) {
+    return false;
+  }
+
+  /**
+   * Optionally lowers {@code minima[minimaOffset + i]} to the squared L2 distance from point i of {@code block}
+   * (stored as for {@link #tryClosestCentroids}) to the centroid at {@code centroidOffset}, for the k-means++
+   * seeding, and returns the sum of those {@code count} minima. Implementations validate the regions.
+   * Returns a negative value without writing when unsupported.
+   */
+  default float tryUpdateMinima(VectorFloat<?> block, int count, int dimension,
+                                VectorFloat<?> centroids, int centroidOffset, VectorFloat<?> minima, int minimaOffset) {
+    return -1;
   }
 
   /** returns the sum of the given vectors. */
@@ -400,6 +486,105 @@ public interface VectorUtilSupport {
   float assembleAndSum(VectorFloat<?> data, int baseIndex, ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength);
 
   /**
+   * The centroid slot width, in floats, for the codebook layout {@link #pqCodePairSimilarity} reads, given the
+   * narrowest and widest subspace; 0 keeps each subspace's own width. A nonzero stride is at least {@code maxWidth}.
+   */
+  default int pqCodePairStride(int minWidth, int maxWidth) {
+    return 0;
+  }
+
+  /**
+   * Whether a centroid-pair table ({@link #assembleAndSumPQ}) scores PQ code pairs faster than
+   * {@link #pqCodePairSimilarity} when the narrowest subspace is {@code minWidth} floats.
+   */
+  default boolean pqCodePairUsesTable(int minWidth) {
+    return false;
+  }
+
+  /**
+   * Whether {@link #pqDecode} and {@link #pqDecodeAndCompare} handle PQ codebooks whose subspaces are all
+   * {@code width} floats, laid out back to back: subspace m's centroid c starts at
+   * {@code clusterCount * width * m + width * c}.
+   */
+  default boolean pqDecodeSupported(int width) {
+    return false;
+  }
+
+  /**
+   * Scratch for {@link #pqDecode}: room for {@code floats} floats, in whatever form this provider decodes into
+   * fastest (the native provider uses aligned off-heap memory). Requires {@link #pqDecodeSupported}.
+   */
+  default Object pqDecodeScratch(int floats) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
+  /**
+   * Writes the vector a PQ code encodes (relative to the model's global centroid, if any) into {@code scratch} from
+   * float {@code offset}, and returns its squared norm. The codebooks are laid out as {@link #pqDecodeSupported}
+   * describes.
+   */
+  default float pqDecode(VectorFloat<?> codebooks, int clusterCount, int width, int subspaces,
+                         ByteSequence<?> code, int codeOffset, Object scratch, int offset) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
+  /**
+   * As {@link #pqDecode}, also comparing the decoded vector with the one already in {@code scratch} at
+   * {@code otherOffset}. Returns their dot product; {@code result[0]} receives the decoded vector's squared norm and
+   * {@code result[1]} the squared distance between the two. One pass serves every similarity: it is bound by the
+   * codebook reads, so the extra arithmetic costs little.
+   */
+  default float pqDecodeAndCompare(VectorFloat<?> codebooks, int clusterCount, int width, int subspaces,
+                                   ByteSequence<?> code, int codeOffset, Object scratch, int offset,
+                                   int otherOffset, float[] result) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
+  /**
+   * The dot product of two decoded vectors in {@link #pqDecodeScratch} scratch; {@code length} is a multiple of 64
+   * floats (rows are padded with zeros to one).
+   */
+  default float pqScratchDot(Object scratch, int offset1, int offset2, int length) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
+  /** Sets {@code length} floats of {@link #pqDecodeScratch} scratch, from {@code offset}, to zero. */
+  default void pqScratchClear(Object scratch, int offset, int length) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
+  /**
+   * The squared distance between two decoded vectors in {@link #pqDecodeScratch} scratch; {@code length} is a
+   * multiple of 64 floats (rows are padded with zeros to one).
+   */
+  default float pqScratchSquareDistance(Object scratch, int offset1, int offset2, int length) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
+  /**
+   * Scores the vectors two PQ codes encode against each other, reading centroids straight from codebooks
+   * laid out back to back (subspace m's centroids start at {@code clusterCount * subspaceOffsets[m]}).
+   * Returns the dot product when {@code dot} is true, else the squared distance. {@code dimBase[j]} is
+   * dimension j's index in centroid 0 of its subspace; {@code minWidth} and {@code maxWidth} bound the
+   * subspace widths.
+   */
+  default float pqCodePairSimilarity(boolean dot, VectorFloat<?> codebooks, int clusterCount,
+                                     int[] subspaceOffsets, int[] subspaceWidths, int minWidth, int maxWidth, int[] dimBase,
+                                     ByteSequence<?> code1, int offset1, ByteSequence<?> code2, int offset2) {
+    float sum = 0;
+    for (int m = 0; m < subspaceOffsets.length; m++) {
+      int width = subspaceWidths[m], base = clusterCount * subspaceOffsets[m];
+      int b1 = base + Byte.toUnsignedInt(code1.get(offset1 + m)) * width;
+      int b2 = base + Byte.toUnsignedInt(code2.get(offset2 + m)) * width;
+      for (int t = 0; t < width; t++) {
+        float x = codebooks.get(b1 + t), y = codebooks.get(b2 + t);
+        sum += dot ? x * y : (x - y) * (x - y);
+      }
+    }
+    return sum;
+  }
+
+  /**
    * Calculates the distance between 2 vectors, which were quantized using Product Quantization, using a precomputed table of partial results
    *
    * See {@link ProductQuantization#createCodebookPartialSums(VectorSimilarityFunction)}
@@ -415,9 +600,87 @@ public interface VectorUtilSupport {
    */
   float assembleAndSumPQ(VectorFloat<?> codebookPartialSums, int subspaceCount, ByteSequence<?> vector1Ordinals, int vector1OrdinalOffset, ByteSequence<?> node2Ordinals, int node2OrdinalOffset, int clusterCount);
 
+  /**
+   * Calculates the dot product of two signed int8 byte vectors.
+   * The default is a scalar fallback; implementations should override it with a faster version.
+   */
+  default float dotProduct(ByteSequence<?> a, ByteSequence<?> b) {
+    int sum = 0;
+    for (int i = 0; i < a.length(); i++) {
+      sum += a.get(i) * b.get(i);
+    }
+    return sum;
+  }
+
+  /**
+   * Returns the sum of squared differences of two signed int8 byte vectors.
+   * The default is a scalar fallback; implementations should override it with a faster version.
+   */
+  default float squareDistance(ByteSequence<?> a, ByteSequence<?> b) {
+    int sum = 0;
+    for (int i = 0; i < a.length(); i++) {
+      int diff = a.get(i) - b.get(i);
+      sum += diff * diff;
+    }
+    return sum;
+  }
+
+  /**
+   * Returns the cosine similarity of two signed int8 byte vectors.
+   * The default is a scalar fallback; implementations should override it with a faster version.
+   */
+  default float cosine(ByteSequence<?> a, ByteSequence<?> b) {
+    long dot = 0, normA = 0, normB = 0;
+    for (int i = 0; i < a.length(); i++) {
+      int ai = a.get(i), bi = b.get(i);
+      dot += ai * bi;
+      normA += ai * ai;
+      normB += bi * bi;
+    }
+    return (float) (dot / Math.sqrt((double) normA * normB));
+  }
+
   int hammingDistance(long[] v1, long[] v2);
 
   void calculatePartialSums(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> query, int offset, VectorSimilarityFunction vsf, VectorFloat<?> partialSums);
+
+  /**
+   * Whether {@link #calculatePartialSumsTransposed} builds query tables faster than calling
+   * {@link #calculatePartialSums} once per subspace.
+   */
+  default boolean supportsTransposedPartialSums() {
+    return false;
+  }
+
+  /**
+   * The whole query table from transposed codebooks: for subspace {@code m}, with {@code subspaceSizes[m]} dimensions
+   * starting at {@code subspaceOffsets[m]}, and centroid {@code c}, {@code partialSums[m * clusterCount + c]} is the
+   * dot product (DOT_PRODUCT) or squared distance (EUCLIDEAN) of the centroid and the query's slice. In
+   * {@code transposed}, subspace {@code m} starts at {@code clusterCount * subspaceOffsets[m]}, and dimension
+   * {@code t} of its centroid {@code c} is at {@code t * clusterCount + c} from there. The query is centered first:
+   * dimension {@code i} is {@code query[i] - center[i]} (pass zeros for an uncentered query).
+   */
+  default void calculatePartialSumsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
+                                              int clusterCount, VectorFloat<?> query, VectorFloat<?> center,
+                                              VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
+    boolean dot;
+    switch (vsf) {
+      case DOT_PRODUCT: dot = true; break;
+      case EUCLIDEAN: dot = false; break;
+      default: throw new UnsupportedOperationException("Unsupported similarity function " + vsf);
+    }
+    for (int m = 0; m < subspaceSizes.length; m++) {
+      int size = subspaceSizes[m], offset = subspaceOffsets[m], base = clusterCount * offset;
+      for (int c = 0; c < clusterCount; c++) {
+        float sum = 0;
+        for (int t = 0; t < size; t++) {
+          float x = transposed.get(base + t * clusterCount + c), y = query.get(offset + t) - center.get(offset + t);
+          sum += dot ? x * y : (x - y) * (x - y);
+        }
+        partialSums.set(m * clusterCount + c, sum);
+      }
+    }
+  }
 
   default void calculatePartialSelfMagnitudes(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> partialMagnitudes) {
     int codebookBase = codebookIndex * clusterCount;

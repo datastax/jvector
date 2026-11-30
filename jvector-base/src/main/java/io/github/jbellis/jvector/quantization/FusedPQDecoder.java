@@ -65,14 +65,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
         // in the same loop, so we skip this and compute it in the cosine constructor
         partialSums = pq.reusablePartialSums();
         if (vsf != VectorSimilarityFunction.COSINE) {
-            VectorFloat<?> center = pq.globalCentroid;
-            var centeredQuery = center == null ? query : VectorUtil.sub(query, center);
-            for (var i = 0; i < pq.getSubspaceCount(); i++) {
-                int offset = pq.subvectorSizesAndOffsets[i][1];
-                int size = pq.subvectorSizesAndOffsets[i][0];
-                var codebook = pq.codebooks[i];
-                VectorUtil.calculatePartialSums(codebook, i, size, pq.getClusterCount(), centeredQuery, offset, vsf, partialSums);
-            }
+            pq.calculateCenteredPartialSums(query, vsf, partialSums);
         }
     }
 
@@ -187,19 +180,12 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
             });
 
             // compute partialSums
+            // As the other decoders: the table and the magnitude of query - globalCentroid, without a centered copy
             VectorFloat<?> center = pq.globalCentroid;
-            float queryMagSum = 0.0f;
-            var centeredQuery = center == null ? query : VectorUtil.sub(query, center);
-            for (var i = 0; i < pq.getSubspaceCount(); i++) {
-                int offset = pq.subvectorSizesAndOffsets[i][1];
-                int size = pq.subvectorSizesAndOffsets[i][0];
-                var codebook = pq.codebooks[i];
-                // cosine numerator is the same partial sums as if we were using DOT_PRODUCT
-                VectorUtil.calculatePartialSums(codebook, i, size, pq.getClusterCount(), centeredQuery, offset, VectorSimilarityFunction.DOT_PRODUCT, partialSums);
-                queryMagSum += VectorUtil.dotProduct(centeredQuery, offset, centeredQuery, offset, size);
-            }
-
-            this.queryMagnitudeSquared = queryMagSum;
+            // cosine numerator is the same partial sums as if we were using DOT_PRODUCT
+            pq.calculateCenteredPartialSums(query, VectorSimilarityFunction.DOT_PRODUCT, partialSums);
+            // the subspaces cover the whole vector, so this is the sum of their squared magnitudes
+            this.queryMagnitudeSquared = center == null ? VectorUtil.dotProduct(query, query) : VectorUtil.squareL2Distance(query, center);
         }
 
         @Override

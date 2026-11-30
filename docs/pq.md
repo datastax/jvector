@@ -30,17 +30,29 @@ PQVectors codes = pq.encodeAll(vectors, PhysicalCoreExecutor.pool());
 Training samples a bounded subset of the vectors, so it does not need the whole dataset in memory;
 see [Batched input vector access](batched-vector-access.md) for training straight from a file.
 
+## Refine
+
+`pq.refine(moreVectors)` fine-tunes the codebooks on new vectors with one Lloyd round and keeps the
+model's settings, including its anisotropic threshold. The five-argument overload sets the rounds,
+the threshold and the pools; pass `pq.getAnisotropicThreshold()` to keep the threshold. Anisotropic
+rounds take longer than unweighted ones. Compaction refines the first source's model the same way;
+see [Compaction](compaction.md).
+
 ## Build and search
 
 - **Construction:** `BuildScoreProvider.pqBuildScoreProvider(similarity, codes)` scores codes
-  instead of full vectors; see [Graph construction](graph-construction.md).
+  instead of full vectors; see [Graph construction](graph-construction.md). Diversity scoring
+  decodes each vector once per prune and compares the decoded vectors, when every subspace has
+  the same width (or pads to one) of 3 to 8 or 12 floats; otherwise it compares code pairs
+  straight from the codebooks.
 - **Search with codes in memory:** `codes.precomputedScoreFunctionFor(query, similarity)` gives
   the traversal scores; rerank with full or NVQ vectors from the index.
   [Tutorial 3](tutorials/3-larger-than-memory-tutorial.md) walks through the whole flow.
 - **Fused PQ:** write the graph with `new FusedPQ(maxDegree, pq)` so each record carries its
   neighbors' codes; see [Fused and separated layouts](fused-and-separated.md).
 - **Saving codes:** `codes.write(out)` and `PQVectors.load(reader)` store and reload separate
-  codes.
+  codes. Formats before 3 cannot store an anisotropic threshold, so an anisotropic model needs
+  version 3 or above.
 
 ## Sizes
 
@@ -48,5 +60,6 @@ see [Batched input vector access](batched-vector-access.md) for training straigh
 | --- | --- |
 | Code | `M` per vector |
 | Codebooks | about 4 × 256 × dimension, once per model |
+| Diversity codebook copy | about 4 × 256 × dimension, once diversity is first scored |
 
 See [Memory and disk sizing](sizing.md) for whole-index estimates.

@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.vector;
 
+import io.github.jbellis.jvector.quantization.ASHQueryProjection;
 import io.github.jbellis.jvector.util.MathUtil;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.FloatArray;
@@ -28,18 +29,23 @@ import jdk.incubator.vector.VectorMask;
 import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorShuffle;
 import jdk.incubator.vector.VectorSpecies;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.Objects;
 import jdk.incubator.vector.VectorShape;
 
+import java.util.Arrays;
 import java.util.List;
 
 class PanamaVectorUtilSupport implements VectorUtilSupport {
     // JDK 20's C2 miscompiles the masked AVX-512 loads and stores in the ASH kernels,
     // which crashes or corrupts the heap. JDK 20 is past end of life, so ASH uses the
-    // scalar kernels there. The constant folds away on later JDKs.
+    // scalar kernels there. The constant folds away on later JDKs. This class loads
+    // only on JDK 20 and later (see VectorizationProvider), so no older JDK needs a check.
     private static final boolean ASH_SIMD = Runtime.version().feature() != 20;
-    // The prepared (gather-free) 2/4-bit projection dot. JDK 22's C2 loses its vectors to the heap once it is inlined
-    // into a scorer, running slower than the gather kernel; JDK 25 compiles it well. Earlier JDKs keep the gather kernel.
+    // The prepared 2/4-bit projection dot, faster on JDK 25+. JDK 22's C2 loses its vectors to the heap once it is
+    // inlined into a scorer, so earlier JDKs use the register-decode kernel (ashProjectionDot).
     private static final boolean ASH_PREPARED_PROJECTION = Runtime.version().feature() >= 25;
     private static final VectorSpecies<Float> ASH_FLOATS = FloatVector.SPECIES_PREFERRED;
     private static final VectorSpecies<Integer> ASH_INTS = VectorSpecies.of(
@@ -53,32 +59,10 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     private static final VectorSpecies<Short> ASH_SYM_SHORTS = VectorSpecies.of(short.class, ASH_SYM_BYTES.vectorShape());
     private static final VectorSpecies<Integer> ASH_SYM_INTS = VectorSpecies.of(int.class, ASH_SYM_BYTES.vectorShape());
     private static final VectorSpecies<Float> ASH_SYM_FLOATS = VectorSpecies.of(float.class, ASH_SYM_BYTES.vectorShape());
+    // Symmetric kernels need at least 128-bit vectors; narrower shapes score in Java.
+    private static final boolean ASH_SYM_SIMD = ASH_SYM_SHORTS.vectorBitSize() >= 128;
     private static final VectorSpecies<Byte> ASH_SYM_BLOCK_BYTES = VectorSpecies.of(byte.class,
-            jdk.incubator.vector.VectorShape.forBitSize(ASH_SYM_SHORTS.vectorBitSize() / 2));
-    private static final int[] ASH_TWO_BIT_QUERY_INDICES = ashQueryIndices(4);
-    private static final int[] ASH_FOUR_BIT_QUERY_INDICES = ashQueryIndices(2);
-    private static final int[][] ASH_TWO_BIT_TAIL_INDICES = ashTailQueryIndices(4);
-    private static final int[][] ASH_FOUR_BIT_TAIL_INDICES = ashTailQueryIndices(2);
-    // A code's last partial block, copied here when its array ends too soon to load the block in place
-    private static final ThreadLocal<byte[]> ASH_TAIL_BLOCK = ThreadLocal.withInitial(() -> new byte[ASH_BYTES.length()]);
-
-    private static int[] ashQueryIndices(int dimensionsPerByte) {
-        int[] indices = new int[ASH_FLOATS.length()];
-        for (int i = 0; i < indices.length; i++) indices[i] = i * dimensionsPerByte;
-        return indices;
-    }
-
-    // Indices for a partial block: inactive lanes repeat the first query element, so the
-    // gather stays in range without a mask.
-    private static int[][] ashTailQueryIndices(int dimensionsPerByte) {
-        int[][] tails = new int[ASH_FLOATS.length()][];
-        for (int active = 1; active < tails.length; active++) {
-            int[] indices = new int[ASH_FLOATS.length()];
-            for (int lane = 0; lane < active; lane++) indices[lane] = lane * dimensionsPerByte;
-            tails[active] = indices;
-        }
-        return tails;
-    }
+            jdk.incubator.vector.VectorShape.forBitSize(Math.max(64, ASH_SYM_SHORTS.vectorBitSize() / 2)));
 
     @Override
     public void ashSymmetricLutScore(byte[] codes, int groups, int stride, int lane, int count,
@@ -103,26 +87,26 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                     var packed = ByteVector.fromArray(bytes, codes, (g / 2) * stride + lane + i, mask);
                     var fields = (jdk.incubator.vector.ShortVector) packed.convertShape(VectorOperators.B2S, shorts, 0);
                     var low = jdk.incubator.vector.ShortVector.fromArray(shorts, lut, g * 32)
-                            .rearrange(fields.and((short)15).toShuffle());
+                            .rearrange(fields.lanewise(VectorOperators.AND, (short)15).toShuffle());
                     if (g + 1 < end) {
                         var high = jdk.incubator.vector.ShortVector.fromArray(shorts, lut, (g + 1) * 32)
-                                .rearrange(fields.lanewise(VectorOperators.LSHR, 4).and((short)15).toShuffle());
-                        low = low.add(high);
+                                .rearrange(fields.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, (short)15).toShuffle());
+                        low = low.lanewise(VectorOperators.ADD, high);
                     }
-                    subtotal = subtotal.add(low);
+                    subtotal = subtotal.lanewise(VectorOperators.ADD, low);
                 }
                 var lo = (IntVector) subtotal.convertShape(VectorOperators.S2I, ints, 0);
                 var hi = (IntVector) subtotal.convertShape(VectorOperators.S2I, ints, 1);
-                sum0 = sum0.add((FloatVector)lo.convertShape(VectorOperators.I2F, floats, 0));
-                sum1 = sum1.add((FloatVector)hi.convertShape(VectorOperators.I2F, floats, 0));
+                sum0 = sum0.lanewise(VectorOperators.ADD, (FloatVector)lo.convertShape(VectorOperators.I2F, floats, 0));
+                sum1 = sum1.lanewise(VectorOperators.ADD, (FloatVector)hi.convertShape(VectorOperators.I2F, floats, 0));
             }
-            sum0.mul(.25f).intoArray(out, outOffset + i, floats.indexInRange(0, active));
-            if (active > floats.length()) sum1.mul(.25f).intoArray(out, outOffset + i + floats.length(), floats.indexInRange(floats.length(), active));
+            sum0.lanewise(VectorOperators.MUL, .25f).intoArray(out, outOffset + i, floats.indexInRange(0, active));
+            if (active > floats.length()) sum1.lanewise(VectorOperators.MUL, .25f).intoArray(out, outOffset + i + floats.length(), floats.indexInRange(floats.length(), active));
         }
     }
 
     @Override
-    public boolean supportsAshSymmetricScoring() { return ASH_SIMD; }
+    public boolean supportsAshSymmetricScoring() { return ASH_SIMD && ASH_SYM_SIMD; }
 
     @Override
     public float ashSymmetricDot(long[] aBits, byte[] aCodes, long[] bBits, byte[] bCodes,
@@ -138,13 +122,14 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     }
 
     @Override
-    public boolean supportsAshSymmetricDotAt() { return ASH_SIMD; }
+    public boolean supportsAshSymmetricDotAt() { return ASH_SIMD && ASH_SYM_SIMD; }
 
     @Override
     public float ashSymmetricDotAt(byte[] aCodes, int aOffset, byte[] bCodes, int bOffset,
                                    int dimensions, int bits) {
+        // Other widths go to the offset-binary kernel, which also rejects invalid arguments
         if (dimensions < 0 || (bits != 2 && bits != 4))
-            throw new IllegalArgumentException("Offset symmetric ASH requires nonnegative dimensions and bits in {2,4}");
+            return ashSymmetricOffsetBinary(aCodes, aOffset, bCodes, bOffset, dimensions, bits);
         long bytes = ((long) dimensions * bits + 7) / 8;
         if (aOffset < 0 || bOffset < 0 || aOffset + bytes > aCodes.length || bOffset + bytes > bCodes.length)
             throw new IndexOutOfBoundsException("ASH code array ranges");
@@ -159,6 +144,115 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         Objects.checkFromIndexSize(aOffset, words, aBits.length);
         Objects.checkFromIndexSize(bOffset, words, bBits.length);
         return ashSymmetricBinary(aBits, aOffset, bBits, bOffset, dimensions);
+    }
+
+    @Override
+    public boolean supportsAshSymmetricDotRows() { return supportsAshSymmetricDotAt(); }
+
+    /**
+     * All rows in one call, so the vector work runs in a body compiled on its own rather than inlined, one call per
+     * row, deep in a graph-build caller. Each row's arithmetic is that of {@link #ashSymmetricDotAt}.
+     */
+    @Override
+    public void ashSymmetricDotRows(byte[] query, int queryOffset, byte[] rows, int stride, int count,
+                                    int dimensions, int bits, float[] out) {
+        if (count <= 0) return;
+        if (dimensions < 0 || bits < 2 || bits > 9)
+            throw new IllegalArgumentException("Symmetric ASH rows require nonnegative dimensions and 2 to 9 bits");
+        long bytes = ((long) dimensions * bits + 7) / 8;
+        if (stride < bytes) throw new IllegalArgumentException("ASH row stride is shorter than a code");
+        if (queryOffset < 0 || queryOffset + bytes > query.length || (long) (count - 1) * stride + bytes > rows.length)
+            throw new IndexOutOfBoundsException("ASH code array ranges");
+        Objects.checkFromIndexSize(0, count, out.length);
+        if (bits == 2) ashSymmetricTwoBitRows(query, queryOffset, rows, stride, count, dimensions, out);
+        else if (bits == 4) ashSymmetricFourBitRows(query, queryOffset, rows, stride, count, dimensions, out);
+        else for (int i = 0; i < count; i++) out[i] = ashSymmetricOffsetBinary(query, queryOffset, rows, i * stride, dimensions, bits);
+    }
+
+    /** {@link #ashSymmetricTwoBit} of one code against every row, written out in the row loop. */
+    private static void ashSymmetricTwoBitRows(byte[] aCodes, int aOff, byte[] rows, int stride, int count,
+                                               int dimensions, float[] out) {
+        final long slots = 0x5555555555555555L;
+        int words = dimensions / 32;
+        int tail = dimensions % 32;
+        for (int row = 0; row < count; row++) {
+            int bOff = row * stride;
+            long sum = (long) words * 32;
+            for (int word = 0; word < words; word += ASH_SYM_LONGS.length()) {
+                var byteMask = ASH_SYM_WORD_BYTES.indexInRange(word * 8, words * 8);
+                var a = ByteVector.fromArray(ASH_SYM_WORD_BYTES, aCodes, aOff + word * 8, byteMask).reinterpretAsLongs();
+                var b = ByteVector.fromArray(ASH_SYM_WORD_BYTES, rows, bOff + word * 8, byteMask).reinterpretAsLongs();
+                var negative = a.lanewise(VectorOperators.XOR, b).lanewise(VectorOperators.LSHR, 1).lanewise(VectorOperators.AND, slots);
+                var ma = a.lanewise(VectorOperators.AND, slots);
+                var mb = b.lanewise(VectorOperators.AND, slots);
+                var both = ma.lanewise(VectorOperators.AND, mb);
+                var delta = negative.lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, -2)
+                        .add(ma.lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, 2))
+                        .add(mb.lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, 2))
+                        .add(ma.lanewise(VectorOperators.AND, negative).lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, -4))
+                        .add(mb.lanewise(VectorOperators.AND, negative).lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, -4))
+                        .add(both.lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, 4))
+                        .add(both.lanewise(VectorOperators.AND, negative).lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, -8));
+                sum += delta.reduceLanes(VectorOperators.ADD);
+            }
+            if (tail != 0) {
+                long a = 0, b = 0;
+                for (int j = 0; j < (tail + 3) / 4; j++) {
+                    a |= (long) (aCodes[aOff + words * 8 + j] & 255) << (8 * j);
+                    b |= (long) (rows[bOff + words * 8 + j] & 255) << (8 * j);
+                }
+                long valid = slots & ((1L << (2 * tail)) - 1);
+                long negative = ((a ^ b) >>> 1) & valid;
+                long ma = a & valid, mb = b & valid, both = ma & mb;
+                sum += tail - 2 * Long.bitCount(negative)
+                        + 2 * (Long.bitCount(ma) + Long.bitCount(mb))
+                        - 4 * (Long.bitCount(ma & negative) + Long.bitCount(mb & negative))
+                        + 4 * Long.bitCount(both) - 8 * Long.bitCount(both & negative);
+            }
+            out[row] = sum * 0.25f;
+        }
+    }
+
+    /** {@link #ashSymmetricFourBit} of one code against every row, written out in the row loop. */
+    private static void ashSymmetricFourBitRows(byte[] aCodes, int aOff, byte[] rows, int stride, int count,
+                                                int dimensions, float[] out) {
+        int half = dimensions / 2;
+        for (int row = 0; row < count; row++) {
+            int bOff = row * stride;
+            long sum = 0;
+            for (int offset = 0; offset < half; offset += ASH_SYM_BYTES.length()) {
+                int active = Math.min(ASH_SYM_BYTES.length(), half - offset);
+                var mask = ASH_SYM_BYTES.indexInRange(0, active);
+                var a = ByteVector.fromArray(ASH_SYM_BYTES, aCodes, aOff + offset, mask);
+                var b = ByteVector.fromArray(ASH_SYM_BYTES, rows, bOff + offset, mask);
+                var total = jdk.incubator.vector.ShortVector.zero(ASH_SYM_SHORTS);
+                for (int shift = 0; shift < 8; shift += 4) {
+                    var ax = a.lanewise(VectorOperators.LSHR, shift);
+                    var bx = b.lanewise(VectorOperators.LSHR, shift);
+                    var am = ax.lanewise(VectorOperators.AND, (byte) 7).lanewise(VectorOperators.MUL, (byte) 2).lanewise(VectorOperators.ADD, (byte) 1);
+                    var bm = bx.lanewise(VectorOperators.AND, (byte) 7).lanewise(VectorOperators.MUL, (byte) 2).lanewise(VectorOperators.ADD, (byte) 1);
+                    am = am.blend(am.lanewise(VectorOperators.NEG), ax.lanewise(VectorOperators.AND, (byte) 8).compare(VectorOperators.EQ, (byte) 0));
+                    bm = bm.blend(bm.lanewise(VectorOperators.NEG), bx.lanewise(VectorOperators.AND, (byte) 8).compare(VectorOperators.EQ, (byte) 0));
+                    for (int part = 0; part < 2; part++) {
+                        var av = (jdk.incubator.vector.ShortVector) am.convertShape(VectorOperators.B2S, ASH_SYM_SHORTS, part);
+                        var bv = (jdk.incubator.vector.ShortVector) bm.convertShape(VectorOperators.B2S, ASH_SYM_SHORTS, part);
+                        total = total.lanewise(VectorOperators.ADD, av.lanewise(VectorOperators.MUL, bv));
+                    }
+                }
+                for (int part = 0; part < 2; part++) {
+                    sum += ((IntVector) total.convertShape(VectorOperators.S2I, ASH_SYM_INTS, part))
+                            .reduceLanes(VectorOperators.ADD);
+                }
+                sum -= 2L * (ASH_SYM_BYTES.length() - active); // zero padding decodes to -1 in each nibble
+            }
+            if ((dimensions & 1) != 0) {
+                int a = aCodes[aOff + half] & 15, b = rows[bOff + half] & 15;
+                int av = (2 * (a & 7) + 1) * ((a & 8) == 0 ? -1 : 1);
+                int bv = (2 * (b & 7) + 1) * ((b & 8) == 0 ? -1 : 1);
+                sum += av * bv;
+            }
+            out[row] = sum * 0.25f;
+        }
     }
 
     private static float ashSymmetricBinary(long[] aBits, int aOff, long[] bBits, int bOff, int dimensions) {
@@ -189,17 +283,17 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                 var byteMask = byteSpecies.indexInRange(word * 8, words * 8);
                 var a = ByteVector.fromArray(byteSpecies, aCodes, aOff + word * 8, byteMask).reinterpretAsLongs();
                 var b = ByteVector.fromArray(byteSpecies, bCodes, bOff + word * 8, byteMask).reinterpretAsLongs();
-                var negative = a.lanewise(VectorOperators.XOR, b).lanewise(VectorOperators.LSHR, 1).and(slots);
-                var ma = a.and(slots);
-                var mb = b.and(slots);
-                var both = ma.and(mb);
-                var delta = negative.lanewise(VectorOperators.BIT_COUNT).mul(-2)
-                        .add(ma.lanewise(VectorOperators.BIT_COUNT).mul(2))
-                        .add(mb.lanewise(VectorOperators.BIT_COUNT).mul(2))
-                        .add(ma.and(negative).lanewise(VectorOperators.BIT_COUNT).mul(-4))
-                        .add(mb.and(negative).lanewise(VectorOperators.BIT_COUNT).mul(-4))
-                        .add(both.lanewise(VectorOperators.BIT_COUNT).mul(4))
-                        .add(both.and(negative).lanewise(VectorOperators.BIT_COUNT).mul(-8));
+                var negative = a.lanewise(VectorOperators.XOR, b).lanewise(VectorOperators.LSHR, 1).lanewise(VectorOperators.AND, slots);
+                var ma = a.lanewise(VectorOperators.AND, slots);
+                var mb = b.lanewise(VectorOperators.AND, slots);
+                var both = ma.lanewise(VectorOperators.AND, mb);
+                var delta = negative.lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, -2)
+                        .add(ma.lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, 2))
+                        .add(mb.lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, 2))
+                        .add(ma.lanewise(VectorOperators.AND, negative).lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, -4))
+                        .add(mb.lanewise(VectorOperators.AND, negative).lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, -4))
+                        .add(both.lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, 4))
+                        .add(both.lanewise(VectorOperators.AND, negative).lanewise(VectorOperators.BIT_COUNT).lanewise(VectorOperators.MUL, -8));
                 sum += delta.reduceLanes(VectorOperators.ADD);
             }
             int tail = dimensions % 32;
@@ -234,14 +328,14 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             for (int shift = 0; shift < 8; shift += 4) {
                 var ax = a.lanewise(VectorOperators.LSHR, shift);
                 var bx = b.lanewise(VectorOperators.LSHR, shift);
-                var am = ax.and((byte) 7).mul((byte) 2).add((byte) 1);
-                var bm = bx.and((byte) 7).mul((byte) 2).add((byte) 1);
-                am = am.blend(am.neg(), ax.and((byte) 8).compare(VectorOperators.EQ, (byte) 0));
-                bm = bm.blend(bm.neg(), bx.and((byte) 8).compare(VectorOperators.EQ, (byte) 0));
+                var am = ax.lanewise(VectorOperators.AND, (byte) 7).lanewise(VectorOperators.MUL, (byte) 2).lanewise(VectorOperators.ADD, (byte) 1);
+                var bm = bx.lanewise(VectorOperators.AND, (byte) 7).lanewise(VectorOperators.MUL, (byte) 2).lanewise(VectorOperators.ADD, (byte) 1);
+                am = am.blend(am.lanewise(VectorOperators.NEG), ax.lanewise(VectorOperators.AND, (byte) 8).compare(VectorOperators.EQ, (byte) 0));
+                bm = bm.blend(bm.lanewise(VectorOperators.NEG), bx.lanewise(VectorOperators.AND, (byte) 8).compare(VectorOperators.EQ, (byte) 0));
                 for (int part = 0; part < 2; part++) {
                     var av = (jdk.incubator.vector.ShortVector) am.convertShape(VectorOperators.B2S, shorts, part);
                     var bv = (jdk.incubator.vector.ShortVector) bm.convertShape(VectorOperators.B2S, shorts, part);
-                    total = total.add(av.mul(bv));
+                    total = total.lanewise(VectorOperators.ADD, av.lanewise(VectorOperators.MUL, bv));
                 }
             }
             // Widen before reduction: no short-sum overflow, including wider future species.
@@ -260,11 +354,669 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         return sum * 0.25f;
     }
 
+    /**
+     * Offset-binary codes (3 and 5 to 9 bits): the exact sum of {@code (2x - m)(2y - m)} over fields x and y, with
+     * {@code m = 2^b - 1}, times 1/4, so any summation order gives the same score. Fields are decoded in registers as
+     * in {@link #ashOffsetBinaryDot}, from {@code sum(xy)} and {@code sum(x + y)}.
+     */
+    private static float ashSymmetricOffsetBinary(byte[] a, int aOff, byte[] b, int bOff, int dimensions, int bits) {
+        if (dimensions < 0 || bits < 2 || bits > 9)
+            throw new IllegalArgumentException("Offset symmetric ASH requires nonnegative dimensions and 2 to 9 bits");
+        int codeBytes = (int) (((long) dimensions * bits + 7) / 8);
+        if (aOff < 0 || bOff < 0 || aOff + codeBytes > a.length || bOff + codeBytes > b.length)
+            throw new IndexOutOfBoundsException("ASH code array ranges");
+        int lanes = ASH_FLOATS.length(), m = (1 << bits) - 1;
+        // Four-lane and other untabled shapes decode in Java; 32-byte loads serve every width.
+        int steps = ASH_OB_SIMD && lanes >= 8 ? dimensions / lanes : 0, stepBytes = lanes * bits / 8, load = ASH_OB_LOAD_WIDE.length();
+        long products = 0, fieldSums = 0;
+        if (steps > 0) {
+            int last = (steps - 1) * stepBytes + load;
+            if (aOff + last > a.length || bOff + last > b.length) {
+                // One padded copy holds both codes, so every step loads in place.
+                byte[] both = ashPaddedCopy(a, aOff, codeBytes, codeBytes + 2 * load);
+                System.arraycopy(b, bOff, both, codeBytes + load, codeBytes);
+                a = b = both;
+                aOff = 0;
+                bOff = codeBytes + load;
+            }
+            var windows = ASH_OB_SHUFFLES[bits];
+            var shifts = IntVector.fromArray(ASH_INTS, ASH_OB_SHIFTS[bits], 0);
+            // Each chunk's int sums stay below 2^31: at most 8192 fields of at most 511 * 511.
+            for (int from = 0, chunk = 8192 / lanes; from < steps; from += chunk) {
+                IntVector xy = IntVector.zero(ASH_INTS), sums = IntVector.zero(ASH_INTS);
+                for (int step = from, end = Math.min(steps, from + chunk); step < end; step++) {
+                    var x = ((IntVector) ((ByteVector) ByteVector.fromArray(ASH_OB_LOAD_WIDE, a, aOff + step * stepBytes)
+                            .reinterpretShape(ASH_OB_BYTES, 0)).rearrange(windows).reinterpretAsInts())
+                            .lanewise(VectorOperators.LSHR, shifts).lanewise(VectorOperators.AND, m);
+                    var y = ((IntVector) ((ByteVector) ByteVector.fromArray(ASH_OB_LOAD_WIDE, b, bOff + step * stepBytes)
+                            .reinterpretShape(ASH_OB_BYTES, 0)).rearrange(windows).reinterpretAsInts())
+                            .lanewise(VectorOperators.LSHR, shifts).lanewise(VectorOperators.AND, m);
+                    xy = xy.lanewise(VectorOperators.ADD, x.lanewise(VectorOperators.MUL, y));
+                    sums = sums.lanewise(VectorOperators.ADD, x.lanewise(VectorOperators.ADD, y));
+                }
+                products += xy.reduceLanes(VectorOperators.ADD);
+                fieldSums += sums.reduceLanes(VectorOperators.ADD);
+            }
+        }
+        int from = steps * lanes;
+        long sum = 4 * products - 2L * m * fieldSums + (long) from * m * m;
+        for (int j = from; j < dimensions; j++) {
+            sum += (long) (2 * ashOffsetBinaryField(a, aOff, j, bits) - m) * (2 * ashOffsetBinaryField(b, bOff, j, bits) - m);
+        }
+        return sum * 0.25f;
+    }
+
+    /** Field {@code j} of an offset-binary code: bits {@code [j*b, (j+1)*b)}, little-endian. */
+    private static int ashOffsetBinaryField(byte[] code, int codeOffset, int j, int bits) {
+        int bit = j * bits, at = codeOffset + (bit >>> 3), shift = bit & 7;
+        int window = code[at] & 0xFF;
+        if (shift + bits > 8) window |= (code[at + 1] & 0xFF) << 8;
+        if (shift + bits > 16) window |= (code[at + 2] & 0xFF) << 16;
+        return (window >>> shift) & ((1 << bits) - 1);
+    }
+
     @Override
     public boolean supportsAshProjectionScoring() { return ASH_SIMD && PanamaASHKernels.supported(); }
 
     @Override
     public boolean supportsAshLutScoring() { return ASH_SIMD && PanamaASHKernels.supported(); }
+
+    // Codes decoded in registers: offset-binary (3 and 5 to 9 bits) and sign-magnitude (2 and 4 bits) fields, field j
+    // at bits [j*b, (j+1)*b). A step of ASH_OB_STEP fields starts on a byte boundary (8 fields fill b bytes). Each
+    // float lane takes the little-endian 32-bit window starting at the byte that holds its field's first bit, shifts the
+    // field down and masks it; a field ends at most 16 bits into its window.
+    private static final VectorSpecies<Byte> ASH_OB_BYTES = VectorSpecies.of(byte.class, ASH_FLOATS.vectorShape());
+    // The decode tables cover 4, 8 and 16 float lanes; other vector shapes score these codes in Java.
+    private static final boolean ASH_OB_SIMD =
+            ASH_FLOATS.length() == 4 || ASH_FLOATS.length() == 8 || ASH_FLOATS.length() == 16;
+    private static final int ASH_OB_STEP = Math.max(8, ASH_FLOATS.length());
+    private static final int ASH_OB_VECTORS = ASH_OB_STEP / ASH_FLOATS.length();
+    // With 8 or more lanes a step loads only the bytes its fields span, widened in registers: 16 bytes, or 32 for 8 and
+    // 9 bits with 16 lanes. A code in an exactly sized array then copies only its last steps.
+    private static final VectorSpecies<Byte> ASH_OB_LOAD =
+            ASH_FLOATS.length() >= 8 ? ByteVector.SPECIES_128 : ASH_OB_BYTES;
+    private static final VectorSpecies<Byte> ASH_OB_LOAD_WIDE =
+            ASH_FLOATS.length() >= 16 ? ByteVector.SPECIES_256 : ASH_OB_LOAD;
+    // Per width: each lane's window bytes as shuffles, built once (JDK 22 does not reliably fold per-call shuffles),
+    // and each lane's shift
+    @SuppressWarnings("unchecked")
+    private static final VectorShuffle<Byte>[] ASH_OB_SHUFFLES = new VectorShuffle[10], ASH_OB_SHUFFLES_HI = new VectorShuffle[10];
+    private static final int[][] ASH_OB_SHIFTS = new int[10][];
+    // Codes copied with load padding when they end too close to the end of their array
+    private static final ThreadLocal<byte[][]> ASH_OB_PADDED =
+            ThreadLocal.withInitial(() -> new byte[][] {new byte[0]});
+
+    static {
+        int lanes = ASH_FLOATS.length();
+        for (int bits = 2; ASH_OB_SIMD && bits <= 9; bits++) {
+            int[] windows = new int[ASH_OB_STEP * 4], shifts = new int[ASH_OB_STEP];
+            for (int field = 0; field < ASH_OB_STEP; field++) {
+                int bit = field * bits;
+                int last = ashObLoad(bits).length() - 1;
+                for (int k = 0; k < 4; k++) windows[field * 4 + k] = Math.min(bit / 8 + k, last);
+                shifts[field] = bit & 7;
+            }
+            assert (ASH_OB_STEP - 1) * bits / 8 + 1 < ashObLoad(bits).length() && lanes * ASH_OB_VECTORS == ASH_OB_STEP;
+            ASH_OB_SHUFFLES[bits] = VectorShuffle.fromArray(ASH_OB_BYTES, windows, 0);
+            if (ASH_OB_VECTORS == 2) ASH_OB_SHUFFLES_HI[bits] = VectorShuffle.fromArray(ASH_OB_BYTES, windows, 4 * lanes);
+            ASH_OB_SHIFTS[bits] = shifts;
+        }
+    }
+
+    // INT8 field-block lane dot: one 8-field unit per 256-bit integer vector, windows as above.
+    private static final VectorSpecies<Byte> ASH_UNIT_BYTES = ByteVector.SPECIES_256;
+    private static final VectorSpecies<Integer> ASH_UNIT_INTS = IntVector.SPECIES_256;
+    // Exact class for the INT8 field kernels: each value states it rather than rely on a type profile, which a
+    // deep caller (the per-node dot is inlined into it) or another compile order can lose.
+    private static final Class<?> ASH_UNIT_INTS_CLASS = ASH_UNIT_INTS.vectorType();
+    @SuppressWarnings("unchecked")
+    private static final VectorShuffle<Byte>[] ASH_UNIT_SHUFFLES = new VectorShuffle[10];
+    private static final int[][] ASH_UNIT_SHIFTS = new int[10][];
+    // A unit whose array ends before a whole 32-byte load, copied
+    private static final ThreadLocal<byte[]> ASH_UNIT_TAIL = ThreadLocal.withInitial(() -> new byte[32]);
+
+    static {
+        for (int bits = 3; bits <= 9; bits++) {
+            int[] windows = new int[32], shifts = new int[8];
+            for (int field = 0; field < 8; field++) {
+                for (int k = 0; k < 4; k++) windows[field * 4 + k] = Math.min(field * bits / 8 + k, 31);
+                shifts[field] = (field * bits) & 7;
+            }
+            ASH_UNIT_SHUFFLES[bits] = VectorShuffle.fromArray(ASH_UNIT_BYTES, windows, 0);
+            ASH_UNIT_SHIFTS[bits] = shifts;
+        }
+    }
+
+    // 256-bit integer vectors are native on AVX2 and AVX-512; narrower CPUs keep the Java loop.
+    @Override
+    public boolean supportsAshOffsetBinaryInt8Dot() { return ASH_SIMD && ASH_FLOATS.length() >= 8; }
+
+    @Override
+    public long ashOffsetBinaryInt8Dot(byte[] codes, int offset, int unitStride, int units, int bits, int[] digits) {
+        if (bits < 3 || bits > 9 || bits == 4) {
+            throw new IllegalArgumentException("Offset-binary codes have 3 or 5 to 9 bits per dimension, got " + bits);
+        }
+        Objects.checkFromIndexSize(0, units * 8, digits.length);
+        if (units > 0) Objects.checkFromIndexSize(offset, (long) (units - 1) * unitStride + bits, codes.length);
+        var windows = ASH_UNIT_SHUFFLES[bits];
+        var shifts = (IntVector) ASH_UNIT_INTS_CLASS.cast(IntVector.fromArray(ASH_UNIT_INTS, ASH_UNIT_SHIFTS[bits], 0));
+        int mask = (1 << bits) - 1;
+        // Exact: |digit * field| < 2^16, so 2^15 units fit an int lane, in any order. Keep one copy of the vector
+        // operations: unrolled copies were sometimes compiled as heap-allocating calls.
+        IntVector acc = (IntVector) ASH_UNIT_INTS_CLASS.cast(IntVector.zero(ASH_UNIT_INTS));
+        // Units whose 32-byte load stays inside the array
+        int inPlace = Math.max(0, Math.min(units, Math.floorDiv(codes.length - offset - 32, unitStride) + 1));
+        for (int unit = 0, at = offset; unit < units; unit++, at += unitStride) {
+            byte[] source = codes;
+            int from = at;
+            if (unit >= inPlace) {
+                source = ASH_UNIT_TAIL.get();
+                System.arraycopy(codes, at, source, 0, bits);
+                from = 0;
+            }
+            var fields = (IntVector) ASH_UNIT_INTS_CLASS.cast(ByteVector.fromArray(ASH_UNIT_BYTES, source, from).rearrange(windows)
+                    .reinterpretAsInts().lanewise(VectorOperators.LSHR, shifts).lanewise(VectorOperators.AND, mask));
+            var weights = (IntVector) ASH_UNIT_INTS_CLASS.cast(IntVector.fromArray(ASH_UNIT_INTS, digits, unit * 8));
+            acc = (IntVector) ASH_UNIT_INTS_CLASS.cast(acc.lanewise(VectorOperators.ADD, fields.lanewise(VectorOperators.MUL, weights)));
+        }
+        return acc.reduceLanes(VectorOperators.ADD);
+    }
+
+    @Override
+    public boolean supportsAshInt8NeighborhoodScoring() { return supportsAshOffsetBinaryInt8Dot(); }
+
+    // Both neighborhood kernels, nibble LUT and INT8 field blocks, have their EUCLIDEAN forms.
+    @Override
+    public boolean supportsAshEuclideanNeighborhoodScoring() { return supportsAshNeighborhoodScoring(); }
+
+    @Override
+    public boolean supportsAshNeighborhoodScoring() { return ASH_SIMD && PanamaASHKernels.supported(); }
+
+    @Override
+    public void ashScoreNeighborhood(byte[] codes, int groups, int blockSize, int capacity,
+                                     float[] lut, float landmarkDot, float[] out) {
+        PanamaASHKernels.lutNeighborhoodEstimates(codes, groups, blockSize, capacity, lut, landmarkDot, out);
+        for (int i = 0; i < capacity; i++) out[i] = Math.fma(out[i], 0.5f, 0.5f);
+    }
+
+    @Override
+    public void ashScoreNeighborhoodEuclidean(byte[] codes, int groups, int blockSize, int capacity, float[] lut,
+                                              float landmarkDot, float squaredDistancePerEstimate, float[] out) {
+        if (!(squaredDistancePerEstimate < 0f) || Float.isInfinite(squaredDistancePerEstimate))
+            throw new IllegalArgumentException("A EUCLIDEAN factor must be negative and finite");
+        PanamaASHKernels.lutNeighborhoodEstimates(codes, groups, blockSize, capacity, lut, landmarkDot, out);
+        for (int i = 0; i < capacity; i++) out[i] = 1f / (1f + Math.max(squaredDistancePerEstimate * out[i], 0f));
+    }
+
+    // Direct (non-fused) node scoring as native chooses it: 2-bit codes through the register-decode projection dot,
+    // the canonical LUT where a caller asks for it. Exception: on JDK 25+ the prepared projection dot scores 2- and
+    // 4-bit nodes (see ASH_PREPARED_PROJECTION).
+    @Override
+    public boolean supportsNativeAshTwoBitProjectionDot() {
+        return ASH_SIMD && PanamaASHKernels.supported() && !ASH_PREPARED_PROJECTION;
+    }
+
+    @Override
+    public boolean supportsAshCanonicalLutScoring() {
+        return ASH_SIMD && PanamaASHKernels.supported() && !ASH_PREPARED_PROJECTION;
+    }
+
+    @Override
+    public boolean supportsNativeAshCanonicalLutScoring() { return supportsAshCanonicalLutScoring(); }
+
+    @Override
+    public float ashCanonicalLutDot(byte[] code, int codeOffset, int groups, float[] lut) {
+        if (!ASH_SIMD || !PanamaASHKernels.supported()) return VectorUtilSupport.super.ashCanonicalLutDot(code, codeOffset, groups, lut);
+        return PanamaASHKernels.canonicalLutDot(code, codeOffset, groups, lut);
+    }
+
+    /** FP32, INT8 and FP16 query projection, as on the native provider. */
+    @Override
+    public String ashQueryProjectionUnsupportedReason(ASHQueryProjection precision) {
+        return ASH_SIMD && PanamaASHProjection.supported() ? null : VectorUtilSupport.super.ashQueryProjectionUnsupportedReason(precision);
+    }
+
+    // The query widened to int, per thread, for the neighborhood kernel's integer multiplies
+    private static final ThreadLocal<int[][]> ASH_WIDE_QUERY = ThreadLocal.withInitial(() -> new int[][] {new int[0]});
+
+    @Override
+    public void ashScoreNeighborhoodInt8(byte[] codes, int bits, int units, int blockSize, int capacity,
+                                         byte[] q, float invScale, float center, float landmarkDot, float[] out) {
+        ashInt8NeighborhoodEstimates(codes, bits, units, blockSize, capacity, ashWideQuery(q, units), invScale, center,
+                landmarkDot, out);
+        for (int i = 0; i < capacity; i++) out[i] = Math.fma(out[i], 0.5f, 0.5f);
+    }
+
+    @Override
+    public void ashScoreNeighborhoodInt8Euclidean(byte[] codes, int bits, int units, int blockSize, int capacity,
+                                                  byte[] q, float invScale, float center, float landmarkDot,
+                                                  float squaredDistancePerEstimate, float[] out) {
+        if (!(squaredDistancePerEstimate < 0f) || Float.isInfinite(squaredDistancePerEstimate))
+            throw new IllegalArgumentException("A EUCLIDEAN factor must be negative and finite");
+        ashInt8NeighborhoodEstimates(codes, bits, units, blockSize, capacity, ashWideQuery(q, units), invScale, center,
+                landmarkDot, out);
+        for (int i = 0; i < capacity; i++) out[i] = 1f / (1f + Math.max(squaredDistancePerEstimate * out[i], 0f));
+    }
+
+    private static int[] ashWideQuery(byte[] q, int units) {
+        if (units <= 0) throw new IllegalArgumentException("units must be positive");
+        Objects.checkFromIndexSize(0L, 8L * units, q.length);
+        int n = units * 8;
+        int[][] holder = ASH_WIDE_QUERY.get();
+        int[] wide = holder[0];
+        if (wide.length < n) holder[0] = wide = new int[n];
+        for (int i = 0; i < n; i++) wide[i] = q[i];
+        return wide;
+    }
+
+    // The native INT8 neighborhood layout: one 64-bit word per node, a vector of words for consecutive nodes. A node's
+    // unit (eight fields in `bits` bytes) is gathered into its word, each field is shifted out and multiplied by its
+    // broadcast query digit, and products add into the word's low 32-bit lane.
+    private static final VectorSpecies<Long> ASH_WORD_LONGS = LongVector.SPECIES_PREFERRED;
+    private static final VectorSpecies<Byte> ASH_WORD_BYTES = VectorSpecies.of(byte.class, ASH_WORD_LONGS.vectorShape());
+    private static final VectorSpecies<Integer> ASH_WORD_INTS = VectorSpecies.of(int.class, ASH_WORD_LONGS.vectorShape());
+    private static final int ASH_WORD_LANES = ASH_WORD_LONGS.length();
+    @SuppressWarnings("unchecked")
+    private static final VectorShuffle<Byte>[] ASH_WORD_GATHER = new VectorShuffle[9];
+    private static final ThreadLocal<int[]> ASH_WORD_SUMS = ThreadLocal.withInitial(() -> new int[ASH_WORD_INTS.length()]);
+    static {
+        for (int bits = 3; bits <= 8; bits++) {
+            int[] gather = new int[ASH_WORD_BYTES.length()];
+            for (int i = 0; i < gather.length; i++) gather[i] = (i / 8) * bits + Math.min(i % 8, bits - 1);
+            ASH_WORD_GATHER[bits] = VectorShuffle.fromArray(ASH_WORD_BYTES, gather, 0);
+        }
+    }
+
+    /** {@link #ashInt8NeighborhoodEstimates} for 3 and 5 to 8 bits, in the native word layout; same exact sums. */
+    private static void ashInt8NeighborhoodWords(byte[] codes, int bits, int units, int blockSize, int capacity,
+                                                 int[] digits, float invScale, float center, float landmarkDot,
+                                                 float[] out, int body, int blockBytes, int blocks) {
+        final int lanes = ASH_WORD_LANES, rowBytes = blockSize * bits, loadBytes = ASH_WORD_BYTES.length();
+        final var gather = ASH_WORD_GATHER[bits];
+        final long mask = (1L << bits) - 1;
+        final int[] sums = ASH_WORD_SUMS.get();
+        for (int block = 0; block < blocks; block++) {
+            int blockOffset = block * blockBytes, first = block * blockSize;
+            int count = Math.min(blockSize, capacity - first);
+            int scales = blockOffset + body, offsets = scales + 2 * blockSize, landmarks = offsets + 2 * blockSize;
+            for (int lane = 0; lane < count; lane++) {
+                if (codes[landmarks + lane] != 0) throw new IllegalStateException("Invalid FusedASH landmark: "
+                        + (codes[landmarks + lane] & 0xFF));
+            }
+            for (int group = 0; group < count; group += lanes) {
+                // Unit 0 seeds the accumulator from its first product, never from zero()
+                int src = blockOffset + group * bits;
+                var bytes = src + loadBytes <= codes.length ? ByteVector.fromArray(ASH_WORD_BYTES, codes, src)
+                        : ByteVector.fromArray(ASH_WORD_BYTES, codes, src, ASH_WORD_BYTES.indexInRange(src, codes.length));
+                var words = bytes.rearrange(gather).reinterpretAsLongs();
+                var acc = words.lanewise(VectorOperators.AND, mask).reinterpretAsInts()
+                        .lanewise(VectorOperators.MUL, IntVector.broadcast(ASH_WORD_INTS, digits[0]));
+                for (int k = 1; k < 8; k++) {
+                    var field = words.lanewise(VectorOperators.LSHR, k * bits).lanewise(VectorOperators.AND, mask).reinterpretAsInts();
+                    acc = acc.lanewise(VectorOperators.ADD, field.lanewise(VectorOperators.MUL, IntVector.broadcast(ASH_WORD_INTS, digits[k])));
+                }
+                for (int unit = 1; unit < units; unit++) {
+                    src += rowBytes;
+                    bytes = src + loadBytes <= codes.length ? ByteVector.fromArray(ASH_WORD_BYTES, codes, src)
+                            : ByteVector.fromArray(ASH_WORD_BYTES, codes, src, ASH_WORD_BYTES.indexInRange(src, codes.length));
+                    words = bytes.rearrange(gather).reinterpretAsLongs();
+                    for (int k = 0; k < 8; k++) {
+                        var field = words.lanewise(VectorOperators.LSHR, k * bits).lanewise(VectorOperators.AND, mask).reinterpretAsInts();
+                        acc = acc.lanewise(VectorOperators.ADD, field.lanewise(VectorOperators.MUL,
+                                IntVector.broadcast(ASH_WORD_INTS, digits[unit * 8 + k])));
+                    }
+                }
+                acc.intoArray(sums, 0);
+                for (int l = 0, lane = group; l < lanes && lane < count; l++, lane++) {
+                    float dot = ((float) sums[2 * l] - center) * invScale;
+                    int s = scales + 2 * lane, o = offsets + 2 * lane;
+                    float scale = Float.float16ToFloat((short) (((codes[s] & 0xFF) << 8) | (codes[s + 1] & 0xFF)));
+                    float shift = Float.float16ToFloat((short) (((codes[o] & 0xFF) << 8) | (codes[o + 1] & 0xFF)));
+                    out[first + lane] = Math.fma(scale, dot, landmarkDot) + shift;
+                }
+            }
+        }
+    }
+
+    /**
+     * Per-lane estimates {@code fma(scale, dot, landmarkDot) + offset} of a whole field-block neighborhood, with
+     * {@code dot = (<q, fields> - center) * invScale}: the native kernel's arithmetic, in one body compiled on its
+     * own. Each lane's integer sum is exact, as in {@link #ashOffsetBinaryInt8Dot}.
+     */
+    private static void ashInt8NeighborhoodEstimates(byte[] codes, int bits, int units, int blockSize, int capacity,
+                                                     int[] digits, float invScale, float center, float landmarkDot,
+                                                     float[] out) {
+        if (bits < 3 || bits > 9 || bits == 4)
+            throw new IllegalArgumentException("Offset-binary codes have 3 or 5 to 9 bits per dimension, got " + bits);
+        if (blockSize != 8 && blockSize != 16 && blockSize != 32)
+            throw new IllegalArgumentException("blockSize must be 8, 16 or 32, got " + blockSize);
+        if (capacity <= 0) throw new IllegalArgumentException("capacity must be positive");
+        int unitStride = blockSize * bits;
+        // Headers per lane: a big-endian half-float scale and offset, then a landmark byte. Sizes in long, so an
+        // impossible shape reports the array that is too small.
+        long bodyBytes = (long) units * unitStride;
+        int blocks = (capacity - 1) / blockSize + 1;
+        Objects.checkFromIndexSize(0L, blocks * (bodyBytes + 5L * blockSize), codes.length);
+        int body = (int) bodyBytes, blockBytes = body + 5 * blockSize;
+        Objects.checkFromIndexSize(0, capacity, out.length);
+        if (bits <= 8 && ASH_WORD_LANES >= 2) {
+            ashInt8NeighborhoodWords(codes, bits, units, blockSize, capacity, digits, invScale, center, landmarkDot, out,
+                    body, blockBytes, blocks);
+            return;
+        }
+        // Nine-bit nodes span nine bytes, more than a 64-bit word holds; they keep one node per pass.
+        var windows = ASH_UNIT_SHUFFLES[bits];
+        var shifts = (IntVector) ASH_UNIT_INTS_CLASS.cast(IntVector.fromArray(ASH_UNIT_INTS, ASH_UNIT_SHIFTS[bits], 0));
+        int mask = (1 << bits) - 1;
+        for (int block = 0; block < blocks; block++) {
+            int blockOffset = block * blockBytes, first = block * blockSize;
+            int lanes = Math.min(blockSize, capacity - first);
+            int scales = blockOffset + body, offsets = scales + 2 * blockSize, landmarks = offsets + 2 * blockSize;
+            for (int lane = 0; lane < lanes; lane++) {
+                if (codes[landmarks + lane] != 0) throw new IllegalStateException("Invalid FusedASH landmark: "
+                        + (codes[landmarks + lane] & 0xFF));
+                int offset = blockOffset + lane * bits;
+                IntVector acc = (IntVector) ASH_UNIT_INTS_CLASS.cast(IntVector.zero(ASH_UNIT_INTS));
+                int inPlace = Math.max(0, Math.min(units, Math.floorDiv(codes.length - offset - 32, unitStride) + 1));
+                for (int unit = 0, at = offset; unit < units; unit++, at += unitStride) {
+                    byte[] source = codes;
+                    int from = at;
+                    if (unit >= inPlace) {
+                        source = ASH_UNIT_TAIL.get();
+                        System.arraycopy(codes, at, source, 0, bits);
+                        from = 0;
+                    }
+                    var fields = (IntVector) ASH_UNIT_INTS_CLASS.cast(ByteVector.fromArray(ASH_UNIT_BYTES, source, from).rearrange(windows)
+                            .reinterpretAsInts().lanewise(VectorOperators.LSHR, shifts).lanewise(VectorOperators.AND, mask));
+                    var weights = (IntVector) ASH_UNIT_INTS_CLASS.cast(IntVector.fromArray(ASH_UNIT_INTS, digits, unit * 8));
+                    acc = (IntVector) ASH_UNIT_INTS_CLASS.cast(acc.lanewise(VectorOperators.ADD, fields.lanewise(VectorOperators.MUL, weights)));
+                }
+                float dot = ((float) acc.reduceLanes(VectorOperators.ADD) - center) * invScale;
+                int s = scales + 2 * lane, o = offsets + 2 * lane;
+                float scale = Float.float16ToFloat((short) (((codes[s] & 0xFF) << 8) | (codes[s + 1] & 0xFF)));
+                float shift = Float.float16ToFloat((short) (((codes[o] & 0xFF) << 8) | (codes[o + 1] & 0xFF)));
+                out[first + lane] = Math.fma(scale, dot, landmarkDot) + shift;
+            }
+        }
+    }
+
+    /** {@code code[offset, offset + bytes)} at the start of this thread's buffer, followed by {@code load} or more bytes. */
+    private static byte[] ashPaddedCopy(byte[] code, int offset, int bytes, int load) {
+        byte[][] holder = ASH_OB_PADDED.get();
+        byte[] buffer = holder[0];
+        if (buffer.length < bytes + load) holder[0] = buffer = new byte[bytes + load];
+        System.arraycopy(code, offset, buffer, 0, bytes);
+        return buffer;
+    }
+
+    private static VectorSpecies<Byte> ashObLoad(int bits) {
+        return (ASH_FLOATS.length() - 1) * bits / 8 + 1 < ASH_OB_LOAD.length() ? ASH_OB_LOAD : ASH_OB_LOAD_WIDE;
+    }
+
+    @Override
+    public boolean supportsAshOffsetBinaryDot() { return ASH_SIMD && ASH_OB_SIMD && PanamaASHKernels.supported(); }
+
+    @Override
+    public float ashOffsetBinaryDot(float[] query, byte[] code, int codeOffset, int dimensions, int bits) {
+        if (bits < 3 || bits > 9 || bits == 4) {
+            throw new IllegalArgumentException("Offset-binary codes have 3 or 5 to 9 bits per dimension, got " + bits);
+        }
+        Objects.checkFromIndexSize(0, dimensions, query.length);
+        int codeBytes = (int) (((long) dimensions * bits + 7) / 8);
+        Objects.checkFromIndexSize(codeOffset, codeBytes, code.length);
+        if (ASH_OB_VECTORS != 1) return ashOffsetBinaryDot2(query, code, codeOffset, dimensions, bits, codeBytes);
+        return ashObLoad(bits) == ASH_OB_LOAD
+                ? ashOffsetBinaryDot1(query, code, codeOffset, dimensions, bits, codeBytes)
+                : ashOffsetBinaryDot1Wide(query, code, codeOffset, dimensions, bits, codeBytes);
+    }
+
+    /** One vector of fields per step: 8 lanes (AVX2) or 16 (AVX-512). */
+    private static float ashOffsetBinaryDot1(float[] query, byte[] code, int codeOffset, int dimensions, int bits,
+                                             int codeBytes) {
+        int lanes = ASH_FLOATS.length(), load = ASH_OB_LOAD.length(), stepBytes = lanes * bits / 8;
+        var windows = ASH_OB_SHUFFLES[bits];
+        var shifts = IntVector.fromArray(ASH_INTS, ASH_OB_SHIFTS[bits], 0);
+        int mask = (1 << bits) - 1;
+        float center = mask * 0.5f;
+        int steps = dimensions / lanes;
+        // A code whose last load would pass the end of its array is copied once into a padded buffer, so every step
+        // loads in place and the loop is the same wherever the code is.
+        if (steps > 0 && codeOffset + (steps - 1) * stepBytes + load > code.length) {
+            code = ashPaddedCopy(code, codeOffset, codeBytes, load);
+            codeOffset = 0;
+        }
+        FloatVector a0 = FloatVector.zero(ASH_FLOATS), a1 = FloatVector.zero(ASH_FLOATS);
+        int at = codeOffset;
+        for (int step = 0; step < steps; step++, at += stepBytes) {
+            var w0 = (ByteVector) ByteVector.fromArray(ASH_OB_LOAD, code, at).reinterpretShape(ASH_OB_BYTES, 0);
+            var f0 = ((IntVector) w0.rearrange(windows).reinterpretAsInts())
+                    .lanewise(VectorOperators.LSHR, shifts).lanewise(VectorOperators.AND, mask);
+            var v0 = ((FloatVector) f0.convert(VectorOperators.I2F, 0)).lanewise(VectorOperators.SUB, center);
+            // Even and odd steps keep separate sums in a fixed order: the accumulators trade places every step.
+            // One copy of the decode, as in ashOffsetBinaryInt8Dot.
+            var next = FloatVector.fromArray(ASH_FLOATS, query, step * lanes).lanewise(VectorOperators.FMA, v0, a0);
+            a0 = a1;
+            a1 = next;
+        }
+        // Fixed-order lane sum: the same score whether or not C2 has compiled this thread's copy yet.
+        // Fixed-order lane sum, as in the note above ROTATE_32.
+        var laneSum = a0.lanewise(VectorOperators.ADD, a1);
+        if (ROTATE_32 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_32));
+        if (ROTATE_16 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_16));
+        if (ROTATE_8 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_8));
+        if (ROTATE_4 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_4));
+        if (ROTATE_2 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_2));
+        laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_1));
+        float sum = laneSum.lane(0);
+        return sum + ashOffsetBinaryTail(query, code, codeOffset, steps * lanes, dimensions, bits);
+    }
+
+    /** As {@link #ashOffsetBinaryDot1} with 32-byte loads: 8 and 9 bits with 16 lanes. One method per load shape. */
+    private static float ashOffsetBinaryDot1Wide(float[] query, byte[] code, int codeOffset, int dimensions, int bits,
+                                             int codeBytes) {
+        int lanes = ASH_FLOATS.length(), load = ASH_OB_LOAD_WIDE.length(), stepBytes = lanes * bits / 8;
+        var windows = ASH_OB_SHUFFLES[bits];
+        var shifts = IntVector.fromArray(ASH_INTS, ASH_OB_SHIFTS[bits], 0);
+        int mask = (1 << bits) - 1;
+        float center = mask * 0.5f;
+        int steps = dimensions / lanes;
+        // Padded copy, as in ashOffsetBinaryDot1
+        if (steps > 0 && codeOffset + (steps - 1) * stepBytes + load > code.length) {
+            code = ashPaddedCopy(code, codeOffset, codeBytes, load);
+            codeOffset = 0;
+        }
+        FloatVector a0 = FloatVector.zero(ASH_FLOATS), a1 = FloatVector.zero(ASH_FLOATS);
+        int at = codeOffset;
+        for (int step = 0; step < steps; step++, at += stepBytes) {
+            var w0 = (ByteVector) ByteVector.fromArray(ASH_OB_LOAD_WIDE, code, at).reinterpretShape(ASH_OB_BYTES, 0);
+            var f0 = ((IntVector) w0.rearrange(windows).reinterpretAsInts())
+                    .lanewise(VectorOperators.LSHR, shifts).lanewise(VectorOperators.AND, mask);
+            var v0 = ((FloatVector) f0.convert(VectorOperators.I2F, 0)).lanewise(VectorOperators.SUB, center);
+            // Separate even and odd sums, as in ashOffsetBinaryDot1
+            var next = FloatVector.fromArray(ASH_FLOATS, query, step * lanes).lanewise(VectorOperators.FMA, v0, a0);
+            a0 = a1;
+            a1 = next;
+        }
+        // Fixed-order lane sum: the same score whether or not C2 has compiled this thread's copy yet.
+        // Fixed-order lane sum, as in the note above ROTATE_32.
+        var laneSum = a0.lanewise(VectorOperators.ADD, a1);
+        if (ROTATE_32 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_32));
+        if (ROTATE_16 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_16));
+        if (ROTATE_8 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_8));
+        if (ROTATE_4 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_4));
+        if (ROTATE_2 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_2));
+        laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_1));
+        float sum = laneSum.lane(0);
+        return sum + ashOffsetBinaryTail(query, code, codeOffset, steps * lanes, dimensions, bits);
+    }
+
+    /** Two vectors of fields per eight-field step: 4 lanes (NEON). */
+    private static float ashOffsetBinaryDot2(float[] query, byte[] code, int codeOffset, int dimensions, int bits,
+                                             int codeBytes) {
+        int lanes = ASH_FLOATS.length(), load = ASH_OB_BYTES.length(), stepBytes = bits;
+        var windows0 = ASH_OB_SHUFFLES[bits];
+        var windows1 = ASH_OB_SHUFFLES_HI[bits];
+        var shifts0 = IntVector.fromArray(ASH_INTS, ASH_OB_SHIFTS[bits], 0);
+        var shifts1 = IntVector.fromArray(ASH_INTS, ASH_OB_SHIFTS[bits], lanes);
+        int mask = (1 << bits) - 1;
+        float center = mask * 0.5f;
+        int steps = dimensions / 8;
+        // Padded copy, as in ashOffsetBinaryDot1
+        if (steps > 0 && codeOffset + (steps - 1) * stepBytes + load > code.length) {
+            code = ashPaddedCopy(code, codeOffset, codeBytes, load);
+            codeOffset = 0;
+        }
+        FloatVector a0 = FloatVector.zero(ASH_FLOATS), a1 = FloatVector.zero(ASH_FLOATS);
+        int at = codeOffset;
+        for (int step = 0; step < steps; step++, at += stepBytes) {
+            var window = ByteVector.fromArray(ASH_OB_BYTES, code, at);
+            var f0 = ((IntVector) window.rearrange(windows0).reinterpretAsInts())
+                    .lanewise(VectorOperators.LSHR, shifts0).lanewise(VectorOperators.AND, mask);
+            var f1 = ((IntVector) window.rearrange(windows1).reinterpretAsInts())
+                    .lanewise(VectorOperators.LSHR, shifts1).lanewise(VectorOperators.AND, mask);
+            var v0 = ((FloatVector) f0.convert(VectorOperators.I2F, 0)).lanewise(VectorOperators.SUB, center);
+            var v1 = ((FloatVector) f1.convert(VectorOperators.I2F, 0)).lanewise(VectorOperators.SUB, center);
+            a0 = FloatVector.fromArray(ASH_FLOATS, query, step * 8).lanewise(VectorOperators.FMA, v0, a0);
+            a1 = FloatVector.fromArray(ASH_FLOATS, query, step * 8 + lanes).lanewise(VectorOperators.FMA, v1, a1);
+        }
+        // Fixed-order lane sum, as in the note above ROTATE_32.
+        var laneSum = a0.lanewise(VectorOperators.ADD, a1);
+        if (ROTATE_32 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_32));
+        if (ROTATE_16 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_16));
+        if (ROTATE_8 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_8));
+        if (ROTATE_4 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_4));
+        if (ROTATE_2 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_2));
+        laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_1));
+        float sum = laneSum.lane(0);
+        return sum + ashOffsetBinaryTail(query, code, codeOffset, steps * 8, dimensions, bits);
+    }
+
+    /**
+     * Sign-magnitude 2 and 4-bit codes in registers, the query in its own order: no gathers and no prepared query.
+     * Field {@code f} is {@code (2 * (f & m) + 1) / 2} with {@code m = 2^(b-1) - 1}, negative unless its top bit is set;
+     * lanes accumulate the odd integers {@code 2v} and the sum is halved once.
+     */
+    private static float ashSignMagnitudeDot(float[] query, byte[] code, int codeOffset, int dimensions, int bits) {
+        Objects.checkFromIndexSize(0, dimensions, query.length);
+        int codeBytes = (int) (((long) dimensions * bits + 7) / 8);
+        Objects.checkFromIndexSize(codeOffset, codeBytes, code.length);
+        return ASH_OB_VECTORS == 1 ? ashSignMagnitudeDot1(query, code, codeOffset, dimensions, bits, codeBytes)
+                : ashSignMagnitudeDot2(query, code, codeOffset, dimensions, bits, codeBytes);
+    }
+
+    /** One vector of fields per step: 8 lanes (AVX2) or 16 (AVX-512). */
+    private static float ashSignMagnitudeDot1(float[] query, byte[] code, int codeOffset, int dimensions, int bits,
+                                              int codeBytes) {
+        int lanes = ASH_FLOATS.length(), load = ASH_OB_LOAD.length(), stepBytes = lanes * bits / 8;
+        var windows = ASH_OB_SHUFFLES[bits];
+        var shifts = IntVector.fromArray(ASH_INTS, ASH_OB_SHIFTS[bits], 0);
+        int magnitude = (1 << (bits - 1)) - 1, sign = bits - 1;
+        int steps = dimensions / lanes;
+        // Padded copy, as in ashOffsetBinaryDot1
+        if (steps > 0 && codeOffset + (steps - 1) * stepBytes + load > code.length) {
+            code = ashPaddedCopy(code, codeOffset, codeBytes, load);
+            codeOffset = 0;
+        }
+        FloatVector a0 = FloatVector.zero(ASH_FLOATS), a1 = FloatVector.zero(ASH_FLOATS);
+        int at = codeOffset;
+        for (int step = 0; step < steps; step++, at += stepBytes) {
+            var w0 = (ByteVector) ByteVector.fromArray(ASH_OB_LOAD, code, at).reinterpretShape(ASH_OB_BYTES, 0);
+            var f0 = ((IntVector) w0.rearrange(windows).reinterpretAsInts())
+                    .lanewise(VectorOperators.LSHR, shifts);
+            // t = 0 for a positive field, -1 for a negative one; (m ^ t) - t negates m when t = -1.
+            var t0 = f0.lanewise(VectorOperators.LSHR, sign).lanewise(VectorOperators.AND, 1).lanewise(VectorOperators.SUB, 1);
+            var m0 = f0.lanewise(VectorOperators.AND, magnitude).lanewise(VectorOperators.LSHL, 1).lanewise(VectorOperators.ADD, 1);
+            var v0 = (FloatVector) m0.lanewise(VectorOperators.XOR, t0).lanewise(VectorOperators.SUB, t0).convert(VectorOperators.I2F, 0);
+            // Separate even and odd sums, as in ashOffsetBinaryDot1
+            var next = FloatVector.fromArray(ASH_FLOATS, query, step * lanes).lanewise(VectorOperators.FMA, v0, a0);
+            a0 = a1;
+            a1 = next;
+        }
+        // Fixed-order lane sum: the same score whether or not C2 has compiled this thread's copy yet.
+        // Fixed-order lane sum, as in the note above ROTATE_32.
+        var laneSum = a0.lanewise(VectorOperators.ADD, a1);
+        if (ROTATE_32 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_32));
+        if (ROTATE_16 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_16));
+        if (ROTATE_8 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_8));
+        if (ROTATE_4 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_4));
+        if (ROTATE_2 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_2));
+        laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_1));
+        float sum = laneSum.lane(0);
+        return (sum + ashSignMagnitudeTail(query, code, codeOffset, steps * lanes, dimensions, bits)) * 0.5f;
+    }
+
+    /** Two vectors of fields per eight-field step: 4 lanes (NEON). */
+    private static float ashSignMagnitudeDot2(float[] query, byte[] code, int codeOffset, int dimensions, int bits,
+                                              int codeBytes) {
+        int lanes = ASH_FLOATS.length(), load = ASH_OB_BYTES.length(), stepBytes = bits;
+        var windows0 = ASH_OB_SHUFFLES[bits];
+        var windows1 = ASH_OB_SHUFFLES_HI[bits];
+        var shifts0 = IntVector.fromArray(ASH_INTS, ASH_OB_SHIFTS[bits], 0);
+        var shifts1 = IntVector.fromArray(ASH_INTS, ASH_OB_SHIFTS[bits], lanes);
+        int magnitude = (1 << (bits - 1)) - 1, sign = bits - 1;
+        int steps = dimensions / 8;
+        // Padded copy, as in ashOffsetBinaryDot1
+        if (steps > 0 && codeOffset + (steps - 1) * stepBytes + load > code.length) {
+            code = ashPaddedCopy(code, codeOffset, codeBytes, load);
+            codeOffset = 0;
+        }
+        FloatVector a0 = FloatVector.zero(ASH_FLOATS), a1 = FloatVector.zero(ASH_FLOATS);
+        int at = codeOffset;
+        for (int step = 0; step < steps; step++, at += stepBytes) {
+            var window = ByteVector.fromArray(ASH_OB_BYTES, code, at);
+            var f0 = ((IntVector) window.rearrange(windows0).reinterpretAsInts())
+                    .lanewise(VectorOperators.LSHR, shifts0);
+            var f1 = ((IntVector) window.rearrange(windows1).reinterpretAsInts())
+                    .lanewise(VectorOperators.LSHR, shifts1);
+            var t0 = f0.lanewise(VectorOperators.LSHR, sign).lanewise(VectorOperators.AND, 1).lanewise(VectorOperators.SUB, 1);
+            var t1 = f1.lanewise(VectorOperators.LSHR, sign).lanewise(VectorOperators.AND, 1).lanewise(VectorOperators.SUB, 1);
+            var m0 = f0.lanewise(VectorOperators.AND, magnitude).lanewise(VectorOperators.LSHL, 1).lanewise(VectorOperators.ADD, 1);
+            var m1 = f1.lanewise(VectorOperators.AND, magnitude).lanewise(VectorOperators.LSHL, 1).lanewise(VectorOperators.ADD, 1);
+            var v0 = (FloatVector) m0.lanewise(VectorOperators.XOR, t0).lanewise(VectorOperators.SUB, t0).convert(VectorOperators.I2F, 0);
+            var v1 = (FloatVector) m1.lanewise(VectorOperators.XOR, t1).lanewise(VectorOperators.SUB, t1).convert(VectorOperators.I2F, 0);
+            a0 = FloatVector.fromArray(ASH_FLOATS, query, step * 8).lanewise(VectorOperators.FMA, v0, a0);
+            a1 = FloatVector.fromArray(ASH_FLOATS, query, step * 8 + lanes).lanewise(VectorOperators.FMA, v1, a1);
+        }
+        // Fixed-order lane sum, as in the note above ROTATE_32.
+        var laneSum = a0.lanewise(VectorOperators.ADD, a1);
+        if (ROTATE_32 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_32));
+        if (ROTATE_16 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_16));
+        if (ROTATE_8 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_8));
+        if (ROTATE_4 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_4));
+        if (ROTATE_2 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_2));
+        laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_1));
+        float sum = laneSum.lane(0);
+        return (sum + ashSignMagnitudeTail(query, code, codeOffset, steps * 8, dimensions, bits)) * 0.5f;
+    }
+
+    /** Fields {@code [from, dimensions)} as odd integers {@code 2v}, in order. */
+    private static float ashSignMagnitudeTail(float[] query, byte[] code, int codeOffset, int from, int dimensions,
+                                              int bits) {
+        int magnitude = (1 << (bits - 1)) - 1;
+        float sum = 0f;
+        for (int j = from; j < dimensions; j++) {
+            int bit = j * bits;
+            int field = ((code[codeOffset + (bit >>> 3)] & 0xFF) >>> (bit & 7)) & ((1 << bits) - 1);
+            int v = 2 * (field & magnitude) + 1;
+            sum = Math.fma(query[j], (field >>> (bits - 1)) == 0 ? -v : v, sum);
+        }
+        return sum;
+    }
+
+    /** Fields {@code [from, dimensions)}, in order. */
+    private static float ashOffsetBinaryTail(float[] query, byte[] code, int codeOffset, int from, int dimensions,
+                                             int bits) {
+        int mask = (1 << bits) - 1;
+        float center = mask * 0.5f, sum = 0f;
+        for (int j = from; j < dimensions; j++) {
+            int bit = j * bits, at = codeOffset + (bit >>> 3), shift = bit & 7;
+            int window = code[at] & 0xFF;
+            if (shift + bits > 8) window |= (code[at + 1] & 0xFF) << 8;
+            if (shift + bits > 16) window |= (code[at + 2] & 0xFF) << 16;
+            sum = Math.fma(query[j], ((window >>> shift) & mask) - center, sum);
+        }
+        return sum;
+    }
 
     @Override
     public String ashKernelDescription() { return PanamaASHKernels.description(); }
@@ -282,63 +1034,17 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
     @Override
     public float ashProjectionDot(float[] query, byte[] code, int codeOffset, int dimensions, int bitsPerDimension) {
-        if (!supportsAshProjectionScoring()) {
+        if (!ASH_OB_SIMD || !supportsAshProjectionScoring()) {
             return VectorUtilSupport.super.ashProjectionDot(query, code, codeOffset, dimensions, bitsPerDimension);
         }
         if (bitsPerDimension != 2 && bitsPerDimension != 4) {
             throw new IllegalArgumentException("Projection scoring requires 2 or 4 bits per dimension");
         }
-        Objects.checkFromIndexSize(0, dimensions, query.length);
-        int perByte = 8 / bitsPerDimension;
-        int bytes = dimensions / perByte + (dimensions % perByte == 0 ? 0 : 1);
-        Objects.checkFromIndexSize(codeOffset, bytes, code.length);
-        int sign = 1 << (bitsPerDimension - 1);
-        int[] indices = bitsPerDimension == 2 ? ASH_TWO_BIT_QUERY_INDICES : ASH_FOUR_BIT_QUERY_INDICES;
-        int lanes = ASH_FLOATS.length();
-        // No masked loads or gathers: JDK 20's C2 miscompiles masked AVX-512 memory
-        // operations here. Whole blocks need no mask. A partial final block loads its
-        // bytes unmasked (extra lanes are discarded), gathers with indices that stay in
-        // range, and masks only the register addition. When the array ends before a whole
-        // block, the block is loaded from a copy, so a code scores the same wherever it is.
-        int fullBytes = (dimensions / (lanes * perByte)) * lanes;
-        int loadBytes = ASH_BYTES.length();
-        FloatVector sum = FloatVector.zero(ASH_FLOATS);
-        int base = 0;
-        for (; base < fullBytes && base + loadBytes <= bytes; base += lanes) {
-            var packed = (IntVector) ByteVector.fromArray(ASH_BYTES, code, codeOffset + base)
-                    .convertShape(VectorOperators.B2I, ASH_INTS, 0);
-            for (int slot = 0; slot < perByte; slot++) {
-                sum = sum.add(ashProjectionTerm(query, packed, base * perByte + slot, indices, slot, bitsPerDimension));
-            }
-        }
-        if (base < bytes && bytes - base <= lanes) {
-            byte[] block = code;
-            int blockOffset = codeOffset + base;
-            if (blockOffset + loadBytes > code.length) {
-                block = ASH_TAIL_BLOCK.get();
-                System.arraycopy(code, blockOffset, block, 0, bytes - base);
-                blockOffset = 0;
-            }
-            var packed = (IntVector) ByteVector.fromArray(ASH_BYTES, block, blockOffset)
-                    .convertShape(VectorOperators.B2I, ASH_INTS, 0);
-            int[][] tails = bitsPerDimension == 2 ? ASH_TWO_BIT_TAIL_INDICES : ASH_FOUR_BIT_TAIL_INDICES;
-            for (int slot = 0; slot < perByte; slot++) {
-                int remaining = dimensions - base * perByte - slot;
-                if (remaining <= 0) break;
-                int active = Math.min(lanes, (remaining - 1) / perByte + 1);
-                int[] gather = active == lanes ? indices : tails[active];
-                sum = sum.add(ashProjectionTerm(query, packed, base * perByte + slot, gather, slot, bitsPerDimension),
-                        ASH_FLOATS.indexInRange(0, active));
-            }
-            base = bytes;
-        }
-        float total = sum.reduceLanes(VectorOperators.ADD);
-        for (int i = base * perByte; i < dimensions; i++) {
-            int field = (code[codeOffset + i / perByte] & 255) >>> ((i % perByte) * bitsPerDimension);
-            float magnitude = (field & (sign - 1)) + 0.5f;
-            total += query[i] * ((field & sign) == 0 ? -magnitude : magnitude);
-        }
-        return total;
+        // Decoded in registers: no gathers, which are slow on some CPUs (Ice Lake), and no prepared query.
+        // Exception to the native design: native decodes each field slot into its own lane and de-interleaves the
+        // query with an interleaved load, which the Vector API lacks. Fields decode in dimension order against the
+        // query as stored instead.
+        return ashSignMagnitudeDot(query, code, codeOffset, dimensions, bitsPerDimension);
     }
 
     /**
@@ -377,88 +1083,80 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     // One method per width with no vector-valued helpers, every slot decoded before any is accumulated.
     private static float ashPreparedDot2(float[] prepared, byte[] code, int codeOffset, int dimensions, int blocks) {
         int lanes = ASH_FLOATS.length(), loadBytes = ASH_BYTES.length();
-        // Blocks whose load stays inside the array; a code ending its array scores the rest in scalar code.
-        int inPlace = Math.max(0, Math.min(blocks, Math.floorDiv(code.length - codeOffset - loadBytes, lanes) + 1));
+        // A code whose last load would pass the end of its array is copied once into a padded buffer, so every block
+        // loads in place and the score does not depend on where the code sits.
+        if (blocks > 0 && codeOffset + (blocks - 1) * lanes + loadBytes > code.length) {
+            code = ashPaddedCopy(code, codeOffset, (dimensions + 3) / 4, loadBytes);
+            codeOffset = 0;
+        }
         FloatVector a0 = FloatVector.zero(ASH_FLOATS), a1 = FloatVector.zero(ASH_FLOATS);
         FloatVector a2 = FloatVector.zero(ASH_FLOATS), a3 = FloatVector.zero(ASH_FLOATS);
-        for (int block = 0, q = 0; block < inPlace; block++, q += 4 * lanes) {
+        for (int block = 0, q = 0; block < blocks; block++, q += 4 * lanes) {
             var packed = (IntVector) ByteVector.fromArray(ASH_BYTES, code, codeOffset + block * lanes)
                     .convertShape(VectorOperators.B2I, ASH_INTS, 0);
             var f0 = packed;
             var f2 = packed.lanewise(VectorOperators.LSHR, 2);
             var f4 = packed.lanewise(VectorOperators.LSHR, 4);
             var f6 = packed.lanewise(VectorOperators.LSHR, 6);
-            var m0 = ((FloatVector) f0.and(1).convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).add(0.5f);
-            var m2 = ((FloatVector) f2.and(1).convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).add(0.5f);
-            var m4 = ((FloatVector) f4.and(1).convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).add(0.5f);
-            var m6 = ((FloatVector) f6.and(1).convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).add(0.5f);
-            a0 = a0.add(FloatVector.fromArray(ASH_FLOATS, prepared, q)
-                    .mul(m0.blend(m0.neg(), f0.and(2).compare(VectorOperators.EQ, 0).cast(ASH_FLOATS))));
-            a1 = a1.add(FloatVector.fromArray(ASH_FLOATS, prepared, q + lanes)
-                    .mul(m2.blend(m2.neg(), f2.and(2).compare(VectorOperators.EQ, 0).cast(ASH_FLOATS))));
-            a2 = a2.add(FloatVector.fromArray(ASH_FLOATS, prepared, q + 2 * lanes)
-                    .mul(m4.blend(m4.neg(), f4.and(2).compare(VectorOperators.EQ, 0).cast(ASH_FLOATS))));
-            a3 = a3.add(FloatVector.fromArray(ASH_FLOATS, prepared, q + 3 * lanes)
-                    .mul(m6.blend(m6.neg(), f6.and(2).compare(VectorOperators.EQ, 0).cast(ASH_FLOATS))));
+            var m0 = ((FloatVector) f0.lanewise(VectorOperators.AND, 1).convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).lanewise(VectorOperators.ADD, 0.5f);
+            var m2 = ((FloatVector) f2.lanewise(VectorOperators.AND, 1).convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).lanewise(VectorOperators.ADD, 0.5f);
+            var m4 = ((FloatVector) f4.lanewise(VectorOperators.AND, 1).convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).lanewise(VectorOperators.ADD, 0.5f);
+            var m6 = ((FloatVector) f6.lanewise(VectorOperators.AND, 1).convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).lanewise(VectorOperators.ADD, 0.5f);
+            a0 = a0.lanewise(VectorOperators.ADD, FloatVector.fromArray(ASH_FLOATS, prepared, q)
+                    .mul(m0.blend(m0.lanewise(VectorOperators.NEG), f0.lanewise(VectorOperators.AND, 2).compare(VectorOperators.EQ, 0).cast(ASH_FLOATS))));
+            a1 = a1.lanewise(VectorOperators.ADD, FloatVector.fromArray(ASH_FLOATS, prepared, q + lanes)
+                    .mul(m2.blend(m2.lanewise(VectorOperators.NEG), f2.lanewise(VectorOperators.AND, 2).compare(VectorOperators.EQ, 0).cast(ASH_FLOATS))));
+            a2 = a2.lanewise(VectorOperators.ADD, FloatVector.fromArray(ASH_FLOATS, prepared, q + 2 * lanes)
+                    .mul(m4.blend(m4.lanewise(VectorOperators.NEG), f4.lanewise(VectorOperators.AND, 2).compare(VectorOperators.EQ, 0).cast(ASH_FLOATS))));
+            a3 = a3.lanewise(VectorOperators.ADD, FloatVector.fromArray(ASH_FLOATS, prepared, q + 3 * lanes)
+                    .mul(m6.blend(m6.lanewise(VectorOperators.NEG), f6.lanewise(VectorOperators.AND, 2).compare(VectorOperators.EQ, 0).cast(ASH_FLOATS))));
         }
         // Fixed-order lane sum: the same score whether or not C2 has compiled this thread's copy yet.
-        float sum = addLanesPairwise(a0.add(a1).add(a2.add(a3)));
-        return inPlace == blocks ? sum : sum + ashPreparedTail(prepared, code, codeOffset, dimensions, 2, inPlace, blocks);
+        // Fixed-order lane sum, as in the note above ROTATE_32.
+        var laneSum = a0.lanewise(VectorOperators.ADD, a1).lanewise(VectorOperators.ADD, a2.lanewise(VectorOperators.ADD, a3));
+        if (ROTATE_32 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_32));
+        if (ROTATE_16 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_16));
+        if (ROTATE_8 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_8));
+        if (ROTATE_4 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_4));
+        if (ROTATE_2 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_2));
+        laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_1));
+        float sum = laneSum.lane(0);
+        return sum;
     }
 
     // One method per width with no vector-valued helpers, every slot decoded before any is accumulated.
     private static float ashPreparedDot4(float[] prepared, byte[] code, int codeOffset, int dimensions, int blocks) {
         int lanes = ASH_FLOATS.length(), loadBytes = ASH_BYTES.length();
-        // Blocks whose load stays inside the array; a code ending its array scores the rest in scalar code.
-        int inPlace = Math.max(0, Math.min(blocks, Math.floorDiv(code.length - codeOffset - loadBytes, lanes) + 1));
+        // A code whose last load would pass the end of its array is copied once into a padded buffer, so every block
+        // loads in place and the score does not depend on where the code sits.
+        if (blocks > 0 && codeOffset + (blocks - 1) * lanes + loadBytes > code.length) {
+            code = ashPaddedCopy(code, codeOffset, (dimensions + 1) / 2, loadBytes);
+            codeOffset = 0;
+        }
         FloatVector a0 = FloatVector.zero(ASH_FLOATS), a1 = FloatVector.zero(ASH_FLOATS);
-        for (int block = 0, q = 0; block < inPlace; block++, q += 2 * lanes) {
+        for (int block = 0, q = 0; block < blocks; block++, q += 2 * lanes) {
             var packed = (IntVector) ByteVector.fromArray(ASH_BYTES, code, codeOffset + block * lanes)
                     .convertShape(VectorOperators.B2I, ASH_INTS, 0);
             var f0 = packed;
             var f4 = packed.lanewise(VectorOperators.LSHR, 4);
-            var m0 = ((FloatVector) f0.and(7).convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).add(0.5f);
-            var m4 = ((FloatVector) f4.and(7).convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).add(0.5f);
-            a0 = a0.add(FloatVector.fromArray(ASH_FLOATS, prepared, q)
-                    .mul(m0.blend(m0.neg(), f0.and(8).compare(VectorOperators.EQ, 0).cast(ASH_FLOATS))));
-            a1 = a1.add(FloatVector.fromArray(ASH_FLOATS, prepared, q + lanes)
-                    .mul(m4.blend(m4.neg(), f4.and(8).compare(VectorOperators.EQ, 0).cast(ASH_FLOATS))));
+            var m0 = ((FloatVector) f0.lanewise(VectorOperators.AND, 7).convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).lanewise(VectorOperators.ADD, 0.5f);
+            var m4 = ((FloatVector) f4.lanewise(VectorOperators.AND, 7).convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).lanewise(VectorOperators.ADD, 0.5f);
+            a0 = a0.lanewise(VectorOperators.ADD, FloatVector.fromArray(ASH_FLOATS, prepared, q)
+                    .mul(m0.blend(m0.lanewise(VectorOperators.NEG), f0.lanewise(VectorOperators.AND, 8).compare(VectorOperators.EQ, 0).cast(ASH_FLOATS))));
+            a1 = a1.lanewise(VectorOperators.ADD, FloatVector.fromArray(ASH_FLOATS, prepared, q + lanes)
+                    .mul(m4.blend(m4.lanewise(VectorOperators.NEG), f4.lanewise(VectorOperators.AND, 8).compare(VectorOperators.EQ, 0).cast(ASH_FLOATS))));
         }
         // Fixed-order lane sum: the same score whether or not C2 has compiled this thread's copy yet.
-        float sum = addLanesPairwise(a0.add(a1));
-        return inPlace == blocks ? sum : sum + ashPreparedTail(prepared, code, codeOffset, dimensions, 4, inPlace, blocks);
-    }
-
-    /** Blocks {@code [first, blocks)} of a prepared projection dot, in scalar code: only a code ending its array. */
-    private static float ashPreparedTail(float[] prepared, byte[] code, int codeOffset, int dimensions, int bits,
-                                         int first, int blocks) {
-        int perByte = 8 / bits, lanes = ASH_FLOATS.length(), blockDims = lanes * perByte, sign = 1 << (bits - 1);
-        float sum = 0;
-        for (int block = first; block < blocks; block++) {
-            for (int lane = 0; lane < lanes; lane++) {
-                int base = block * blockDims + lane * perByte;
-                if (base >= dimensions) break;
-                int b = code[codeOffset + block * lanes + lane] & 255;
-                for (int slot = 0; slot < perByte && base + slot < dimensions; slot++) {
-                    int field = b >>> (slot * bits);
-                    float magnitude = (field & (sign - 1)) + 0.5f;
-                    sum += prepared[block * blockDims + slot * lanes + lane] * ((field & sign) == 0 ? -magnitude : magnitude);
-                }
-            }
-        }
+        // Fixed-order lane sum, as in the note above ROTATE_32.
+        var laneSum = a0.lanewise(VectorOperators.ADD, a1);
+        if (ROTATE_32 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_32));
+        if (ROTATE_16 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_16));
+        if (ROTATE_8 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_8));
+        if (ROTATE_4 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_4));
+        if (ROTATE_2 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_2));
+        laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_1));
+        float sum = laneSum.lane(0);
         return sum;
-    }
-
-    // One slot of a block: decode signed-magnitude fields and multiply by the gathered query.
-    private static FloatVector ashProjectionTerm(float[] query, IntVector packed, int queryOffset,
-                                                 int[] gather, int slot, int bitsPerDimension) {
-        int sign = 1 << (bitsPerDimension - 1);
-        var fields = packed.lanewise(VectorOperators.LSHR, slot * bitsPerDimension);
-        var magnitude = ((FloatVector) fields.and(sign - 1)
-                .convertShape(VectorOperators.I2F, ASH_FLOATS, 0)).add(0.5f);
-        var values = magnitude.blend(magnitude.neg(), fields.and(sign)
-                .compare(VectorOperators.EQ, 0).cast(ASH_FLOATS));
-        return FloatVector.fromArray(ASH_FLOATS, query, queryOffset, gather, 0).mul(values);
     }
 
     @Override
@@ -482,30 +1180,10 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     static final ThreadLocal<int[]> scratchInt512 = ThreadLocal.withInitial(() -> new int[IntVector.SPECIES_512.length()]);
     static final ThreadLocal<int[]> scratchInt256 = ThreadLocal.withInitial(() -> new int[IntVector.SPECIES_256.length()]);
 
-    protected FloatVector fromVectorFloat(VectorSpecies<Float> SPEC, VectorFloat<?> vector, int offset) {
-        return FloatVector.fromArray(SPEC, ((ArrayVectorFloat) vector).get(), offset);
+    /** The backing array of an array-backed vector (heap or the native provider's heap-backed segments). */
+    private static float[] arr(VectorFloat<?> v) {
+        return ((FloatArray) v).array();
     }
-
-    protected FloatVector fromVectorFloat(VectorSpecies<Float> SPEC, VectorFloat<?> vector, int offset, int[] indices, int indicesOffset) {
-        return FloatVector.fromArray(SPEC, ((ArrayVectorFloat) vector).get(), offset, indices, indicesOffset);
-    }
-
-    protected void intoVectorFloat(FloatVector vector, VectorFloat<?> v, int offset) {
-        vector.intoArray(((ArrayVectorFloat) v).get(), offset);
-    }
-
-    protected ByteVector fromByteSequence(VectorSpecies<Byte> SPEC, ByteSequence<?> vector, int offset) {
-        return ByteVector.fromArray(SPEC, ((ArrayByteSequence) vector).get(), offset);
-    }
-
-    protected void intoByteSequence(ByteVector vector, ByteSequence<?> v, int offset) {
-        vector.intoArray(((ArrayByteSequence) v).get(), offset);
-    }
-
-    protected void intoByteSequence(ByteVector vector, ByteSequence<?> v, int offset, VectorMask<Byte> mask) {
-        vector.intoArray(((ArrayByteSequence) v).get(), offset, mask);
-    }
-
 
     @Override
     public float sum(VectorFloat<?> vector) {
@@ -514,8 +1192,8 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
         // Process the remainder
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            FloatVector a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vector, i);
-            sum = sum.add(a);
+            FloatVector a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i);
+            sum = sum.lanewise(VectorOperators.ADD, a);
         }
 
         float res = sum.reduceLanes(VectorOperators.ADD);
@@ -551,9 +1229,9 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
         // Process the vectorized part
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vector, i);
-            var divResult = a.mul(multiplier);
-            intoVectorFloat(divResult, vector, i);
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i);
+            var divResult = a.lanewise(VectorOperators.MUL, multiplier);
+            divResult.intoArray(arr(vector), i);
         }
 
         // Process the tail
@@ -562,129 +1240,137 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         }
     }
 
-    float dot64(VectorFloat<?> v1, int offset1, VectorFloat<?> v2, int offset2) {
-        var a = fromVectorFloat(FloatVector.SPECIES_64, v1, offset1);
-        var b = fromVectorFloat(FloatVector.SPECIES_64, v2, offset2);
-        return a.mul(b).reduceLanes(VectorOperators.ADD);
-    }
-
-    float dot128(VectorFloat<?> v1, int offset1, VectorFloat<?> v2, int offset2) {
-        var a = fromVectorFloat(FloatVector.SPECIES_128, v1, offset1);
-        var b = fromVectorFloat(FloatVector.SPECIES_128, v2, offset2);
-        return a.mul(b).reduceLanes(VectorOperators.ADD);
-    }
-
-    float dot256(VectorFloat<?> v1, int offset1, VectorFloat<?> v2, int offset2) {
-        var a = fromVectorFloat(FloatVector.SPECIES_256, v1, offset1);
-        var b = fromVectorFloat(FloatVector.SPECIES_256, v2, offset2);
-        return a.mul(b).reduceLanes(VectorOperators.ADD);
-    }
-
-    float dotPreferred(VectorFloat<?> v1, int offset1, VectorFloat<?> v2, int offset2) {
-        var a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v1, offset1);
-        var b = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v2, offset2);
-        return a.mul(b).reduceLanes(VectorOperators.ADD);
-    }
-
     @Override
     public float dotProduct(VectorFloat<?> v1, VectorFloat<?> v2) {
         return dotProduct(v1, 0, v2, 0, v1.length());
     }
 
+    // Whether a short dot product's leftover can fill a 128-bit vector (never on 128-bit SIMD; the check folds away).
+    private static final boolean NARROW_TAILS =
+            FloatVector.SPECIES_PREFERRED.length() > FloatVector.SPECIES_128.length();
+
+    /**
+     * Every length's path is written out in this one method (dotProductPreferred, for four or more vectors, is its
+     * own): too large to inline, so always compiled on its own. As separate small methods inlined deep in a caller,
+     * the vector operations were sometimes left as calls that put vectors on the heap. The arithmetic is unchanged.
+     */
     @Override
     public float dotProduct(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, final int length) {
+        // Exactly one vector wide (the PQ subvector size on 128-bit hardware): handle it here.
+        if (length == FloatVector.SPECIES_PREFERRED.length())
+            return FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset)
+                .lanewise(VectorOperators.MUL, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset)).reduceLanes(VectorOperators.ADD);
+
         //Common case first
-        if (length >= FloatVector.SPECIES_PREFERRED.length())
+        if (length >= 4 * FloatVector.SPECIES_PREFERRED.length())
             return dotProductPreferred(v1, v1offset, v2, v2offset, length);
 
-        if (length < FloatVector.SPECIES_128.length())
-            return dotProduct64(v1, v1offset, v2, v2offset, length);
-        else if (length < FloatVector.SPECIES_256.length())
-            return dotProduct128(v1, v1offset, v2, v2offset, length);
-        else
-            return dotProduct256(v1, v1offset, v2, v2offset, length);
+        if (length > FloatVector.SPECIES_PREFERRED.length()) {
+            // More than one and fewer than four preferred vectors. The first two vectors use separate sums, as in
+            // dotProductPreferred, so their multiply-adds do not wait on each other.
+            int vectorLength = FloatVector.SPECIES_PREFERRED.length();
+            assert length > vectorLength && length < 4 * vectorLength : length;
+            FloatVector sum0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+            int i = 0;
+            if (length >= 2 * vectorLength) {
+                FloatVector sum1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset + vectorLength)
+                        .lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset + vectorLength), sum0);
+                sum0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset)
+                        .lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset), sum0);
+                sum0 = sum0.lanewise(VectorOperators.ADD, sum1);
+                i = 2 * vectorLength;
+            }
+            if (length - i >= vectorLength) {
+                sum0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset + i)
+                        .lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset + i), sum0);
+                i += vectorLength;
+            }
 
-    }
-
-    float dotProduct64(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, int length) {
-
-        if (length == FloatVector.SPECIES_64.length())
-            return dot64(v1, v1offset, v2, v2offset);
-
-        final int vectorizedLength = FloatVector.SPECIES_64.loopBound(length);
-        FloatVector sum = FloatVector.zero(FloatVector.SPECIES_64);
-        int i = 0;
-        // Process the vectorized part
-        for (; i < vectorizedLength; i += FloatVector.SPECIES_64.length()) {
-            FloatVector a = fromVectorFloat(FloatVector.SPECIES_64, v1, v1offset + i);
-            FloatVector b = fromVectorFloat(FloatVector.SPECIES_64, v2, v2offset + i);
-            sum = a.fma(b, sum);
+            float resVec = sum0.reduceLanes(VectorOperators.ADD);
+            // A partial vector of four or more floats (8 of 24 on AVX-512, say) runs on narrower vectors. Shorter ones
+            // stay scalar: 64-bit float vectors are slower than scalar code on some CPUs, such as 128-bit ARM.
+            if (NARROW_TAILS && length - i >= FloatVector.SPECIES_128.length())
+                return resVec + dotProduct(v1, v1offset + i, v2, v2offset + i, length - i);
+            float resTail = 0;
+            for (; i < length; i++)
+                resTail += v1.get(v1offset + i) * v2.get(v2offset + i);
+            return resVec + resTail;
         }
 
-        float res = sum.reduceLanes(VectorOperators.ADD);
+        // Fewer floats than one preferred vector, on the widest narrower shape that fits.
+        if (length < FloatVector.SPECIES_128.length()) {
+            if (length == FloatVector.SPECIES_64.length())
+                return FloatVector.fromArray(FloatVector.SPECIES_64, arr(v1), v1offset)
+                    .lanewise(VectorOperators.MUL, FloatVector.fromArray(FloatVector.SPECIES_64, arr(v2), v2offset)).reduceLanes(VectorOperators.ADD);
 
-        // Process the tail
-        for (; i < length; ++i)
-            res += v1.get(v1offset + i) * v2.get(v2offset + i);
+            final int vectorizedLength = FloatVector.SPECIES_64.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_64);
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_64.length()) {
+                FloatVector a = FloatVector.fromArray(FloatVector.SPECIES_64, arr(v1), v1offset + i);
+                FloatVector b = FloatVector.fromArray(FloatVector.SPECIES_64, arr(v2), v2offset + i);
+                sum = a.lanewise(VectorOperators.FMA, b, sum);
+            }
 
-        return res;
-    }
+            float res = sum.reduceLanes(VectorOperators.ADD);
 
-    float dotProduct128(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, int length) {
+            // Process the tail
+            for (; i < length; ++i)
+                res += v1.get(v1offset + i) * v2.get(v2offset + i);
 
-        if (length == FloatVector.SPECIES_128.length())
-            return dot128(v1, v1offset, v2, v2offset);
+            return res;
+        } else if (length < FloatVector.SPECIES_256.length()) {
+            if (length == FloatVector.SPECIES_128.length())
+                return FloatVector.fromArray(FloatVector.SPECIES_128, arr(v1), v1offset)
+                    .lanewise(VectorOperators.MUL, FloatVector.fromArray(FloatVector.SPECIES_128, arr(v2), v2offset)).reduceLanes(VectorOperators.ADD);
 
-        final int vectorizedLength = FloatVector.SPECIES_128.loopBound(length);
-        FloatVector sum = FloatVector.zero(FloatVector.SPECIES_128);
+            final int vectorizedLength = FloatVector.SPECIES_128.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_128);
 
-        int i = 0;
-        // Process the vectorized part
-        for (; i < vectorizedLength; i += FloatVector.SPECIES_128.length()) {
-            FloatVector a = fromVectorFloat(FloatVector.SPECIES_128, v1, v1offset + i);
-            FloatVector b = fromVectorFloat(FloatVector.SPECIES_128, v2, v2offset + i);
-            sum = a.fma(b, sum);
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_128.length()) {
+                FloatVector a = FloatVector.fromArray(FloatVector.SPECIES_128, arr(v1), v1offset + i);
+                FloatVector b = FloatVector.fromArray(FloatVector.SPECIES_128, arr(v2), v2offset + i);
+                sum = a.lanewise(VectorOperators.FMA, b, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i)
+                res += v1.get(v1offset + i) * v2.get(v2offset + i);
+
+            return res;
+        } else {
+            if (length == FloatVector.SPECIES_256.length())
+                return FloatVector.fromArray(FloatVector.SPECIES_256, arr(v1), v1offset)
+                    .lanewise(VectorOperators.MUL, FloatVector.fromArray(FloatVector.SPECIES_256, arr(v2), v2offset)).reduceLanes(VectorOperators.ADD);
+
+            final int vectorizedLength = FloatVector.SPECIES_256.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_256.length()) {
+                FloatVector a = FloatVector.fromArray(FloatVector.SPECIES_256, arr(v1), v1offset + i);
+                FloatVector b = FloatVector.fromArray(FloatVector.SPECIES_256, arr(v2), v2offset + i);
+                sum = a.lanewise(VectorOperators.FMA, b, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i)
+                res += v1.get(v1offset + i) * v2.get(v2offset + i);
+
+            return res;
         }
-
-        float res = sum.reduceLanes(VectorOperators.ADD);
-
-        // Process the tail
-        for (; i < length; ++i)
-            res += v1.get(v1offset + i) * v2.get(v2offset + i);
-
-        return res;
     }
 
-
-    float dotProduct256(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, int length) {
-
-        if (length == FloatVector.SPECIES_256.length())
-            return dot256(v1, v1offset, v2, v2offset);
-
-        final int vectorizedLength = FloatVector.SPECIES_256.loopBound(length);
-        FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
-
-        int i = 0;
-        // Process the vectorized part
-        for (; i < vectorizedLength; i += FloatVector.SPECIES_256.length()) {
-            FloatVector a = fromVectorFloat(FloatVector.SPECIES_256, v1, v1offset + i);
-            FloatVector b = fromVectorFloat(FloatVector.SPECIES_256, v2, v2offset + i);
-            sum = a.fma(b, sum);
-        }
-
-        float res = sum.reduceLanes(VectorOperators.ADD);
-
-        // Process the tail
-        for (; i < length; ++i)
-            res += v1.get(v1offset + i) * v2.get(v2offset + i);
-
-        return res;
-    }
-
+    /** Four or more preferred vectors; {@link #dotProduct} sends shorter slices elsewhere. */
     float dotProductPreferred(VectorFloat<?> va, int vaoffset, VectorFloat<?> vb, int vboffset, int length) {
-        if (length == FloatVector.SPECIES_PREFERRED.length())
-            return dotPreferred(va, vaoffset, vb, vboffset);
-
         FloatVector sum0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
         FloatVector sum1 = sum0;
         FloatVector a0, a1, b0, b1;
@@ -694,39 +1380,37 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         // Unrolled vector loop; for dot product from L1 cache, an unroll factor of 2 generally suffices.
         // If we are going to be getting data that's further down the hierarchy but not fetched off disk/network,
         // we might want to unroll further, e.g. to 8 (4 sets of a,b,sum with 3-ahead reads seems to work best).
-        if (length >= vectorLength * 2) {
+        length -= vectorLength * 2;
+        a0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(va), vaoffset + vectorLength * 0);
+        b0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vb), vboffset + vectorLength * 0);
+        a1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(va), vaoffset + vectorLength * 1);
+        b1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vb), vboffset + vectorLength * 1);
+        vaoffset += vectorLength * 2;
+        vboffset += vectorLength * 2;
+        while (length >= vectorLength * 2) {
+            // All instructions in the main loop have no dependencies between them and can be executed in parallel.
             length -= vectorLength * 2;
-            a0 = fromVectorFloat(FloatVector.SPECIES_PREFERRED, va, vaoffset + vectorLength * 0);
-            b0 = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vb, vboffset + vectorLength * 0);
-            a1 = fromVectorFloat(FloatVector.SPECIES_PREFERRED, va, vaoffset + vectorLength * 1);
-            b1 = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vb, vboffset + vectorLength * 1);
+            sum0 = a0.lanewise(VectorOperators.FMA, b0, sum0);
+            a0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(va), vaoffset + vectorLength * 0);
+            b0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vb), vboffset + vectorLength * 0);
+            sum1 = a1.lanewise(VectorOperators.FMA, b1, sum1);
+            a1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(va), vaoffset + vectorLength * 1);
+            b1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vb), vboffset + vectorLength * 1);
             vaoffset += vectorLength * 2;
             vboffset += vectorLength * 2;
-            while (length >= vectorLength * 2) {
-                // All instructions in the main loop have no dependencies between them and can be executed in parallel.
-                length -= vectorLength * 2;
-                sum0 = a0.fma(b0, sum0);
-                a0 = fromVectorFloat(FloatVector.SPECIES_PREFERRED, va, vaoffset + vectorLength * 0);
-                b0 = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vb, vboffset + vectorLength * 0);
-                sum1 = a1.fma(b1, sum1);
-                a1 = fromVectorFloat(FloatVector.SPECIES_PREFERRED, va, vaoffset + vectorLength * 1);
-                b1 = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vb, vboffset + vectorLength * 1);
-                vaoffset += vectorLength * 2;
-                vboffset += vectorLength * 2;
-            }
-            sum0 = a0.fma(b0, sum0);
-            sum1 = a1.fma(b1, sum1);
         }
-        sum0 = sum0.add(sum1);
+        sum0 = a0.lanewise(VectorOperators.FMA, b0, sum0);
+        sum1 = a1.lanewise(VectorOperators.FMA, b1, sum1);
+        sum0 = sum0.lanewise(VectorOperators.ADD, sum1);
 
         // Process the remaining few vectors
         while (length >= vectorLength) {
             length -= vectorLength;
-            FloatVector a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, va, vaoffset);
-            FloatVector b = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vb, vboffset);
+            FloatVector a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(va), vaoffset);
+            FloatVector b = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vb), vboffset);
             vaoffset += vectorLength;
             vboffset += vectorLength;
-            sum0 = a.fma(b, sum0);
+            sum0 = a.lanewise(VectorOperators.FMA, b, sum0);
         }
 
         float resVec = sum0.reduceLanes(VectorOperators.ADD);
@@ -752,11 +1436,11 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(v1.length());
         // Process the vectorized part, convert from 8 bytes to 8 ints
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v1, i);
-            var b = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v2, i);
-            vsum = a.fma(b, vsum);
-            vaMagnitude = a.fma(a, vaMagnitude);
-            vbMagnitude = b.fma(b, vbMagnitude);
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), i);
+            var b = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), i);
+            vsum = a.lanewise(VectorOperators.FMA, b, vsum);
+            vaMagnitude = a.lanewise(VectorOperators.FMA, a, vaMagnitude);
+            vbMagnitude = b.lanewise(VectorOperators.FMA, b, vbMagnitude);
         }
 
         float sum = vsum.reduceLanes(VectorOperators.ADD);
@@ -780,11 +1464,11 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         var vbMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
         int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v1, v1offset + i);
-            var b = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v2, v2offset + i);
-            vsum = a.fma(b, vsum);
-            vaMagnitude = a.fma(a, vaMagnitude);
-            vbMagnitude = b.fma(b, vbMagnitude);
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset + i);
+            var b = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset + i);
+            vsum = a.lanewise(VectorOperators.FMA, b, vsum);
+            vaMagnitude = a.lanewise(VectorOperators.FMA, a, vaMagnitude);
+            vbMagnitude = b.lanewise(VectorOperators.FMA, b, vbMagnitude);
         }
 
         float sum = vsum.reduceLanes(VectorOperators.ADD);
@@ -800,32 +1484,164 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         return (float) (sum / Math.sqrt(aMagnitude * bMagnitude));
     }
 
-    float squareDistance64(VectorFloat<?> v1, int offset1, VectorFloat<?> v2, int offset2) {
-        var a = fromVectorFloat(FloatVector.SPECIES_64, v1, offset1);
-        var b = fromVectorFloat(FloatVector.SPECIES_64, v2, offset2);
-        var diff = a.sub(b);
-        return diff.mul(diff).reduceLanes(VectorOperators.ADD);
+    // Bulk kernels: one query against four targets per pass. A random target is usually not in cache, and the four
+    // independent load streams keep more of them in flight than four sequential calls do. Each target accumulates
+    // exactly as in the single-pair method it stands for, so the results are the same; lengths that method handles
+    // on a different path are scored one pair at a time.
+
+    @Override
+    public void cosine(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+        int i = 0;
+        for (; i + 4 <= count; i += 4) {
+            cosine4(arr(q), arr(targets[i]), arr(targets[i + 1]), arr(targets[i + 2]), arr(targets[i + 3]), q.length(), results, i);
+        }
+        for (; i < count; i++) {
+            results[i] = cosine(q, targets[i]);
+        }
     }
 
-    float squareDistance128(VectorFloat<?> v1, int offset1, VectorFloat<?> v2, int offset2) {
-        var a = fromVectorFloat(FloatVector.SPECIES_128, v1, offset1);
-        var b = fromVectorFloat(FloatVector.SPECIES_128, v2, offset2);
-        var diff = a.sub(b);
-        return diff.mul(diff).reduceLanes(VectorOperators.ADD);
+    /** Four cosine(q, t) at once, accumulated as in {@link #cosine(VectorFloat, VectorFloat)}. */
+    private static void cosine4(float[] q, float[] t0, float[] t1, float[] t2, float[] t3, int length, float[] results, int at) {
+        var qq = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        var s0 = qq; var s1 = qq; var s2 = qq; var s3 = qq;
+        var n0 = qq; var n1 = qq; var n2 = qq; var n3 = qq;
+        int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
+        for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q, i);
+            var b0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t0, i);
+            var b1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t1, i);
+            var b2 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t2, i);
+            var b3 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t3, i);
+            qq = a.lanewise(VectorOperators.FMA, a, qq);
+            s0 = a.lanewise(VectorOperators.FMA, b0, s0); n0 = b0.lanewise(VectorOperators.FMA, b0, n0);
+            s1 = a.lanewise(VectorOperators.FMA, b1, s1); n1 = b1.lanewise(VectorOperators.FMA, b1, n1);
+            s2 = a.lanewise(VectorOperators.FMA, b2, s2); n2 = b2.lanewise(VectorOperators.FMA, b2, n2);
+            s3 = a.lanewise(VectorOperators.FMA, b3, s3); n3 = b3.lanewise(VectorOperators.FMA, b3, n3);
+        }
+        float aMagnitude = qq.reduceLanes(VectorOperators.ADD);
+        float sum0 = s0.reduceLanes(VectorOperators.ADD), b0Magnitude = n0.reduceLanes(VectorOperators.ADD);
+        float sum1 = s1.reduceLanes(VectorOperators.ADD), b1Magnitude = n1.reduceLanes(VectorOperators.ADD);
+        float sum2 = s2.reduceLanes(VectorOperators.ADD), b2Magnitude = n2.reduceLanes(VectorOperators.ADD);
+        float sum3 = s3.reduceLanes(VectorOperators.ADD), b3Magnitude = n3.reduceLanes(VectorOperators.ADD);
+        for (int i = vectorizedLength; i < length; i++) {
+            float a = q[i];
+            aMagnitude += a * a;
+            sum0 += a * t0[i]; b0Magnitude += t0[i] * t0[i];
+            sum1 += a * t1[i]; b1Magnitude += t1[i] * t1[i];
+            sum2 += a * t2[i]; b2Magnitude += t2[i] * t2[i];
+            sum3 += a * t3[i]; b3Magnitude += t3[i] * t3[i];
+        }
+        results[at] = (float) (sum0 / Math.sqrt(aMagnitude * b0Magnitude));
+        results[at + 1] = (float) (sum1 / Math.sqrt(aMagnitude * b1Magnitude));
+        results[at + 2] = (float) (sum2 / Math.sqrt(aMagnitude * b2Magnitude));
+        results[at + 3] = (float) (sum3 / Math.sqrt(aMagnitude * b3Magnitude));
     }
 
-    float squareDistance256(VectorFloat<?> v1, int offset1, VectorFloat<?> v2, int offset2) {
-        var a = fromVectorFloat(FloatVector.SPECIES_256, v1, offset1);
-        var b = fromVectorFloat(FloatVector.SPECIES_256, v2, offset2);
-        var diff = a.sub(b);
-        return diff.mul(diff).reduceLanes(VectorOperators.ADD);
+    @Override
+    public void dotProduct(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+        int i = 0;
+        // shorter vectors take the other paths of dotProduct
+        if (q.length() >= 2 * FloatVector.SPECIES_PREFERRED.length()) {
+            for (; i + 4 <= count; i += 4) {
+                dotProduct4(arr(q), arr(targets[i]), arr(targets[i + 1]), arr(targets[i + 2]), arr(targets[i + 3]), q.length(), results, i);
+            }
+        }
+        for (; i < count; i++) {
+            results[i] = dotProduct(q, targets[i]);
+        }
     }
 
-    float squareDistancePreferred(VectorFloat<?> v1, int offset1, VectorFloat<?> v2, int offset2) {
-        var a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v1, offset1);
-        var b = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v2, offset2);
-        var diff = a.sub(b);
-        return diff.mul(diff).reduceLanes(VectorOperators.ADD);
+    /**
+     * Four dotProduct(q, t) at once, accumulated as in {@link #dotProductPreferred}: even vector-width chunks into one
+     * sum and odd ones into another, then a last odd chunk, the lane reduction, and the scalar tail.
+     */
+    private static void dotProduct4(float[] q, float[] t0, float[] t1, float[] t2, float[] t3, int length, float[] results, int at) {
+        int vectorLength = FloatVector.SPECIES_PREFERRED.length();
+        var e0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        var e1 = e0; var e2 = e0; var e3 = e0;
+        var o0 = e0; var o1 = e0; var o2 = e0; var o3 = e0;
+        int i = 0;
+        for (; i + 2 * vectorLength <= length; i += 2 * vectorLength) {
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q, i);
+            e0 = a.lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t0, i), e0);
+            e1 = a.lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t1, i), e1);
+            e2 = a.lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t2, i), e2);
+            e3 = a.lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t3, i), e3);
+            a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q, i + vectorLength);
+            o0 = a.lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t0, i + vectorLength), o0);
+            o1 = a.lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t1, i + vectorLength), o1);
+            o2 = a.lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t2, i + vectorLength), o2);
+            o3 = a.lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t3, i + vectorLength), o3);
+        }
+        e0 = e0.lanewise(VectorOperators.ADD, o0); e1 = e1.lanewise(VectorOperators.ADD, o1); e2 = e2.lanewise(VectorOperators.ADD, o2); e3 = e3.lanewise(VectorOperators.ADD, o3);
+        if (i + vectorLength <= length) {
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q, i);
+            e0 = a.lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t0, i), e0);
+            e1 = a.lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t1, i), e1);
+            e2 = a.lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t2, i), e2);
+            e3 = a.lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t3, i), e3);
+            i += vectorLength;
+        }
+        float tail0 = 0, tail1 = 0, tail2 = 0, tail3 = 0;
+        for (; i < length; i++) {
+            float a = q[i];
+            tail0 += a * t0[i];
+            tail1 += a * t1[i];
+            tail2 += a * t2[i];
+            tail3 += a * t3[i];
+        }
+        results[at] = e0.reduceLanes(VectorOperators.ADD) + tail0;
+        results[at + 1] = e1.reduceLanes(VectorOperators.ADD) + tail1;
+        results[at + 2] = e2.reduceLanes(VectorOperators.ADD) + tail2;
+        results[at + 3] = e3.reduceLanes(VectorOperators.ADD) + tail3;
+    }
+
+    @Override
+    public void squareDistance(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+        int i = 0;
+        // shorter vectors, and those exactly one vector wide, take the other paths of squareDistance
+        if (q.length() > FloatVector.SPECIES_PREFERRED.length()) {
+            for (; i + 4 <= count; i += 4) {
+                squareDistance4(arr(q), arr(targets[i]), arr(targets[i + 1]), arr(targets[i + 2]), arr(targets[i + 3]), q.length(), results, i);
+            }
+        }
+        for (; i < count; i++) {
+            results[i] = squareDistance(q, targets[i]);
+        }
+    }
+
+    /** Four squareDistance(q, t) at once, accumulated as in {@link #squareDistance(VectorFloat, int, VectorFloat, int, int)}. */
+    private static void squareDistance4(float[] q, float[] t0, float[] t1, float[] t2, float[] t3, int length, float[] results, int at) {
+        var s0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        var s1 = s0; var s2 = s0; var s3 = s0;
+        int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
+        int i = 0;
+        for (; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q, i);
+            var d0 = a.lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t0, i));
+            var d1 = a.lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t1, i));
+            var d2 = a.lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t2, i));
+            var d3 = a.lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t3, i));
+            s0 = d0.lanewise(VectorOperators.FMA, d0, s0);
+            s1 = d1.lanewise(VectorOperators.FMA, d1, s1);
+            s2 = d2.lanewise(VectorOperators.FMA, d2, s2);
+            s3 = d3.lanewise(VectorOperators.FMA, d3, s3);
+        }
+        float r0 = s0.reduceLanes(VectorOperators.ADD);
+        float r1 = s1.reduceLanes(VectorOperators.ADD);
+        float r2 = s2.reduceLanes(VectorOperators.ADD);
+        float r3 = s3.reduceLanes(VectorOperators.ADD);
+        for (; i < length; i++) {
+            float a = q[i];
+            var d0 = a - t0[i]; r0 += d0 * d0;
+            var d1 = a - t1[i]; r1 += d1 * d1;
+            var d2 = a - t2[i]; r2 += d2 * d2;
+            var d3 = a - t3[i]; r3 += d3 * d3;
+        }
+        results[at] = r0;
+        results[at + 1] = r1;
+        results[at + 2] = r2;
+        results[at + 3] = r3;
     }
 
     @Override
@@ -839,10 +1655,9 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             VectorUtilSupport.super.dotProductMulti(vector, queries, count, out);
             return;
         }
-        final VectorSpecies<Float> FS = FloatVector.SPECIES_PREFERRED;
         final float[] v = ((FloatArray) vector).array();
         final int dim = vector.length();
-        final int bound = FS.loopBound(dim);
+        final int bound = FloatVector.SPECIES_PREFERRED.loopBound(dim);
         int i = 0;
         // eight queries per pass: one vector chunk load feeds eight FMAs into eight accumulators
         for (; i + 8 <= count; i += 8) {
@@ -853,18 +1668,18 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             final float[] q2 = ((FloatArray) queries[i + 2]).array(), q3 = ((FloatArray) queries[i + 3]).array();
             final float[] q4 = ((FloatArray) queries[i + 4]).array(), q5 = ((FloatArray) queries[i + 5]).array();
             final float[] q6 = ((FloatArray) queries[i + 6]).array(), q7 = ((FloatArray) queries[i + 7]).array();
-            FloatVector a0 = FloatVector.zero(FS), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+            FloatVector a0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
             int k = 0;
-            for (; k < bound; k += FS.length()) {
-                FloatVector vv = FloatVector.fromArray(FS, v, k);
-                a0 = FloatVector.fromArray(FS, q0, k).fma(vv, a0);
-                a1 = FloatVector.fromArray(FS, q1, k).fma(vv, a1);
-                a2 = FloatVector.fromArray(FS, q2, k).fma(vv, a2);
-                a3 = FloatVector.fromArray(FS, q3, k).fma(vv, a3);
-                a4 = FloatVector.fromArray(FS, q4, k).fma(vv, a4);
-                a5 = FloatVector.fromArray(FS, q5, k).fma(vv, a5);
-                a6 = FloatVector.fromArray(FS, q6, k).fma(vv, a6);
-                a7 = FloatVector.fromArray(FS, q7, k).fma(vv, a7);
+            for (; k < bound; k += FloatVector.SPECIES_PREFERRED.length()) {
+                FloatVector vv = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, v, k);
+                a0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q0, k).lanewise(VectorOperators.FMA, vv, a0);
+                a1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q1, k).lanewise(VectorOperators.FMA, vv, a1);
+                a2 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q2, k).lanewise(VectorOperators.FMA, vv, a2);
+                a3 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q3, k).lanewise(VectorOperators.FMA, vv, a3);
+                a4 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q4, k).lanewise(VectorOperators.FMA, vv, a4);
+                a5 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q5, k).lanewise(VectorOperators.FMA, vv, a5);
+                a6 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q6, k).lanewise(VectorOperators.FMA, vv, a6);
+                a7 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q7, k).lanewise(VectorOperators.FMA, vv, a7);
             }
             float s0 = a0.reduceLanes(VectorOperators.ADD), s1 = a1.reduceLanes(VectorOperators.ADD);
             float s2 = a2.reduceLanes(VectorOperators.ADD), s3 = a3.reduceLanes(VectorOperators.ADD);
@@ -883,140 +1698,509 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         }
     }
 
+    /**
+     * Every length's path is written out in this one method: too large to inline, so always compiled on its own. As
+     * separate small methods inlined deep in a caller, the vector operations were sometimes left as calls that put
+     * vectors on the heap. The arithmetic is unchanged.
+     */
     @Override
     public float squareDistance(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, final int length)
     {
         //Common case first
-        if (length >= FloatVector.SPECIES_PREFERRED.length())
-            return squareDistancePreferred(v1, v1offset, v2, v2offset, length);
+        if (length >= FloatVector.SPECIES_PREFERRED.length()) {
+            if (length == FloatVector.SPECIES_PREFERRED.length())
+                {
+                var diff = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset)
+                        .lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset));
+                return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+            }
 
-        if (length < FloatVector.SPECIES_128.length())
-            return squareDistance64(v1, v1offset, v2, v2offset, length);
-        else if (length < FloatVector.SPECIES_256.length())
-            return squareDistance128(v1, v1offset, v2, v2offset, length);
-        else
-            return squareDistance256(v1, v1offset, v2, v2offset, length);
+            final int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
+                FloatVector a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset + i);
+                FloatVector b = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset + i);
+                var diff = a.lanewise(VectorOperators.SUB, b);
+                sum = diff.lanewise(VectorOperators.FMA, diff, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i) {
+                var diff = v1.get(v1offset + i) - v2.get(v2offset + i);
+                res += diff * diff;
+            }
+
+            return res;
+        }
+
+        if (length < FloatVector.SPECIES_128.length()) {
+            if (length == FloatVector.SPECIES_64.length())
+                {
+                var diff = FloatVector.fromArray(FloatVector.SPECIES_64, arr(v1), v1offset)
+                        .lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, arr(v2), v2offset));
+                return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+            }
+
+            final int vectorizedLength = FloatVector.SPECIES_64.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_64);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_64.length()) {
+                FloatVector a = FloatVector.fromArray(FloatVector.SPECIES_64, arr(v1), v1offset + i);
+                FloatVector b = FloatVector.fromArray(FloatVector.SPECIES_64, arr(v2), v2offset + i);
+                var diff = a.lanewise(VectorOperators.SUB, b);
+                sum = diff.lanewise(VectorOperators.FMA, diff, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i) {
+                var diff = v1.get(v1offset + i) - v2.get(v2offset + i);
+                res += diff * diff;
+            }
+
+            return res;
+        } else if (length < FloatVector.SPECIES_256.length()) {
+            if (length == FloatVector.SPECIES_128.length())
+                {
+                var diff = FloatVector.fromArray(FloatVector.SPECIES_128, arr(v1), v1offset)
+                        .lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, arr(v2), v2offset));
+                return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+            }
+
+            final int vectorizedLength = FloatVector.SPECIES_128.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_128);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_128.length()) {
+                FloatVector a = FloatVector.fromArray(FloatVector.SPECIES_128, arr(v1), v1offset + i);
+                FloatVector b = FloatVector.fromArray(FloatVector.SPECIES_128, arr(v2), v2offset + i);
+                var diff = a.lanewise(VectorOperators.SUB, b);
+                sum = diff.lanewise(VectorOperators.FMA, diff, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i) {
+                var diff = v1.get(v1offset + i) - v2.get(v2offset + i);
+                res += diff * diff;
+            }
+
+            return res;
+        } else {
+            if (length == FloatVector.SPECIES_256.length())
+                {
+                var diff = FloatVector.fromArray(FloatVector.SPECIES_256, arr(v1), v1offset)
+                        .lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, arr(v2), v2offset));
+                return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+            }
+
+            final int vectorizedLength = FloatVector.SPECIES_256.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_256.length()) {
+                FloatVector a = FloatVector.fromArray(FloatVector.SPECIES_256, arr(v1), v1offset + i);
+                FloatVector b = FloatVector.fromArray(FloatVector.SPECIES_256, arr(v2), v2offset + i);
+                var diff = a.lanewise(VectorOperators.SUB, b);
+                sum = diff.lanewise(VectorOperators.FMA, diff, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i) {
+                var diff = v1.get(v1offset + i) - v2.get(v2offset + i);
+                res += diff * diff;
+            }
+
+            return res;
+        }
     }
 
-    float squareDistance64(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, int length) {
-        if (length == FloatVector.SPECIES_64.length())
-            return squareDistance64(v1, v1offset, v2, v2offset);
-
-        final int vectorizedLength = FloatVector.SPECIES_64.loopBound(length);
-        FloatVector sum = FloatVector.zero(FloatVector.SPECIES_64);
-
-        int i = 0;
-        // Process the vectorized part
-        for (; i < vectorizedLength; i += FloatVector.SPECIES_64.length()) {
-            FloatVector a = fromVectorFloat(FloatVector.SPECIES_64, v1, v1offset + i);
-            FloatVector b = fromVectorFloat(FloatVector.SPECIES_64, v2, v2offset + i);
-            var diff = a.sub(b);
-            sum = diff.fma(diff, sum);
+    /**
+     * Runs the whole scan in this one method so C2 compiles it on its own. Compiled inside a large caller, the
+     * per-centroid loop sometimes failed to intrinsify the small-vector subtraction on JDK 22 and allocated on every
+     * distance, making PQ encoding and training up to 15x slower. Keep this method above C2's inline limit
+     * (FreqInlineSize, 325 bytecodes) and each branch's species constant: a shared helper would be inlined back
+     * into the callers. Ties keep the first centroid.
+     */
+    @Override
+    public int tryClosestCentroid(VectorFloat<?> point, int pointOffset,
+                                  VectorFloat<?> centroids, int centroidCount, int dimension) {
+        if (centroidCount <= 0) {
+            throw new IllegalArgumentException("centroidCount must be positive");
         }
-
-        float res = sum.reduceLanes(VectorOperators.ADD);
-
-        // Process the tail
-        for (; i < length; ++i) {
-            var diff = v1.get(v1offset + i) - v2.get(v2offset + i);
-            res += diff * diff;
+        Objects.checkFromIndexSize(pointOffset, dimension, point.length());
+        if ((long) centroidCount * dimension > centroids.length()) {
+            throw new IndexOutOfBoundsException("centroids do not contain centroidCount vectors");
         }
-
-        return res;
+        int preferred = FloatVector.SPECIES_PREFERRED.length();
+        int nearest = 0;
+        float min = Float.MAX_VALUE;
+        if (dimension == FloatVector.SPECIES_128.length() && dimension < preferred) {
+            var x = FloatVector.fromArray(FloatVector.SPECIES_128, arr(point), pointOffset);
+            for (int i = 0, at = 0; i < centroidCount; i++, at += dimension) {
+                var diff = x.lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, arr(centroids), at));
+                float d = diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+                if (d < min) {
+                    min = d;
+                    nearest = i;
+                }
+            }
+        } else if (dimension == FloatVector.SPECIES_256.length() && dimension < preferred) {
+            var x = FloatVector.fromArray(FloatVector.SPECIES_256, arr(point), pointOffset);
+            for (int i = 0, at = 0; i < centroidCount; i++, at += dimension) {
+                var diff = x.lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, arr(centroids), at));
+                float d = diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+                if (d < min) {
+                    min = d;
+                    nearest = i;
+                }
+            }
+        } else if (dimension == FloatVector.SPECIES_64.length() && dimension < preferred) {
+            var x = FloatVector.fromArray(FloatVector.SPECIES_64, arr(point), pointOffset);
+            for (int i = 0, at = 0; i < centroidCount; i++, at += dimension) {
+                var diff = x.lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, arr(centroids), at));
+                float d = diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+                if (d < min) {
+                    min = d;
+                    nearest = i;
+                }
+            }
+        } else {
+            for (int i = 0, at = 0; i < centroidCount; i++, at += dimension) {
+                float d = squareDistance(point, pointOffset, centroids, at, dimension);
+                if (d < min) {
+                    min = d;
+                    nearest = i;
+                }
+            }
+        }
+        return nearest;
     }
 
-    float squareDistance128(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, int length) {
-        if (length == FloatVector.SPECIES_128.length())
-            return squareDistance128(v1, v1offset, v2, v2offset);
-
-        final int vectorizedLength = FloatVector.SPECIES_128.loopBound(length);
-        FloatVector sum = FloatVector.zero(FloatVector.SPECIES_128);
-
-        int i = 0;
-        // Process the vectorized part
-        for (; i < vectorizedLength; i += FloatVector.SPECIES_128.length()) {
-            FloatVector a = fromVectorFloat(FloatVector.SPECIES_128, v1, v1offset + i);
-            FloatVector b = fromVectorFloat(FloatVector.SPECIES_128, v2, v2offset + i);
-            var diff = a.sub(b);
-            sum = diff.fma(diff, sum);
+    /**
+     * The k-means++ counterpart of {@link #tryClosestCentroid}, written the same way for the same reason: left in
+     * its caller, the per-point loop made PQ training about 3x slower in some JDK 22 JVMs.
+     */
+    @Override
+    public boolean tryUpdateKMeansDistances(VectorFloat<?>[] points, VectorFloat<?> centroid,
+                                            VectorFloat<?> minima, VectorFloat<?> scratch) {
+        int count = points.length;
+        if (minima.length() != count || scratch.length() != count) {
+            throw new IllegalArgumentException("Distance vector lengths");
         }
-
-        float res = sum.reduceLanes(VectorOperators.ADD);
-
-        // Process the tail
-        for (; i < length; ++i) {
-            var diff = v1.get(v1offset + i) - v2.get(v2offset + i);
-            res += diff * diff;
+        int dimension = centroid.length();
+        int preferred = FloatVector.SPECIES_PREFERRED.length();
+        if (dimension == FloatVector.SPECIES_128.length() && dimension < preferred) {
+            var c = FloatVector.fromArray(FloatVector.SPECIES_128, arr(centroid), 0);
+            for (int i = 0; i < count; i++) {
+                var point = points[i];
+                if (point.length() != dimension) {
+                    throw new IllegalArgumentException("Point dimensions differ from centroid");
+                }
+                var diff = FloatVector.fromArray(FloatVector.SPECIES_128, arr(point), 0).lanewise(VectorOperators.SUB, c);
+                scratch.set(i, diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD));
+            }
+        } else if (dimension == FloatVector.SPECIES_256.length() && dimension < preferred) {
+            var c = FloatVector.fromArray(FloatVector.SPECIES_256, arr(centroid), 0);
+            for (int i = 0; i < count; i++) {
+                var point = points[i];
+                if (point.length() != dimension) {
+                    throw new IllegalArgumentException("Point dimensions differ from centroid");
+                }
+                var diff = FloatVector.fromArray(FloatVector.SPECIES_256, arr(point), 0).lanewise(VectorOperators.SUB, c);
+                scratch.set(i, diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD));
+            }
+        } else if (dimension == FloatVector.SPECIES_64.length() && dimension < preferred) {
+            var c = FloatVector.fromArray(FloatVector.SPECIES_64, arr(centroid), 0);
+            for (int i = 0; i < count; i++) {
+                var point = points[i];
+                if (point.length() != dimension) {
+                    throw new IllegalArgumentException("Point dimensions differ from centroid");
+                }
+                var diff = FloatVector.fromArray(FloatVector.SPECIES_64, arr(point), 0).lanewise(VectorOperators.SUB, c);
+                scratch.set(i, diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD));
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                var point = points[i];
+                if (point.length() != dimension) {
+                    throw new IllegalArgumentException("Point dimensions differ from centroid");
+                }
+                scratch.set(i, squareDistance(point, 0, centroid, 0, dimension));
+            }
         }
-
-        return res;
+        minInPlace(minima, scratch);
+        return true;
     }
 
+    // k-means over a block of points stored one dimension per row: each lane holds one point, so the subspace width
+    // is only a loop count and every width runs the same code.
+    private static final VectorSpecies<Float> KMEANS_FLOATS = FloatVector.SPECIES_PREFERRED;
 
-    float squareDistance256(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, int length) {
-        if (length == FloatVector.SPECIES_256.length())
-            return squareDistance256(v1, v1offset, v2, v2offset);
-
-        final int vectorizedLength = FloatVector.SPECIES_256.loopBound(length);
-        FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
-
-        int i = 0;
-        // Process the vectorized part
-        for (; i < vectorizedLength; i += FloatVector.SPECIES_256.length()) {
-            FloatVector a = fromVectorFloat(FloatVector.SPECIES_256, v1, v1offset + i);
-            FloatVector b = fromVectorFloat(FloatVector.SPECIES_256, v2, v2offset + i);
-            var diff = a.sub(b);
-            sum = diff.fma(diff, sum);
+    @Override
+    public boolean tryClosestCentroids(VectorFloat<?> block, int count, int dimension,
+                                       VectorFloat<?> centroids, int centroidCount, int[] nearest) {
+        if (!usableKMeansArrays(block, count, dimension, centroids, centroidCount, nearest)) {
+            return false;
         }
-
-        float res = sum.reduceLanes(VectorOperators.ADD);
-
-        // Process the tail
-        for (; i < length; ++i) {
-            var diff = v1.get(v1offset + i) - v2.get(v2offset + i);
-            res += diff * diff;
-        }
-
-        return res;
+        closestCentroids(((FloatArray) block).array(), count, dimension, ((FloatArray) centroids).array(), centroidCount,
+                         null, null, 0, nearest);
+        return true;
     }
 
-    float squareDistancePreferred(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, int length) {
+    @Override
+    public boolean tryClosestCentroidsAnisotropic(VectorFloat<?> block, int count, int dimension, VectorFloat<?> pointNormsSquared,
+                                                  VectorFloat<?> centroids, VectorFloat<?> centroidNormsSquared,
+                                                  int centroidCount, float parallelCostMultiplier, int[] nearest) {
+        boolean usable = usableKMeansArrays(block, count, dimension, centroids, centroidCount, nearest);
+        Objects.checkFromIndexSize(0, count, pointNormsSquared.length());
+        Objects.checkFromIndexSize(0, centroidCount, centroidNormsSquared.length());
+        if (!usable || !(pointNormsSquared instanceof FloatArray) || !(centroidNormsSquared instanceof FloatArray)) {
+            return false;
+        }
+        closestCentroids(((FloatArray) block).array(), count, dimension, ((FloatArray) centroids).array(), centroidCount,
+                         ((FloatArray) pointNormsSquared).array(), ((FloatArray) centroidNormsSquared).array(),
+                         parallelCostMultiplier, nearest);
+        return true;
+    }
 
-        if (length == FloatVector.SPECIES_PREFERRED.length())
-            return squareDistancePreferred(v1, v1offset, v2, v2offset);
+    /** Checks a nearest-centroid request; returns whether its vectors are arrays this provider can scan. */
+    private static boolean usableKMeansArrays(VectorFloat<?> block, int count, int dimension, VectorFloat<?> centroids,
+                                              int centroidCount, int[] nearest) {
+        checkKMeansBlock(block, count, dimension);
+        if (centroidCount <= 0) {
+            throw new IllegalArgumentException("centroidCount must be positive");
+        }
+        if ((long) centroidCount * dimension > centroids.length()) {
+            throw new IndexOutOfBoundsException("centroids do not contain centroidCount vectors");
+        }
+        Objects.checkFromIndexSize(0, count, nearest.length);
+        // centroid indexes are carried as floats, exact up to 2^24
+        return centroidCount <= 1 << 24 && block instanceof FloatArray && centroids instanceof FloatArray;
+    }
 
-        final int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
-        FloatVector sum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+    @Override
+    public float tryUpdateMinima(VectorFloat<?> block, int count, int dimension,
+                                 VectorFloat<?> centroids, int centroidOffset, VectorFloat<?> minima, int minimaOffset) {
+        checkKMeansBlock(block, count, dimension);
+        Objects.checkFromIndexSize(centroidOffset, dimension, centroids.length());
+        Objects.checkFromIndexSize(minimaOffset, count, minima.length());
+        if (!(block instanceof FloatArray) || !(centroids instanceof FloatArray) || !(minima instanceof FloatArray)) {
+            return -1;
+        }
+        return updateMinima(((FloatArray) block).array(), count, dimension, ((FloatArray) centroids).array(), centroidOffset,
+                            ((FloatArray) minima).array(), minimaOffset);
+    }
 
+    private static void checkKMeansBlock(VectorFloat<?> block, int count, int dimension) {
+        if (count < 0 || dimension < 0 || (long) count * dimension > block.length()) {
+            throw new IndexOutOfBoundsException("block does not hold count points of the given dimension");
+        }
+    }
+
+    /**
+     * The nearest centroid (row-major, c[i * w + j]) to each point of the block (p[j * n + i]), scanning centroids in
+     * order with a strict comparison so ties keep the first. With cn null the distance is the squared distance;
+     * otherwise it is the anisotropic loss ({@link #anisotropicLoss}) with point and centroid squared norms xn and cn.
+     * The vector work runs one group of points per call, so the JIT profiles and compiles it from whole calls. As one
+     * long call per block, it was compiled mid-call with loop exits and the tail unseen, and each later trap sent every
+     * thread back to unintrinsified vector code for whole blocks. A trap here only reruns this scalar loop.
+     */
+    private static void closestCentroids(float[] p, int n, int w, float[] c, int k, float[] xn, float[] cn, float pcm,
+                                         int[] nearest) {
+        // groups of 4 lanes for squared distances, 2 for the anisotropic loss (see closestCentroidsAnisotropicGroup)
+        int step = (cn == null ? 4 : 2) * KMEANS_FLOATS.length();
+        float[] indexes = new float[step];
         int i = 0;
-        // Process the vectorized part
-        for (; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            FloatVector a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v1, v1offset + i);
-            FloatVector b = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v2, v2offset + i);
-            var diff = a.sub(b);
-            sum = diff.fma(diff, sum);
+        for (; i + step <= n; i += step) {
+            if (cn == null) {
+                closestCentroidsGroup(p, n, w, c, k, i, indexes, nearest);
+            } else {
+                closestCentroidsAnisotropicGroup(p, n, w, c, k, xn, cn, pcm, i, indexes, nearest);
+            }
         }
-
-        float res = sum.reduceLanes(VectorOperators.ADD);
-
-        // Process the tail
-        for (; i < length; ++i) {
-            var diff = v1.get(v1offset + i) - v2.get(v2offset + i);
-            res += diff * diff;
+        for (; i < n; i++) {
+            float best = Float.POSITIVE_INFINITY;
+            int index = 0;
+            for (int centroid = 0, at = 0; centroid < k; centroid++, at += w) {
+                float sum = 0;
+                for (int j = 0, row = i; j < w; j++, row += n) {
+                    if (cn == null) {
+                        float d = p[row] - c[at + j];
+                        sum = Math.fma(d, d, sum);
+                    } else {
+                        sum = Math.fma(p[row], c[at + j], sum);
+                    }
+                }
+                float distance = cn == null ? sum : anisotropicLoss(sum, xn[i], cn[centroid], pcm);
+                if (distance < best) {
+                    best = distance;
+                    index = centroid;
+                }
+            }
+            nearest[i] = index;
         }
+    }
 
-        return res;
+    /**
+     * The anisotropic loss of a unit-length point x for a centroid c, from c.x and the squared norms: the parallel
+     * error (c.x - |x|^2)^2 weighted by pcm, plus the rest of the squared residual |c|^2 - 2 c.x + |x|^2. The vector
+     * kernel computes the same operations in the same order, so both give the same floats.
+     */
+    private static float anisotropicLoss(float dot, float xn, float cn, float pcm) {
+        float parallel = dot - xn;
+        float residual = cn - 2 * dot + xn;
+        float parallelError = parallel * parallel;
+        return pcm * parallelError + (residual - parallelError);
+    }
+
+    /**
+     * Nearest centroids for points [i, i + 4 * lanes) of the block, into nearest. Four groups of lanes keep four
+     * independent dependency chains in flight. The best index is kept as a float (exact below 2^24 centroids) and
+     * blended with the distance comparison's own mask: an int index needs that mask cast to int lanes, which C2 left
+     * boxed. indexes is scratch of 4 * lanes floats. Loop-carried and stored vectors are cast to the exact class,
+     * as elsewhere in this class: typed only from the shared Vector API profiles, which other species pollute, they
+     * ran allocating fallback code in some JVMs.
+     */
+    private static void closestCentroidsGroup(float[] p, int n, int w, float[] c, int k, int i, float[] indexes,
+                                              int[] nearest) {
+        int lanes = KMEANS_FLOATS.length();
+        FloatVector best0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.broadcast(KMEANS_FLOATS, Float.POSITIVE_INFINITY)), best1 = best0, best2 = best0,
+                best3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best0);
+        FloatVector index0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), index1 = index0, index2 = index0, index3 = index0;
+        for (int centroid = 0, at = 0; centroid < k; centroid++, at += w) {
+            FloatVector sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), sum1 = sum0, sum2 = sum0, sum3 = sum0;
+            for (int j = 0, row = i; j < w; j++, row += n) {
+                float cj = c[at + j];
+                FloatVector d0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).lanewise(VectorOperators.SUB, cj);
+                FloatVector d1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).lanewise(VectorOperators.SUB, cj);
+                FloatVector d2 = FloatVector.fromArray(KMEANS_FLOATS, p, row + 2 * lanes).lanewise(VectorOperators.SUB, cj);
+                FloatVector d3 = FloatVector.fromArray(KMEANS_FLOATS, p, row + 3 * lanes).lanewise(VectorOperators.SUB, cj);
+                sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d0.lanewise(VectorOperators.FMA, d0, sum0));
+                sum1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d1.lanewise(VectorOperators.FMA, d1, sum1));
+                sum2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d2.lanewise(VectorOperators.FMA, d2, sum2));
+                sum3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d3.lanewise(VectorOperators.FMA, d3, sum3));
+            }
+            VectorMask<Float> closer0 = sum0.compare(VectorOperators.LT, best0), closer1 = sum1.compare(VectorOperators.LT, best1), closer2 = sum2.compare(VectorOperators.LT, best2),
+                    closer3 = sum3.compare(VectorOperators.LT, best3);
+            best0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best0.blend(sum0, closer0));
+            best1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best1.blend(sum1, closer1));
+            best2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best2.blend(sum2, closer2));
+            best3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best3.blend(sum3, closer3));
+            FloatVector id = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.broadcast(KMEANS_FLOATS, (float) centroid));
+            index0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index0.blend(id, closer0));
+            index1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index1.blend(id, closer1));
+            index2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index2.blend(id, closer2));
+            index3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index3.blend(id, closer3));
+        }
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index0)).intoArray(indexes, 0);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index1)).intoArray(indexes, lanes);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index2)).intoArray(indexes, 2 * lanes);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index3)).intoArray(indexes, 3 * lanes);
+        for (int t = 0; t < 4 * lanes; t++) {
+            nearest[i + t] = (int) indexes[t];
+        }
+    }
+
+    /**
+     * As {@link #closestCentroidsGroup}, for points [i, i + 2 * lanes) and the anisotropic loss: each lane accumulates
+     * c.x for its point, then applies {@link #anisotropicLoss} with the point's squared norm xn[i + lane] and the
+     * centroid's cn[centroid]. Loop-carried and stored vectors are cast to the exact class, as in closestCentroidsGroup.
+     */
+    private static void closestCentroidsAnisotropicGroup(float[] p, int n, int w, float[] c, int k, float[] xn, float[] cn,
+                                                         float pcm, int i, float[] indexes, int[] nearest) {
+        int lanes = KMEANS_FLOATS.length();
+        FloatVector norm0 = FloatVector.fromArray(KMEANS_FLOATS, xn, i);
+        FloatVector norm1 = FloatVector.fromArray(KMEANS_FLOATS, xn, i + lanes);
+        FloatVector best0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.broadcast(KMEANS_FLOATS, Float.POSITIVE_INFINITY)), best1 = best0;
+        FloatVector index0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), index1 = index0;
+        for (int centroid = 0, at = 0; centroid < k; centroid++, at += w) {
+            FloatVector dot0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), dot1 = dot0;
+            for (int j = 0, row = i; j < w; j++, row += n) {
+                FloatVector cj = FloatVector.broadcast(KMEANS_FLOATS, c[at + j]);
+                dot0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(KMEANS_FLOATS, p, row).lanewise(VectorOperators.FMA, cj, dot0));
+                dot1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).lanewise(VectorOperators.FMA, cj, dot1));
+            }
+            float cNorm = cn[centroid];
+            FloatVector parallel0 = dot0.lanewise(VectorOperators.SUB, norm0), parallel1 = dot1.lanewise(VectorOperators.SUB, norm1);
+            FloatVector parallelError0 = parallel0.lanewise(VectorOperators.MUL, parallel0), parallelError1 = parallel1.lanewise(VectorOperators.MUL, parallel1);
+            FloatVector loss0 = parallelError0.lanewise(VectorOperators.MUL, pcm).lanewise(VectorOperators.ADD, dot0.lanewise(VectorOperators.MUL, -2f).lanewise(VectorOperators.ADD, cNorm).lanewise(VectorOperators.ADD, norm0).lanewise(VectorOperators.SUB, parallelError0));
+            FloatVector loss1 = parallelError1.lanewise(VectorOperators.MUL, pcm).lanewise(VectorOperators.ADD, dot1.lanewise(VectorOperators.MUL, -2f).lanewise(VectorOperators.ADD, cNorm).lanewise(VectorOperators.ADD, norm1).lanewise(VectorOperators.SUB, parallelError1));
+            VectorMask<Float> closer0 = loss0.compare(VectorOperators.LT, best0), closer1 = loss1.compare(VectorOperators.LT, best1);
+            best0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best0.blend(loss0, closer0));
+            best1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best1.blend(loss1, closer1));
+            FloatVector id = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.broadcast(KMEANS_FLOATS, (float) centroid));
+            index0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index0.blend(id, closer0));
+            index1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index1.blend(id, closer1));
+        }
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index0)).intoArray(indexes, 0);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index1)).intoArray(indexes, lanes);
+        for (int t = 0; t < 2 * lanes; t++) {
+            nearest[i + t] = (int) indexes[t];
+        }
+    }
+
+    /**
+     * Lowers minima[mo + i] to the squared distance from point i of the block (p[j * n + i]) to the centroid at
+     * c[co], and returns the sum of the block's updated minima. Two groups of points per step, with loop-carried and
+     * stored vectors cast to the exact class, as above.
+     */
+    private static float updateMinima(float[] p, int n, int w, float[] c, int co, float[] minima, int mo) {
+        int lanes = KMEANS_FLOATS.length();
+        FloatVector total0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), total1 = total0;
+        int i = 0;
+        for (; i + 2 * lanes <= n; i += 2 * lanes) {
+            FloatVector sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), sum1 = sum0;
+            for (int j = 0, row = i; j < w; j++, row += n) {
+                float cj = c[co + j];
+                FloatVector d0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).lanewise(VectorOperators.SUB, cj);
+                FloatVector d1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).lanewise(VectorOperators.SUB, cj);
+                sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d0.lanewise(VectorOperators.FMA, d0, sum0));
+                sum1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d1.lanewise(VectorOperators.FMA, d1, sum1));
+            }
+            FloatVector min0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(KMEANS_FLOATS, minima, mo + i).lanewise(VectorOperators.MIN, sum0));
+            FloatVector min1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(KMEANS_FLOATS, minima, mo + i + lanes).lanewise(VectorOperators.MIN, sum1));
+            min0.intoArray(minima, mo + i);
+            min1.intoArray(minima, mo + i + lanes);
+            total0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(total0.lanewise(VectorOperators.ADD, min0));
+            total1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(total1.lanewise(VectorOperators.ADD, min1));
+        }
+        float total = total0.lanewise(VectorOperators.ADD, total1).reduceLanes(VectorOperators.ADD);
+        for (; i < n; i++) {
+            float sum = 0;
+            for (int j = 0, row = i; j < w; j++, row += n) {
+                float d = p[row] - c[co + j];
+                sum = Math.fma(d, d, sum);
+            }
+            float min = Math.min(minima[mo + i], sum);
+            minima[mo + i] = min;
+            total += min;
+        }
+        return total;
     }
 
     void addInPlace64(VectorFloat<?> v1, VectorFloat<?> v2) {
-        var a = fromVectorFloat(FloatVector.SPECIES_64, v1, 0);
-        var b = fromVectorFloat(FloatVector.SPECIES_64, v2, 0);
-        intoVectorFloat(a.add(b), v1, 0);
+        var a = FloatVector.fromArray(FloatVector.SPECIES_64, arr(v1), 0);
+        var b = FloatVector.fromArray(FloatVector.SPECIES_64, arr(v2), 0);
+        a.lanewise(VectorOperators.ADD, b).intoArray(arr(v1), 0);
     }
 
     void addInPlace64(VectorFloat<?> v1, float value) {
-        var a = fromVectorFloat(FloatVector.SPECIES_64, v1, 0);
-        intoVectorFloat(a.add(value), v1, 0);
+        var a = FloatVector.fromArray(FloatVector.SPECIES_64, arr(v1), 0);
+        a.lanewise(VectorOperators.ADD, value).intoArray(arr(v1), 0);
     }
 
     @Override
@@ -1034,9 +2218,9 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
         // Process the vectorized part
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v1, i);
-            var b = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v2, i);
-            intoVectorFloat(a.add(b), v1, i);
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), i);
+            var b = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), i);
+            a.lanewise(VectorOperators.ADD, b).intoArray(arr(v1), i);
         }
 
         // Process the tail
@@ -1056,8 +2240,8 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
         // Process the vectorized part
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v1, i);
-            intoVectorFloat(a.add(value), v1, i);
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), i);
+            a.lanewise(VectorOperators.ADD, value).intoArray(arr(v1), i);
         }
 
         // Process the tail
@@ -1076,9 +2260,9 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
         // Process the vectorized part
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v1, i);
-            var b = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v2, i);
-            intoVectorFloat(a.sub(b), v1, i);
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), i);
+            var b = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), i);
+            a.lanewise(VectorOperators.SUB, b).intoArray(arr(v1), i);
         }
 
         // Process the tail
@@ -1093,8 +2277,8 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
         // Process the vectorized part
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vector, i);
-            intoVectorFloat(a.sub(value), vector, i);
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i);
+            a.lanewise(VectorOperators.SUB, value).intoArray(arr(vector), i);
         }
 
         // Process the tail
@@ -1120,10 +2304,10 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
         // Process the vectorized part
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var lhs = fromVectorFloat(FloatVector.SPECIES_PREFERRED, a, aOffset + i);
-            var rhs = fromVectorFloat(FloatVector.SPECIES_PREFERRED, b, bOffset + i);
-            var subResult = lhs.sub(rhs);
-            intoVectorFloat(subResult, res, i);
+            var lhs = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(a), aOffset + i);
+            var rhs = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(b), bOffset + i);
+            var subResult = lhs.lanewise(VectorOperators.SUB, rhs);
+            subResult.intoArray(arr(res), i);
         }
 
         // Process the tail
@@ -1140,9 +2324,9 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
         // Process the vectorized part
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var lhs = fromVectorFloat(FloatVector.SPECIES_PREFERRED, a, aOffset + i);
-            var subResult = lhs.sub(value);
-            intoVectorFloat(subResult, res, i);
+            var lhs = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(a), aOffset + i);
+            var subResult = lhs.lanewise(VectorOperators.SUB, value);
+            subResult.intoArray(arr(res), i);
         }
 
         // Process the tail
@@ -1163,9 +2347,9 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
         // Process the vectorized part
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v1, i);
-            var b = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v2, i);
-            intoVectorFloat(a.min(b), v1, i);
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), i);
+            var b = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), i);
+            a.lanewise(VectorOperators.MIN, b).intoArray(arr(v1), i);
         }
 
         // Process the tail
@@ -1179,82 +2363,861 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         return assembleAndSum(data, dataBase, baseOffsets, 0, baseOffsets.length());
     }
 
+    /**
+     * Search calls this for every node it scores. The register size is chosen here once and every size's loop is
+     * written out in this one method, which is then too large to inline (above C2's FreqInlineSize, 325 bytecodes)
+     * and so always compiled on its own: as separate small methods inlined deep in a scorer, the gathers were
+     * sometimes left as calls that put vectors on the heap. The loops are unchanged.
+     */
     @Override
     public float assembleAndSum(VectorFloat<?> data, int dataBase, ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength) {
-        return switch (PREFERRED_BIT_SIZE) {
-            case 512 -> assembleAndSum512(data, dataBase, baseOffsets, baseOffsetsOffset, baseOffsetsLength);
-            case 256 -> assembleAndSum256(data, dataBase, baseOffsets, baseOffsetsOffset, baseOffsetsLength);
-            case 128 -> assembleAndSum128(data, dataBase, baseOffsets, baseOffsetsOffset, baseOffsetsLength);
-            default -> throw new IllegalStateException("Unsupported vector width: " + PREFERRED_BIT_SIZE);
-        };
-    }
+        if (PREFERRED_BIT_SIZE == 512) {
+            int[] convOffsets = scratchInt512.get();
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_512);
+            int i = 0;
+            int limit = ByteVector.SPECIES_128.loopBound(baseOffsetsLength);
+            var scale = IntVector.zero(IntVector.SPECIES_512).addIndex(dataBase);
 
-    float assembleAndSum512(VectorFloat<?> data, int dataBase, ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength) {
-        int[] convOffsets = scratchInt512.get();
-        FloatVector sum = FloatVector.zero(FloatVector.SPECIES_512);
-        int i = 0;
-        int limit = ByteVector.SPECIES_128.loopBound(baseOffsetsLength);
-        var scale = IntVector.zero(IntVector.SPECIES_512).addIndex(dataBase);
+            for (; i < limit; i += ByteVector.SPECIES_128.length()) {
+                ByteVector.fromArray(ByteVector.SPECIES_128, (byte[]) baseOffsets.get(), i + baseOffsets.offset() + baseOffsetsOffset)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
+                        .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_512)
+                        .reinterpretAsInts()
+                        .add(scale)
+                        .intoArray(convOffsets, 0);
 
-        for (; i < limit; i += ByteVector.SPECIES_128.length()) {
-            fromByteSequence(ByteVector.SPECIES_128, baseOffsets, i + baseOffsets.offset() + baseOffsetsOffset)
-                    .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
-                    .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_512)
-                    .reinterpretAsInts()
-                    .add(scale)
-                    .intoArray(convOffsets, 0);
+                var offset = i * dataBase;
+                sum = sum.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_512, arr(data), offset, convOffsets, 0));
+            }
 
-            var offset = i * dataBase;
-            sum = sum.add(fromVectorFloat(FloatVector.SPECIES_512, data, offset, convOffsets, 0));
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            //Process tail
+            for (; i < baseOffsetsLength; i++)
+                res += data.get(dataBase * i + Byte.toUnsignedInt(baseOffsets.get(i + baseOffsetsOffset)));
+
+            return res;
         }
+        if (PREFERRED_BIT_SIZE == 256) {
+            int[] convOffsets = scratchInt256.get();
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
+            int i = 0;
+            int limit = ByteVector.SPECIES_64.loopBound(baseOffsetsLength);
+            var scale = IntVector.zero(IntVector.SPECIES_256).addIndex(dataBase);
 
-        float res = sum.reduceLanes(VectorOperators.ADD);
+            for (; i < limit; i += ByteVector.SPECIES_64.length()) {
 
-        //Process tail
-        for (; i < baseOffsetsLength; i++)
-            res += data.get(dataBase * i + Byte.toUnsignedInt(baseOffsets.get(i + baseOffsetsOffset)));
+                ByteVector.fromArray(ByteVector.SPECIES_64, (byte[]) baseOffsets.get(), i + baseOffsets.offset() + baseOffsetsOffset)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
+                        .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_256)
+                        .reinterpretAsInts()
+                        .add(scale)
+                        .intoArray(convOffsets, 0);
 
-        return res;
-    }
+                var offset = i * dataBase;
+                sum = sum.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_256, arr(data), offset, convOffsets, 0));
+            }
 
-    float assembleAndSum256(VectorFloat<?> data, int dataBase, ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength) {
-        int[] convOffsets = scratchInt256.get();
-        FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
-        int i = 0;
-        int limit = ByteVector.SPECIES_64.loopBound(baseOffsetsLength);
-        var scale = IntVector.zero(IntVector.SPECIES_256).addIndex(dataBase);
+            float res = sum.reduceLanes(VectorOperators.ADD);
 
-        for (; i < limit; i += ByteVector.SPECIES_64.length()) {
+            // Process tail
+            for (; i < baseOffsetsLength; i++)
+                res += data.get(dataBase * i + Byte.toUnsignedInt(baseOffsets.get(i + baseOffsetsOffset)));
 
-            fromByteSequence(ByteVector.SPECIES_64, baseOffsets, i + baseOffsets.offset() + baseOffsetsOffset)
-                    .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
-                    .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_256)
-                    .reinterpretAsInts()
-                    .add(scale)
-                    .intoArray(convOffsets, 0);
-
-            var offset = i * dataBase;
-            sum = sum.add(fromVectorFloat(FloatVector.SPECIES_256, data, offset, convOffsets, 0));
+            return res;
         }
-
-        float res = sum.reduceLanes(VectorOperators.ADD);
-
-        // Process tail
-        for (; i < baseOffsetsLength; i++)
-            res += data.get(dataBase * i + Byte.toUnsignedInt(baseOffsets.get(i + baseOffsetsOffset)));
-
-        return res;
+        if (PREFERRED_BIT_SIZE == 128) {
+            // benchmarking a 128-bit SIMD implementation showed it performed worse than scalar
+            float sum = 0f;
+            for (int i = 0; i < baseOffsetsLength; i++) {
+                sum += data.get(dataBase * i + Byte.toUnsignedInt(baseOffsets.get(i + baseOffsetsOffset)));
+            }
+            return sum;
+        }
+        throw new IllegalStateException("Unsupported vector width: " + PREFERRED_BIT_SIZE);
     }
 
-    float assembleAndSum128(VectorFloat<?> data, int dataBase, ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength) {
-        // benchmarking a 128-bit SIMD implementation showed it performed worse than scalar
-        float sum = 0f;
-        for (int i = 0; i < baseOffsetsLength; i++) {
-            sum += data.get(dataBase * i + Byte.toUnsignedInt(baseOffsets.get(i + baseOffsetsOffset)));
+    // Package-private: the native provider's 1-float pair body uses the same registers.
+    static final VectorSpecies<Float> PAIR_FLOATS = FloatVector.SPECIES_PREFERRED;
+    static final VectorSpecies<Integer> PAIR_INTS = VectorSpecies.of(int.class, PAIR_FLOATS.vectorShape());
+    static final int PAIR_LANES = PAIR_FLOATS.length();
+    // One code byte per float lane, for 1-float subspaces. Byte vectors start at 64 bits, so narrower
+    // registers leave this null and use the plain loop.
+    static final VectorSpecies<Byte> PAIR_BYTES = PAIR_LANES >= 8
+            ? VectorSpecies.of(byte.class, VectorShape.forBitSize(PAIR_LANES * 8)) : null;
+    static final ThreadLocal<int[]> PAIR_INDICES = ThreadLocal.withInitial(() -> new int[2 * PAIR_LANES]);
+
+
+    private static float pairScalar(boolean dot, float[] cb, int clusterCount, int[] subspaceOffsets, int[] subspaceWidths,
+                                    ByteSequence<?> code1, int offset1, ByteSequence<?> code2, int offset2) {
+        float sum = 0;
+        for (int m = 0; m < subspaceOffsets.length; m++) {
+            int width = subspaceWidths[m], base = clusterCount * subspaceOffsets[m];
+            int b1 = base + Byte.toUnsignedInt(code1.get(offset1 + m)) * width;
+            int b2 = base + Byte.toUnsignedInt(code2.get(offset2 + m)) * width;
+            for (int t = 0; t < width; t++) {
+                float x = cb[b1 + t], y = cb[b2 + t];
+                sum += dot ? x * y : (x - y) * (x - y);
+            }
         }
         return sum;
     }
 
+    // Four code bytes at a time, so a group of four subspaces reads each code with one bounds check.
+    private static final VarHandle CODES4 = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+
+    // The common padded case: every centroid is one register (2, 4 or 8 floats). No inner loop, the codes are read
+    // four bytes at a time, and dot product and squared distance are separate methods, so the loop has no branch.
+    // Vectors stay inside each method, which takes arrays and offsets and returns a float.
+    private static float pairDot8(float[] cb, int clusterCount, int subspaces, byte[] c1, int o1, byte[] c2, int o2) {
+        final int stride = clusterCount * 8;
+        FloatVector a0 = FloatVector.zero(FloatVector.SPECIES_256), a1 = a0, a2 = a0, a3 = a0;
+        int m = 0, b = 0;
+        for (; m + 4 <= subspaces; m += 4, b += 4 * stride) {
+            int p = (int) CODES4.get(c1, o1 + m), q = (int) CODES4.get(c2, o2 + m);
+            a0 = FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + (p & 0xff) * 8).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + (q & 0xff) * 8), a0);
+            a1 = FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + stride + ((p >>> 8) & 0xff) * 8).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + stride + ((q >>> 8) & 0xff) * 8), a1);
+            a2 = FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + 2 * stride + ((p >>> 16) & 0xff) * 8).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + 2 * stride + ((q >>> 16) & 0xff) * 8), a2);
+            a3 = FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + 3 * stride + (p >>> 24) * 8).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + 3 * stride + (q >>> 24) * 8), a3);
+        }
+        for (; m < subspaces; m++, b += stride) {
+            a0 = FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + Byte.toUnsignedInt(c1[o1 + m]) * 8).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + Byte.toUnsignedInt(c2[o2 + m]) * 8), a0);
+        }
+        return a0.lanewise(VectorOperators.ADD, a1).lanewise(VectorOperators.ADD, a2.lanewise(VectorOperators.ADD, a3)).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pairDistance8(float[] cb, int clusterCount, int subspaces, byte[] c1, int o1, byte[] c2, int o2) {
+        final int stride = clusterCount * 8;
+        FloatVector a0 = FloatVector.zero(FloatVector.SPECIES_256), a1 = a0, a2 = a0, a3 = a0, d;
+        int m = 0, b = 0;
+        for (; m + 4 <= subspaces; m += 4, b += 4 * stride) {
+            int p = (int) CODES4.get(c1, o1 + m), q = (int) CODES4.get(c2, o2 + m);
+            d = FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + (p & 0xff) * 8).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + (q & 0xff) * 8));
+            a0 = d.lanewise(VectorOperators.FMA, d, a0);
+            d = FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + stride + ((p >>> 8) & 0xff) * 8).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + stride + ((q >>> 8) & 0xff) * 8));
+            a1 = d.lanewise(VectorOperators.FMA, d, a1);
+            d = FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + 2 * stride + ((p >>> 16) & 0xff) * 8).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + 2 * stride + ((q >>> 16) & 0xff) * 8));
+            a2 = d.lanewise(VectorOperators.FMA, d, a2);
+            d = FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + 3 * stride + (p >>> 24) * 8).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + 3 * stride + (q >>> 24) * 8));
+            a3 = d.lanewise(VectorOperators.FMA, d, a3);
+        }
+        for (; m < subspaces; m++, b += stride) {
+            d = FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + Byte.toUnsignedInt(c1[o1 + m]) * 8).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + Byte.toUnsignedInt(c2[o2 + m]) * 8));
+            a0 = d.lanewise(VectorOperators.FMA, d, a0);
+        }
+        return a0.lanewise(VectorOperators.ADD, a1).lanewise(VectorOperators.ADD, a2.lanewise(VectorOperators.ADD, a3)).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pairDot4(float[] cb, int clusterCount, int subspaces, byte[] c1, int o1, byte[] c2, int o2) {
+        final int stride = clusterCount * 4;
+        FloatVector a0 = FloatVector.zero(FloatVector.SPECIES_128), a1 = a0, a2 = a0, a3 = a0;
+        int m = 0, b = 0;
+        for (; m + 4 <= subspaces; m += 4, b += 4 * stride) {
+            int p = (int) CODES4.get(c1, o1 + m), q = (int) CODES4.get(c2, o2 + m);
+            a0 = FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + (p & 0xff) * 4).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + (q & 0xff) * 4), a0);
+            a1 = FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + stride + ((p >>> 8) & 0xff) * 4).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + stride + ((q >>> 8) & 0xff) * 4), a1);
+            a2 = FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + 2 * stride + ((p >>> 16) & 0xff) * 4).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + 2 * stride + ((q >>> 16) & 0xff) * 4), a2);
+            a3 = FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + 3 * stride + (p >>> 24) * 4).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + 3 * stride + (q >>> 24) * 4), a3);
+        }
+        for (; m < subspaces; m++, b += stride) {
+            a0 = FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + Byte.toUnsignedInt(c1[o1 + m]) * 4).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + Byte.toUnsignedInt(c2[o2 + m]) * 4), a0);
+        }
+        return a0.lanewise(VectorOperators.ADD, a1).lanewise(VectorOperators.ADD, a2.lanewise(VectorOperators.ADD, a3)).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pairDistance4(float[] cb, int clusterCount, int subspaces, byte[] c1, int o1, byte[] c2, int o2) {
+        final int stride = clusterCount * 4;
+        FloatVector a0 = FloatVector.zero(FloatVector.SPECIES_128), a1 = a0, a2 = a0, a3 = a0, d;
+        int m = 0, b = 0;
+        for (; m + 4 <= subspaces; m += 4, b += 4 * stride) {
+            int p = (int) CODES4.get(c1, o1 + m), q = (int) CODES4.get(c2, o2 + m);
+            d = FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + (p & 0xff) * 4).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + (q & 0xff) * 4));
+            a0 = d.lanewise(VectorOperators.FMA, d, a0);
+            d = FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + stride + ((p >>> 8) & 0xff) * 4).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + stride + ((q >>> 8) & 0xff) * 4));
+            a1 = d.lanewise(VectorOperators.FMA, d, a1);
+            d = FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + 2 * stride + ((p >>> 16) & 0xff) * 4).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + 2 * stride + ((q >>> 16) & 0xff) * 4));
+            a2 = d.lanewise(VectorOperators.FMA, d, a2);
+            d = FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + 3 * stride + (p >>> 24) * 4).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + 3 * stride + (q >>> 24) * 4));
+            a3 = d.lanewise(VectorOperators.FMA, d, a3);
+        }
+        for (; m < subspaces; m++, b += stride) {
+            d = FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + Byte.toUnsignedInt(c1[o1 + m]) * 4).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + Byte.toUnsignedInt(c2[o2 + m]) * 4));
+            a0 = d.lanewise(VectorOperators.FMA, d, a0);
+        }
+        return a0.lanewise(VectorOperators.ADD, a1).lanewise(VectorOperators.ADD, a2.lanewise(VectorOperators.ADD, a3)).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pairDot2(float[] cb, int clusterCount, int subspaces, byte[] c1, int o1, byte[] c2, int o2) {
+        final int stride = clusterCount * 2;
+        FloatVector a0 = FloatVector.zero(FloatVector.SPECIES_64), a1 = a0, a2 = a0, a3 = a0;
+        int m = 0, b = 0;
+        for (; m + 4 <= subspaces; m += 4, b += 4 * stride) {
+            int p = (int) CODES4.get(c1, o1 + m), q = (int) CODES4.get(c2, o2 + m);
+            a0 = FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + (p & 0xff) * 2).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + (q & 0xff) * 2), a0);
+            a1 = FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + stride + ((p >>> 8) & 0xff) * 2).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + stride + ((q >>> 8) & 0xff) * 2), a1);
+            a2 = FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + 2 * stride + ((p >>> 16) & 0xff) * 2).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + 2 * stride + ((q >>> 16) & 0xff) * 2), a2);
+            a3 = FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + 3 * stride + (p >>> 24) * 2).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + 3 * stride + (q >>> 24) * 2), a3);
+        }
+        for (; m < subspaces; m++, b += stride) {
+            a0 = FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + Byte.toUnsignedInt(c1[o1 + m]) * 2).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + Byte.toUnsignedInt(c2[o2 + m]) * 2), a0);
+        }
+        return a0.lanewise(VectorOperators.ADD, a1).lanewise(VectorOperators.ADD, a2.lanewise(VectorOperators.ADD, a3)).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pairDistance2(float[] cb, int clusterCount, int subspaces, byte[] c1, int o1, byte[] c2, int o2) {
+        final int stride = clusterCount * 2;
+        FloatVector a0 = FloatVector.zero(FloatVector.SPECIES_64), a1 = a0, a2 = a0, a3 = a0, d;
+        int m = 0, b = 0;
+        for (; m + 4 <= subspaces; m += 4, b += 4 * stride) {
+            int p = (int) CODES4.get(c1, o1 + m), q = (int) CODES4.get(c2, o2 + m);
+            d = FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + (p & 0xff) * 2).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + (q & 0xff) * 2));
+            a0 = d.lanewise(VectorOperators.FMA, d, a0);
+            d = FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + stride + ((p >>> 8) & 0xff) * 2).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + stride + ((q >>> 8) & 0xff) * 2));
+            a1 = d.lanewise(VectorOperators.FMA, d, a1);
+            d = FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + 2 * stride + ((p >>> 16) & 0xff) * 2).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + 2 * stride + ((q >>> 16) & 0xff) * 2));
+            a2 = d.lanewise(VectorOperators.FMA, d, a2);
+            d = FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + 3 * stride + (p >>> 24) * 2).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + 3 * stride + (q >>> 24) * 2));
+            a3 = d.lanewise(VectorOperators.FMA, d, a3);
+        }
+        for (; m < subspaces; m++, b += stride) {
+            d = FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + Byte.toUnsignedInt(c1[o1 + m]) * 2).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, cb, b + Byte.toUnsignedInt(c2[o2 + m]) * 2));
+            a0 = d.lanewise(VectorOperators.FMA, d, a0);
+        }
+        return a0.lanewise(VectorOperators.ADD, a1).lanewise(VectorOperators.ADD, a2.lanewise(VectorOperators.ADD, a3)).reduceLanes(VectorOperators.ADD);
+    }
+
+    // Wider padded widths (several registers per centroid): the same four-subspace loop with an inner loop over
+    // registers. Vectors stay inside each method, which takes arrays and offsets and returns a float; one method per
+    // register size keeps the species a constant.
+    private static float pairPadded512(boolean dot, float[] cb, int clusterCount, int width, int subspaces,
+                                         byte[] c1, int o1, byte[] c2, int o2) {
+        final int lanes = FloatVector.SPECIES_512.length(), stride = clusterCount * width;
+        FloatVector a0 = FloatVector.zero(FloatVector.SPECIES_512), a1 = a0, a2 = a0, a3 = a0, d;
+        int m = 0, b = 0;
+        for (; m + 4 <= subspaces; m += 4, b += 4 * stride) {
+            int x0 = b + Byte.toUnsignedInt(c1[o1 + m]) * width, y0 = b + Byte.toUnsignedInt(c2[o2 + m]) * width;
+            int x1 = b + stride + Byte.toUnsignedInt(c1[o1 + m + 1]) * width;
+            int y1 = b + stride + Byte.toUnsignedInt(c2[o2 + m + 1]) * width;
+            int x2 = b + 2 * stride + Byte.toUnsignedInt(c1[o1 + m + 2]) * width;
+            int y2 = b + 2 * stride + Byte.toUnsignedInt(c2[o2 + m + 2]) * width;
+            int x3 = b + 3 * stride + Byte.toUnsignedInt(c1[o1 + m + 3]) * width;
+            int y3 = b + 3 * stride + Byte.toUnsignedInt(c2[o2 + m + 3]) * width;
+            for (int t = 0; t < width; t += lanes) {
+                if (dot) {
+                    a0 = FloatVector.fromArray(FloatVector.SPECIES_512, cb, x0 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_512, cb, y0 + t), a0);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_512, cb, x0 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_512, cb, y0 + t));
+                    a0 = d.lanewise(VectorOperators.FMA, d, a0);
+                }
+                if (dot) {
+                    a1 = FloatVector.fromArray(FloatVector.SPECIES_512, cb, x1 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_512, cb, y1 + t), a1);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_512, cb, x1 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_512, cb, y1 + t));
+                    a1 = d.lanewise(VectorOperators.FMA, d, a1);
+                }
+                if (dot) {
+                    a2 = FloatVector.fromArray(FloatVector.SPECIES_512, cb, x2 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_512, cb, y2 + t), a2);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_512, cb, x2 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_512, cb, y2 + t));
+                    a2 = d.lanewise(VectorOperators.FMA, d, a2);
+                }
+                if (dot) {
+                    a3 = FloatVector.fromArray(FloatVector.SPECIES_512, cb, x3 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_512, cb, y3 + t), a3);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_512, cb, x3 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_512, cb, y3 + t));
+                    a3 = d.lanewise(VectorOperators.FMA, d, a3);
+                }
+            }
+        }
+        // The last 1-3 subspaces add into a0.
+        for (; m < subspaces; m++, b += stride) {
+            int x = b + Byte.toUnsignedInt(c1[o1 + m]) * width, y = b + Byte.toUnsignedInt(c2[o2 + m]) * width;
+            for (int t = 0; t < width; t += lanes) {
+                if (dot) {
+                    a0 = FloatVector.fromArray(FloatVector.SPECIES_512, cb, x + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_512, cb, y + t), a0);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_512, cb, x + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_512, cb, y + t));
+                    a0 = d.lanewise(VectorOperators.FMA, d, a0);
+                }
+            }
+        }
+        return a0.lanewise(VectorOperators.ADD, a1).lanewise(VectorOperators.ADD, a2.lanewise(VectorOperators.ADD, a3)).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pairPadded256(boolean dot, float[] cb, int clusterCount, int width, int subspaces,
+                                         byte[] c1, int o1, byte[] c2, int o2) {
+        final int lanes = FloatVector.SPECIES_256.length(), stride = clusterCount * width;
+        FloatVector a0 = FloatVector.zero(FloatVector.SPECIES_256), a1 = a0, a2 = a0, a3 = a0, d;
+        int m = 0, b = 0;
+        for (; m + 4 <= subspaces; m += 4, b += 4 * stride) {
+            int x0 = b + Byte.toUnsignedInt(c1[o1 + m]) * width, y0 = b + Byte.toUnsignedInt(c2[o2 + m]) * width;
+            int x1 = b + stride + Byte.toUnsignedInt(c1[o1 + m + 1]) * width;
+            int y1 = b + stride + Byte.toUnsignedInt(c2[o2 + m + 1]) * width;
+            int x2 = b + 2 * stride + Byte.toUnsignedInt(c1[o1 + m + 2]) * width;
+            int y2 = b + 2 * stride + Byte.toUnsignedInt(c2[o2 + m + 2]) * width;
+            int x3 = b + 3 * stride + Byte.toUnsignedInt(c1[o1 + m + 3]) * width;
+            int y3 = b + 3 * stride + Byte.toUnsignedInt(c2[o2 + m + 3]) * width;
+            for (int t = 0; t < width; t += lanes) {
+                if (dot) {
+                    a0 = FloatVector.fromArray(FloatVector.SPECIES_256, cb, x0 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_256, cb, y0 + t), a0);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_256, cb, x0 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, cb, y0 + t));
+                    a0 = d.lanewise(VectorOperators.FMA, d, a0);
+                }
+                if (dot) {
+                    a1 = FloatVector.fromArray(FloatVector.SPECIES_256, cb, x1 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_256, cb, y1 + t), a1);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_256, cb, x1 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, cb, y1 + t));
+                    a1 = d.lanewise(VectorOperators.FMA, d, a1);
+                }
+                if (dot) {
+                    a2 = FloatVector.fromArray(FloatVector.SPECIES_256, cb, x2 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_256, cb, y2 + t), a2);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_256, cb, x2 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, cb, y2 + t));
+                    a2 = d.lanewise(VectorOperators.FMA, d, a2);
+                }
+                if (dot) {
+                    a3 = FloatVector.fromArray(FloatVector.SPECIES_256, cb, x3 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_256, cb, y3 + t), a3);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_256, cb, x3 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, cb, y3 + t));
+                    a3 = d.lanewise(VectorOperators.FMA, d, a3);
+                }
+            }
+        }
+        // The last 1-3 subspaces add into a0.
+        for (; m < subspaces; m++, b += stride) {
+            int x = b + Byte.toUnsignedInt(c1[o1 + m]) * width, y = b + Byte.toUnsignedInt(c2[o2 + m]) * width;
+            for (int t = 0; t < width; t += lanes) {
+                if (dot) {
+                    a0 = FloatVector.fromArray(FloatVector.SPECIES_256, cb, x + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_256, cb, y + t), a0);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_256, cb, x + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, cb, y + t));
+                    a0 = d.lanewise(VectorOperators.FMA, d, a0);
+                }
+            }
+        }
+        return a0.lanewise(VectorOperators.ADD, a1).lanewise(VectorOperators.ADD, a2.lanewise(VectorOperators.ADD, a3)).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pairPadded128(boolean dot, float[] cb, int clusterCount, int width, int subspaces,
+                                         byte[] c1, int o1, byte[] c2, int o2) {
+        final int lanes = FloatVector.SPECIES_128.length(), stride = clusterCount * width;
+        FloatVector a0 = FloatVector.zero(FloatVector.SPECIES_128), a1 = a0, a2 = a0, a3 = a0, d;
+        int m = 0, b = 0;
+        for (; m + 4 <= subspaces; m += 4, b += 4 * stride) {
+            int x0 = b + Byte.toUnsignedInt(c1[o1 + m]) * width, y0 = b + Byte.toUnsignedInt(c2[o2 + m]) * width;
+            int x1 = b + stride + Byte.toUnsignedInt(c1[o1 + m + 1]) * width;
+            int y1 = b + stride + Byte.toUnsignedInt(c2[o2 + m + 1]) * width;
+            int x2 = b + 2 * stride + Byte.toUnsignedInt(c1[o1 + m + 2]) * width;
+            int y2 = b + 2 * stride + Byte.toUnsignedInt(c2[o2 + m + 2]) * width;
+            int x3 = b + 3 * stride + Byte.toUnsignedInt(c1[o1 + m + 3]) * width;
+            int y3 = b + 3 * stride + Byte.toUnsignedInt(c2[o2 + m + 3]) * width;
+            for (int t = 0; t < width; t += lanes) {
+                if (dot) {
+                    a0 = FloatVector.fromArray(FloatVector.SPECIES_128, cb, x0 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_128, cb, y0 + t), a0);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_128, cb, x0 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, cb, y0 + t));
+                    a0 = d.lanewise(VectorOperators.FMA, d, a0);
+                }
+                if (dot) {
+                    a1 = FloatVector.fromArray(FloatVector.SPECIES_128, cb, x1 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_128, cb, y1 + t), a1);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_128, cb, x1 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, cb, y1 + t));
+                    a1 = d.lanewise(VectorOperators.FMA, d, a1);
+                }
+                if (dot) {
+                    a2 = FloatVector.fromArray(FloatVector.SPECIES_128, cb, x2 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_128, cb, y2 + t), a2);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_128, cb, x2 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, cb, y2 + t));
+                    a2 = d.lanewise(VectorOperators.FMA, d, a2);
+                }
+                if (dot) {
+                    a3 = FloatVector.fromArray(FloatVector.SPECIES_128, cb, x3 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_128, cb, y3 + t), a3);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_128, cb, x3 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, cb, y3 + t));
+                    a3 = d.lanewise(VectorOperators.FMA, d, a3);
+                }
+            }
+        }
+        // The last 1-3 subspaces add into a0.
+        for (; m < subspaces; m++, b += stride) {
+            int x = b + Byte.toUnsignedInt(c1[o1 + m]) * width, y = b + Byte.toUnsignedInt(c2[o2 + m]) * width;
+            for (int t = 0; t < width; t += lanes) {
+                if (dot) {
+                    a0 = FloatVector.fromArray(FloatVector.SPECIES_128, cb, x + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_128, cb, y + t), a0);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_128, cb, x + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, cb, y + t));
+                    a0 = d.lanewise(VectorOperators.FMA, d, a0);
+                }
+            }
+        }
+        return a0.lanewise(VectorOperators.ADD, a1).lanewise(VectorOperators.ADD, a2.lanewise(VectorOperators.ADD, a3)).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pairPadded64(boolean dot, float[] cb, int clusterCount, int width, int subspaces,
+                                         byte[] c1, int o1, byte[] c2, int o2) {
+        final int lanes = FloatVector.SPECIES_64.length(), stride = clusterCount * width;
+        FloatVector a0 = FloatVector.zero(FloatVector.SPECIES_64), a1 = a0, a2 = a0, a3 = a0, d;
+        int m = 0, b = 0;
+        for (; m + 4 <= subspaces; m += 4, b += 4 * stride) {
+            int x0 = b + Byte.toUnsignedInt(c1[o1 + m]) * width, y0 = b + Byte.toUnsignedInt(c2[o2 + m]) * width;
+            int x1 = b + stride + Byte.toUnsignedInt(c1[o1 + m + 1]) * width;
+            int y1 = b + stride + Byte.toUnsignedInt(c2[o2 + m + 1]) * width;
+            int x2 = b + 2 * stride + Byte.toUnsignedInt(c1[o1 + m + 2]) * width;
+            int y2 = b + 2 * stride + Byte.toUnsignedInt(c2[o2 + m + 2]) * width;
+            int x3 = b + 3 * stride + Byte.toUnsignedInt(c1[o1 + m + 3]) * width;
+            int y3 = b + 3 * stride + Byte.toUnsignedInt(c2[o2 + m + 3]) * width;
+            for (int t = 0; t < width; t += lanes) {
+                if (dot) {
+                    a0 = FloatVector.fromArray(FloatVector.SPECIES_64, cb, x0 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_64, cb, y0 + t), a0);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_64, cb, x0 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, cb, y0 + t));
+                    a0 = d.lanewise(VectorOperators.FMA, d, a0);
+                }
+                if (dot) {
+                    a1 = FloatVector.fromArray(FloatVector.SPECIES_64, cb, x1 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_64, cb, y1 + t), a1);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_64, cb, x1 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, cb, y1 + t));
+                    a1 = d.lanewise(VectorOperators.FMA, d, a1);
+                }
+                if (dot) {
+                    a2 = FloatVector.fromArray(FloatVector.SPECIES_64, cb, x2 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_64, cb, y2 + t), a2);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_64, cb, x2 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, cb, y2 + t));
+                    a2 = d.lanewise(VectorOperators.FMA, d, a2);
+                }
+                if (dot) {
+                    a3 = FloatVector.fromArray(FloatVector.SPECIES_64, cb, x3 + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_64, cb, y3 + t), a3);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_64, cb, x3 + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, cb, y3 + t));
+                    a3 = d.lanewise(VectorOperators.FMA, d, a3);
+                }
+            }
+        }
+        // The last 1-3 subspaces add into a0.
+        for (; m < subspaces; m++, b += stride) {
+            int x = b + Byte.toUnsignedInt(c1[o1 + m]) * width, y = b + Byte.toUnsignedInt(c2[o2 + m]) * width;
+            for (int t = 0; t < width; t += lanes) {
+                if (dot) {
+                    a0 = FloatVector.fromArray(FloatVector.SPECIES_64, cb, x + t).lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_64, cb, y + t), a0);
+                } else {
+                    d = FloatVector.fromArray(FloatVector.SPECIES_64, cb, x + t).lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, cb, y + t));
+                    a0 = d.lanewise(VectorOperators.FMA, d, a0);
+                }
+            }
+        }
+        return a0.lanewise(VectorOperators.ADD, a1).lanewise(VectorOperators.ADD, a2.lanewise(VectorOperators.ADD, a3)).reduceLanes(VectorOperators.ADD);
+    }
+
+    @Override
+    public int pqCodePairStride(int minWidth, int maxWidth) {
+        if (maxWidth <= 1) return 0;
+        if (minWidth == maxWidth && (maxWidth & 1) == 0) return maxWidth;
+        return maxWidth <= 2 ? 2 : maxWidth <= 4 ? 4 : (maxWidth + 7) & ~7;
+    }
+
+    /**
+     * A table costs one lookup per subspace, while scoring from the codebooks grows with the width: the table wins
+     * from 16 floats (measured with AVX-512 and AVX2).
+     */
+    @Override
+    public boolean pqCodePairUsesTable(int minWidth) {
+        return minWidth >= 16;
+    }
+
+    /**
+     * Decodes into dense float arrays only for these widths (also the padded widths of mixed layouts, see
+     * pqCodePairStride); the pair kernels cover the rest.
+     */
+    @Override
+    public boolean pqDecodeSupported(int width) {
+        return width == 4 || width == 6 || width == 8 || width == 12;
+    }
+
+    /** Heap floats: this provider compiles for JDK 20, which has no final API for aligned off-heap memory. */
+    @Override
+    public Object pqDecodeScratch(int floats) {
+        return new ArrayVectorFloat(floats);
+    }
+
+    @Override
+    public float pqDecode(VectorFloat<?> codebooks, int clusterCount, int width, int subspaces,
+                          ByteSequence<?> code, int codeOffset, Object scratch, int offset) {
+        return pqDecode(((FloatArray) codebooks).array(), clusterCount, width, subspaces, (byte[]) code.get(),
+                        code.offset() + codeOffset, ((ArrayVectorFloat) scratch).array(), offset);
+    }
+
+    @Override
+    public float pqDecodeAndCompare(VectorFloat<?> codebooks, int clusterCount, int width, int subspaces,
+                                    ByteSequence<?> code, int codeOffset, Object scratch, int offset,
+                                    int otherOffset, float[] result) {
+        return pqDecodeAndCompare(((FloatArray) codebooks).array(), clusterCount, width, subspaces, (byte[]) code.get(),
+                                  code.offset() + codeOffset, ((ArrayVectorFloat) scratch).array(), offset, otherOffset,
+                                  result);
+    }
+
+    @Override
+    public float pqScratchDot(Object scratch, int offset1, int offset2, int length) {
+        var rows = (ArrayVectorFloat) scratch;
+        return dotProduct(rows, offset1, rows, offset2, length);
+    }
+
+    @Override
+    public void pqScratchClear(Object scratch, int offset, int length) {
+        Arrays.fill(((ArrayVectorFloat) scratch).array(), offset, offset + length, 0f);
+    }
+
+    @Override
+    public float pqScratchSquareDistance(Object scratch, int offset1, int offset2, int length) {
+        var rows = (ArrayVectorFloat) scratch;
+        return squareDistance(rows, offset1, rows, offset2, length);
+    }
+
+    // Decoding for diversity scoring: one body per width, each taking arrays and offsets and returning primitives.
+    // Every vector value states its exact class, so the stores into the output array keep their intrinsic in every JVM.
+    // The fused decode-and-compare bodies are bulk kernels; the decode-only ones are smaller (see PanamaNoBoxingTest).
+    private static final Class<?> DECODE_256 = FloatVector.SPECIES_256.vectorType(), DECODE_128 = FloatVector.SPECIES_128.vectorType();
+    // 128-bit hardware (such as NEON) cannot keep 256-bit vectors in registers, so it decodes 8 and 12 floats in 4-float parts.
+    protected static final boolean DECODE_WIDE = FloatVector.SPECIES_PREFERRED.vectorBitSize() >= 256;
+
+    private static float pqDecode(float[] cb, int k, int width, int m, byte[] c, int co, float[] out, int o) {
+        if (width == 4) return pqDecode4(cb, k, m, c, co, out, o);
+        if (width != 6 && !DECODE_WIDE) return pqDecodeNarrow(cb, k, width, m, c, co, out, o);
+        if (width == 8) return pqDecode8(cb, k, m, c, co, out, o);
+        if (width == 12) return pqDecode12(cb, k, m, c, co, out, o);
+        return pqDecode6(cb, k, m, c, co, out, o);
+    }
+
+    private static float pqDecodeAndCompare(float[] cb, int k, int width, int m, byte[] c, int co, float[] out, int o, int other,
+                                    float[] result) {
+        if (width == 4) return pqDecodeCompare4(cb, k, m, c, co, out, o, other, result);
+        if (width != 6 && !DECODE_WIDE) return pqDecodeCompareNarrow(cb, k, width, m, c, co, out, o, other, result);
+        if (width == 8) return pqDecodeCompare8(cb, k, m, c, co, out, o, other, result);
+        if (width == 12) return pqDecodeCompare12(cb, k, m, c, co, out, o, other, result);
+        return pqDecodeCompare6(cb, k, m, c, co, out, o, other, result);
+    }
+
+    /** 8 or 12 floats per subspace in 128-bit parts: two per centroid, plus a third for 12. */
+    private static float pqDecodeNarrow(float[] cb, int k, int w, int m, byte[] c, int co, float[] out, int o) {
+        FloatVector n0 = (FloatVector) DECODE_128.cast(FloatVector.zero(FloatVector.SPECIES_128)), n1 = n0, n2 = n0;
+        boolean third = w == 12;
+        for (int i = 0, b = 0; i < m; i++, b += k * w) {
+            int src = b + Byte.toUnsignedInt(c[co + i]) * w, d = o + w * i;
+            FloatVector x0 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src));
+            FloatVector x1 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src + 4));
+            x0.intoArray(out, d);
+            x1.intoArray(out, d + 4);
+            n0 = (FloatVector) DECODE_128.cast(x0.lanewise(VectorOperators.FMA, x0, n0));
+            n1 = (FloatVector) DECODE_128.cast(x1.lanewise(VectorOperators.FMA, x1, n1));
+            if (third) {
+                FloatVector x2 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src + 8));
+                x2.intoArray(out, d + 8);
+                n2 = (FloatVector) DECODE_128.cast(x2.lanewise(VectorOperators.FMA, x2, n2));
+            }
+        }
+        return n0.lanewise(VectorOperators.ADD, n1).lanewise(VectorOperators.ADD, n2).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pqDecodeCompareNarrow(float[] cb, int k, int w, int m, byte[] c, int co, float[] out, int o, int other,
+                                               float[] result) {
+        FloatVector n0 = (FloatVector) DECODE_128.cast(FloatVector.zero(FloatVector.SPECIES_128)), n1 = n0, n2 = n0;
+        FloatVector d0 = n0, d1 = n0, d2 = n0, q0 = n0, q1 = n0, q2 = n0;
+        boolean third = w == 12;
+        for (int i = 0, b = 0; i < m; i++, b += k * w) {
+            int src = b + Byte.toUnsignedInt(c[co + i]) * w, d = o + w * i, t = other + w * i;
+            FloatVector x0 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src));
+            FloatVector x1 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src + 4));
+            FloatVector u0 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, t));
+            FloatVector u1 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, t + 4));
+            x0.intoArray(out, d);
+            x1.intoArray(out, d + 4);
+            FloatVector e0 = (FloatVector) DECODE_128.cast(x0.lanewise(VectorOperators.SUB, u0));
+            FloatVector e1 = (FloatVector) DECODE_128.cast(x1.lanewise(VectorOperators.SUB, u1));
+            n0 = (FloatVector) DECODE_128.cast(x0.lanewise(VectorOperators.FMA, x0, n0));
+            n1 = (FloatVector) DECODE_128.cast(x1.lanewise(VectorOperators.FMA, x1, n1));
+            d0 = (FloatVector) DECODE_128.cast(x0.lanewise(VectorOperators.FMA, u0, d0));
+            d1 = (FloatVector) DECODE_128.cast(x1.lanewise(VectorOperators.FMA, u1, d1));
+            q0 = (FloatVector) DECODE_128.cast(e0.lanewise(VectorOperators.FMA, e0, q0));
+            q1 = (FloatVector) DECODE_128.cast(e1.lanewise(VectorOperators.FMA, e1, q1));
+            if (third) {
+                FloatVector x2 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src + 8));
+                FloatVector u2 = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, t + 8));
+                x2.intoArray(out, d + 8);
+                FloatVector e2 = (FloatVector) DECODE_128.cast(x2.lanewise(VectorOperators.SUB, u2));
+                n2 = (FloatVector) DECODE_128.cast(x2.lanewise(VectorOperators.FMA, x2, n2));
+                d2 = (FloatVector) DECODE_128.cast(x2.lanewise(VectorOperators.FMA, u2, d2));
+                q2 = (FloatVector) DECODE_128.cast(e2.lanewise(VectorOperators.FMA, e2, q2));
+            }
+        }
+        result[0] = n0.lanewise(VectorOperators.ADD, n1).lanewise(VectorOperators.ADD, n2).reduceLanes(VectorOperators.ADD);
+        result[1] = q0.lanewise(VectorOperators.ADD, q1).lanewise(VectorOperators.ADD, q2).reduceLanes(VectorOperators.ADD);
+        return d0.lanewise(VectorOperators.ADD, d1).lanewise(VectorOperators.ADD, d2).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pqDecode8(float[] cb, int k, int m, byte[] c, int co, float[] out, int o) {
+        FloatVector n0 = (FloatVector) DECODE_256.cast(FloatVector.zero(FloatVector.SPECIES_256)), n1 = n0;
+        int i = 0, b = 0;
+        for (; i + 2 <= m; i += 2, b += 2 * k * 8) {
+            FloatVector x = (FloatVector) DECODE_256.cast(FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + Byte.toUnsignedInt(c[co + i]) * 8));
+            x.intoArray(out, o + 8 * i);
+            n0 = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.FMA, x, n0));
+            FloatVector y = (FloatVector) DECODE_256.cast(FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + k * 8 + Byte.toUnsignedInt(c[co + i + 1]) * 8));
+            y.intoArray(out, o + 8 * i + 8);
+            n1 = (FloatVector) DECODE_256.cast(y.lanewise(VectorOperators.FMA, y, n1));
+        }
+        if (i < m) {
+            FloatVector x = (FloatVector) DECODE_256.cast(FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + Byte.toUnsignedInt(c[co + i]) * 8));
+            x.intoArray(out, o + 8 * i);
+            n0 = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.FMA, x, n0));
+        }
+        return n0.lanewise(VectorOperators.ADD, n1).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pqDecodeCompare8(float[] cb, int k, int m, byte[] c, int co, float[] out, int o, int other,
+                                          float[] result) {
+        FloatVector n0 = (FloatVector) DECODE_256.cast(FloatVector.zero(FloatVector.SPECIES_256)), n1 = n0, d0 = n0, d1 = n0, q0 = n0, q1 = n0;
+        int i = 0, b = 0;
+        for (; i + 2 <= m; i += 2, b += 2 * k * 8) {
+            FloatVector x = (FloatVector) DECODE_256.cast(FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + Byte.toUnsignedInt(c[co + i]) * 8));
+            FloatVector u = (FloatVector) DECODE_256.cast(FloatVector.fromArray(FloatVector.SPECIES_256, out, other + 8 * i));
+            x.intoArray(out, o + 8 * i);
+            FloatVector e = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.SUB, u));
+            n0 = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.FMA, x, n0));
+            d0 = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.FMA, u, d0));
+            q0 = (FloatVector) DECODE_256.cast(e.lanewise(VectorOperators.FMA, e, q0));
+            FloatVector y = (FloatVector) DECODE_256.cast(FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + k * 8 + Byte.toUnsignedInt(c[co + i + 1]) * 8));
+            FloatVector v = (FloatVector) DECODE_256.cast(FloatVector.fromArray(FloatVector.SPECIES_256, out, other + 8 * i + 8));
+            y.intoArray(out, o + 8 * i + 8);
+            FloatVector f = (FloatVector) DECODE_256.cast(y.lanewise(VectorOperators.SUB, v));
+            n1 = (FloatVector) DECODE_256.cast(y.lanewise(VectorOperators.FMA, y, n1));
+            d1 = (FloatVector) DECODE_256.cast(y.lanewise(VectorOperators.FMA, v, d1));
+            q1 = (FloatVector) DECODE_256.cast(f.lanewise(VectorOperators.FMA, f, q1));
+        }
+        if (i < m) {
+            FloatVector x = (FloatVector) DECODE_256.cast(FloatVector.fromArray(FloatVector.SPECIES_256, cb, b + Byte.toUnsignedInt(c[co + i]) * 8));
+            FloatVector u = (FloatVector) DECODE_256.cast(FloatVector.fromArray(FloatVector.SPECIES_256, out, other + 8 * i));
+            x.intoArray(out, o + 8 * i);
+            FloatVector e = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.SUB, u));
+            n0 = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.FMA, x, n0));
+            d0 = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.FMA, u, d0));
+            q0 = (FloatVector) DECODE_256.cast(e.lanewise(VectorOperators.FMA, e, q0));
+        }
+        result[0] = n0.lanewise(VectorOperators.ADD, n1).reduceLanes(VectorOperators.ADD);
+        result[1] = q0.lanewise(VectorOperators.ADD, q1).reduceLanes(VectorOperators.ADD);
+        return d0.lanewise(VectorOperators.ADD, d1).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pqDecode4(float[] cb, int k, int m, byte[] c, int co, float[] out, int o) {
+        FloatVector n0 = (FloatVector) DECODE_128.cast(FloatVector.zero(FloatVector.SPECIES_128)), n1 = n0;
+        int i = 0, b = 0;
+        for (; i + 2 <= m; i += 2, b += 2 * k * 4) {
+            FloatVector x = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + Byte.toUnsignedInt(c[co + i]) * 4));
+            x.intoArray(out, o + 4 * i);
+            n0 = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, x, n0));
+            FloatVector y = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + k * 4 + Byte.toUnsignedInt(c[co + i + 1]) * 4));
+            y.intoArray(out, o + 4 * i + 4);
+            n1 = (FloatVector) DECODE_128.cast(y.lanewise(VectorOperators.FMA, y, n1));
+        }
+        if (i < m) {
+            FloatVector x = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + Byte.toUnsignedInt(c[co + i]) * 4));
+            x.intoArray(out, o + 4 * i);
+            n0 = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, x, n0));
+        }
+        return n0.lanewise(VectorOperators.ADD, n1).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pqDecodeCompare4(float[] cb, int k, int m, byte[] c, int co, float[] out, int o, int other,
+                                          float[] result) {
+        FloatVector n0 = (FloatVector) DECODE_128.cast(FloatVector.zero(FloatVector.SPECIES_128)), n1 = n0, d0 = n0, d1 = n0, q0 = n0, q1 = n0;
+        int i = 0, b = 0;
+        for (; i + 2 <= m; i += 2, b += 2 * k * 4) {
+            FloatVector x = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + Byte.toUnsignedInt(c[co + i]) * 4));
+            FloatVector u = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, other + 4 * i));
+            x.intoArray(out, o + 4 * i);
+            FloatVector e = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.SUB, u));
+            n0 = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, x, n0));
+            d0 = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, u, d0));
+            q0 = (FloatVector) DECODE_128.cast(e.lanewise(VectorOperators.FMA, e, q0));
+            FloatVector y = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + k * 4 + Byte.toUnsignedInt(c[co + i + 1]) * 4));
+            FloatVector v = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, other + 4 * i + 4));
+            y.intoArray(out, o + 4 * i + 4);
+            FloatVector f = (FloatVector) DECODE_128.cast(y.lanewise(VectorOperators.SUB, v));
+            n1 = (FloatVector) DECODE_128.cast(y.lanewise(VectorOperators.FMA, y, n1));
+            d1 = (FloatVector) DECODE_128.cast(y.lanewise(VectorOperators.FMA, v, d1));
+            q1 = (FloatVector) DECODE_128.cast(f.lanewise(VectorOperators.FMA, f, q1));
+        }
+        if (i < m) {
+            FloatVector x = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, b + Byte.toUnsignedInt(c[co + i]) * 4));
+            FloatVector u = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, other + 4 * i));
+            x.intoArray(out, o + 4 * i);
+            FloatVector e = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.SUB, u));
+            n0 = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, x, n0));
+            d0 = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, u, d0));
+            q0 = (FloatVector) DECODE_128.cast(e.lanewise(VectorOperators.FMA, e, q0));
+        }
+        result[0] = n0.lanewise(VectorOperators.ADD, n1).reduceLanes(VectorOperators.ADD);
+        result[1] = q0.lanewise(VectorOperators.ADD, q1).reduceLanes(VectorOperators.ADD);
+        return d0.lanewise(VectorOperators.ADD, d1).reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pqDecode12(float[] cb, int k, int m, byte[] c, int co, float[] out, int o) {
+        FloatVector na = (FloatVector) DECODE_256.cast(FloatVector.zero(FloatVector.SPECIES_256));
+        FloatVector nb = (FloatVector) DECODE_128.cast(FloatVector.zero(FloatVector.SPECIES_128));
+        for (int i = 0, b = 0; i < m; i++, b += k * 12) {
+            int src = b + Byte.toUnsignedInt(c[co + i]) * 12, d = o + 12 * i;
+            FloatVector x = (FloatVector) DECODE_256.cast(FloatVector.fromArray(FloatVector.SPECIES_256, cb, src));
+            FloatVector y = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src + 8));
+            x.intoArray(out, d);
+            y.intoArray(out, d + 8);
+            na = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.FMA, x, na));
+            nb = (FloatVector) DECODE_128.cast(y.lanewise(VectorOperators.FMA, y, nb));
+        }
+        return na.reduceLanes(VectorOperators.ADD) + nb.reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pqDecodeCompare12(float[] cb, int k, int m, byte[] c, int co, float[] out, int o, int other,
+                                           float[] result) {
+        FloatVector na = (FloatVector) DECODE_256.cast(FloatVector.zero(FloatVector.SPECIES_256)), da = na, qa = na;
+        FloatVector nb = (FloatVector) DECODE_128.cast(FloatVector.zero(FloatVector.SPECIES_128)), db = nb, qb = nb;
+        for (int i = 0, b = 0; i < m; i++, b += k * 12) {
+            int src = b + Byte.toUnsignedInt(c[co + i]) * 12, d = o + 12 * i, t = other + 12 * i;
+            FloatVector x = (FloatVector) DECODE_256.cast(FloatVector.fromArray(FloatVector.SPECIES_256, cb, src));
+            FloatVector y = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src + 8));
+            FloatVector u = (FloatVector) DECODE_256.cast(FloatVector.fromArray(FloatVector.SPECIES_256, out, t));
+            FloatVector v = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, t + 8));
+            x.intoArray(out, d);
+            y.intoArray(out, d + 8);
+            FloatVector e = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.SUB, u));
+            FloatVector f = (FloatVector) DECODE_128.cast(y.lanewise(VectorOperators.SUB, v));
+            na = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.FMA, x, na));
+            nb = (FloatVector) DECODE_128.cast(y.lanewise(VectorOperators.FMA, y, nb));
+            da = (FloatVector) DECODE_256.cast(x.lanewise(VectorOperators.FMA, u, da));
+            db = (FloatVector) DECODE_128.cast(y.lanewise(VectorOperators.FMA, v, db));
+            qa = (FloatVector) DECODE_256.cast(e.lanewise(VectorOperators.FMA, e, qa));
+            qb = (FloatVector) DECODE_128.cast(f.lanewise(VectorOperators.FMA, f, qb));
+        }
+        result[0] = na.reduceLanes(VectorOperators.ADD) + nb.reduceLanes(VectorOperators.ADD);
+        result[1] = qa.reduceLanes(VectorOperators.ADD) + qb.reduceLanes(VectorOperators.ADD);
+        return da.reduceLanes(VectorOperators.ADD) + db.reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float pqDecode6(float[] cb, int k, int m, byte[] c, int co, float[] out, int o) {
+        FloatVector na = (FloatVector) DECODE_128.cast(FloatVector.zero(FloatVector.SPECIES_128));
+        float ns = 0;
+        for (int i = 0, b = 0; i < m; i++, b += k * 6) {
+            int src = b + Byte.toUnsignedInt(c[co + i]) * 6, d = o + 6 * i;
+            FloatVector x = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src));
+            x.intoArray(out, d);
+            na = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, x, na));
+            float e = cb[src + 4], f = cb[src + 5];
+            out[d + 4] = e;
+            out[d + 5] = f;
+            ns += e * e + f * f;
+        }
+        return na.reduceLanes(VectorOperators.ADD) + ns;
+    }
+
+    private static float pqDecodeCompare6(float[] cb, int k, int m, byte[] c, int co, float[] out, int o, int other,
+                                          float[] result) {
+        FloatVector na = (FloatVector) DECODE_128.cast(FloatVector.zero(FloatVector.SPECIES_128)), da = na, qa = na;
+        float ns = 0, ds = 0, qs = 0;
+        for (int i = 0, b = 0; i < m; i++, b += k * 6) {
+            int src = b + Byte.toUnsignedInt(c[co + i]) * 6, d = o + 6 * i, t = other + 6 * i;
+            FloatVector x = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, cb, src));
+            FloatVector u = (FloatVector) DECODE_128.cast(FloatVector.fromArray(FloatVector.SPECIES_128, out, t));
+            x.intoArray(out, d);
+            FloatVector g = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.SUB, u));
+            na = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, x, na));
+            da = (FloatVector) DECODE_128.cast(x.lanewise(VectorOperators.FMA, u, da));
+            qa = (FloatVector) DECODE_128.cast(g.lanewise(VectorOperators.FMA, g, qa));
+            float e = cb[src + 4], f = cb[src + 5], ue = out[t + 4], uf = out[t + 5];
+            out[d + 4] = e;
+            out[d + 5] = f;
+            ns += e * e + f * f;
+            ds += e * ue + f * uf;
+            qs += (e - ue) * (e - ue) + (f - uf) * (f - uf);
+        }
+        result[0] = na.reduceLanes(VectorOperators.ADD) + ns;
+        result[1] = qa.reduceLanes(VectorOperators.ADD) + qs;
+        return da.reduceLanes(VectorOperators.ADD) + ds;
+    }
+
+    @Override
+    public float pqCodePairSimilarity(boolean dot, VectorFloat<?> codebooks, int clusterCount,
+                                      int[] subspaceOffsets, int[] subspaceWidths, int minWidth, int maxWidth, int[] dimBase,
+                                      ByteSequence<?> code1, int offset1, ByteSequence<?> code2, int offset2) {
+        // A build calls this tens of millions of times, so it only dispatches: each path is its own small
+        // method, keeping the whole call chain small enough to inline.
+        float[] cb = ((FloatArray) codebooks).array();
+        if (minWidth == maxWidth && (minWidth & 1) == 0) {
+            // Padded layout: read the codes straight from their arrays.
+            int m = subspaceOffsets.length;
+            byte[] c1 = (byte[]) code1.get(), c2 = (byte[]) code2.get();
+            int o1 = code1.offset() + offset1, o2 = code2.offset() + offset2;
+            if (minWidth <= 8 && minWidth <= PAIR_LANES && (minWidth & (minWidth - 1)) == 0) {
+                // One register per centroid.
+                if (minWidth == 8) return dot ? pairDot8(cb, clusterCount, m, c1, o1, c2, o2) : pairDistance8(cb, clusterCount, m, c1, o1, c2, o2);
+                if (minWidth == 4) return dot ? pairDot4(cb, clusterCount, m, c1, o1, c2, o2) : pairDistance4(cb, clusterCount, m, c1, o1, c2, o2);
+                return dot ? pairDot2(cb, clusterCount, m, c1, o1, c2, o2) : pairDistance2(cb, clusterCount, m, c1, o1, c2, o2);
+            }
+            // Wider padded widths: registers of the largest power of two dividing the width, up to the hardware width.
+            int lanes = Math.min(PAIR_LANES, minWidth & -minWidth);
+            if (lanes >= 16) return pairPadded512(dot, cb, clusterCount, minWidth, m, c1, o1, c2, o2);
+            if (lanes >= 8) return pairPadded256(dot, cb, clusterCount, minWidth, m, c1, o1, c2, o2);
+            if (lanes >= 4) return pairPadded128(dot, cb, clusterCount, minWidth, m, c1, o1, c2, o2);
+            return pairPadded64(dot, cb, clusterCount, minWidth, m, c1, o1, c2, o2);
+        }
+        if (maxWidth == 1 && dimBase.length >= PAIR_LANES && PAIR_BYTES != null) {
+            return pairOneFloat(dot, cb, dimBase, code1, offset1, code2, offset2);
+        }
+        // Unpadded mixed widths, or 1-float subspaces too few to fill a register: a plain loop.
+        return pairScalar(dot, cb, clusterCount, subspaceOffsets, subspaceWidths, code1, offset1, code2, offset2);
+    }
+
+    /**
+     * 1-float subspaces, at least a register of them. Only unwraps the codes; the native provider overrides it for its
+     * memory-segment codes. Either way the vector work stays in one static body.
+     */
+    protected float pairOneFloat(boolean dot, float[] cb, int[] dimBase,
+                                 ByteSequence<?> code1, int offset1, ByteSequence<?> code2, int offset2) {
+        return pairGatherOneFloat(dot, cb, dimBase, PAIR_INDICES.get(), (byte[]) code1.get(), code1.offset() + offset1,
+                                  (byte[]) code2.get(), code2.offset() + offset2);
+    }
+
+    /** Full registers of 1-float subspaces: each lane's code is one byte of a vector load. */
+    private static float pairGatherOneFloat(boolean dot, float[] cb, int[] dimBase, int[] indices,
+                                            byte[] c1, int o1, byte[] c2, int o2) {
+        int dim = dimBase.length;
+        FloatVector acc = FloatVector.zero(PAIR_FLOATS), d;
+        int j = 0;
+        for (; j + PAIR_LANES <= dim; j += PAIR_LANES) {
+            IntVector lanesBase = IntVector.fromArray(PAIR_INTS, dimBase, j);
+            ((IntVector) ByteVector.fromArray(PAIR_BYTES, c1, o1 + j).convertShape(VectorOperators.B2I, PAIR_INTS, 0))
+                    .lanewise(VectorOperators.AND, 0xff).lanewise(VectorOperators.ADD, lanesBase).intoArray(indices, 0);
+            ((IntVector) ByteVector.fromArray(PAIR_BYTES, c2, o2 + j).convertShape(VectorOperators.B2I, PAIR_INTS, 0))
+                    .lanewise(VectorOperators.AND, 0xff).lanewise(VectorOperators.ADD, lanesBase).intoArray(indices, PAIR_LANES);
+            FloatVector x = FloatVector.fromArray(PAIR_FLOATS, cb, 0, indices, 0);
+            FloatVector y = FloatVector.fromArray(PAIR_FLOATS, cb, 0, indices, PAIR_LANES);
+            if (dot) {
+                acc = x.lanewise(VectorOperators.FMA, y, acc);
+            } else {
+                d = x.lanewise(VectorOperators.SUB, y);
+                acc = d.lanewise(VectorOperators.FMA, d, acc);
+            }
+        }
+        float tail = 0;
+        for (; j < dim; j++) {
+            float x = cb[dimBase[j] + Byte.toUnsignedInt(c1[o1 + j])];
+            float y = cb[dimBase[j] + Byte.toUnsignedInt(c2[o2 + j])];
+            tail += dot ? x * y : (x - y) * (x - y);
+        }
+        return acc.reduceLanes(VectorOperators.ADD) + tail;
+    }
+
+    /**
+     * Sums the centroid-pair table entries two codes pick: one gather per register of subspaces. The register size is
+     * chosen once here; each body holds a single gather call site and keeps all its vectors to itself.
+     */
     @Override
     public float assembleAndSumPQ(
             VectorFloat<?> codebookPartialSums,
@@ -1265,213 +3228,306 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             int vector2OrdinalOffset,
             int clusterCount                    // = k
     ) {
-        //compute the size of the subvector
-        return switch (PREFERRED_BIT_SIZE) {
-            case 512 ->
-                    assembleAndSumPQ_512(codebookPartialSums, subspaceCount, vector1Ordinals, vector1OrdinalOffset, vector2Ordinals, vector2OrdinalOffset, clusterCount);
-            case 256 ->
-                    assembleAndSumPQ_256(codebookPartialSums, subspaceCount, vector1Ordinals, vector1OrdinalOffset, vector2Ordinals, vector2OrdinalOffset, clusterCount);
-            case 128 ->
-                    assembleAndSumPQ_128(codebookPartialSums, subspaceCount, vector1Ordinals, vector1OrdinalOffset, vector2Ordinals, vector2OrdinalOffset, clusterCount);
-            default -> throw new IllegalStateException("Unsupported vector width: " + PREFERRED_BIT_SIZE);
-        };
+        float[] table = ((FloatArray) codebookPartialSums).array();
+        byte[] c1 = (byte[]) vector1Ordinals.get(), c2 = (byte[]) vector2Ordinals.get();
+        int o1 = vector1Ordinals.offset() + vector1OrdinalOffset, o2 = vector2Ordinals.offset() + vector2OrdinalOffset;
+        if (PREFERRED_BIT_SIZE >= 512) {
+            return pairTable512(table, subspaceCount, c1, o1, c2, o2, clusterCount, scratchInt512.get());
+        }
+        if (PREFERRED_BIT_SIZE >= 256) {
+            return pairTable256(table, subspaceCount, c1, o1, c2, o2, clusterCount, scratchInt256.get());
+        }
+        // Narrower registers have no gather instruction: plain lookups.
+        float sum = 0;
+        for (int m = 0, b = 0, block = clusterCount * (clusterCount + 1) / 2; m < subspaceCount; m++, b += block) {
+            sum += table[b + pairEntry(c1[o1 + m], c2[o2 + m], clusterCount)];
+        }
+        return sum;
     }
 
-    float assembleAndSumPQ_128(
-            VectorFloat<?> data,
-            int subspaceCount,                  // = M
-            ByteSequence<?> baseOffsets1,
-            int baseOffsetsOffset1,
-            ByteSequence<?> baseOffsets2,
-            int baseOffsetsOffset2,
-            int clusterCount                    // = k
-    ) {
-        final int k = clusterCount;
-        final int blockSize = k * (k + 1) / 2;
-        float res = 0f;
-
-        for (int i = 0; i < subspaceCount; i++) {
-            int c1 = Byte.toUnsignedInt(baseOffsets1.get(i + baseOffsetsOffset1));
-            int c2 = Byte.toUnsignedInt(baseOffsets2.get(i + baseOffsetsOffset2));
-            int r = Math.min(c1, c2);
-            int c = Math.max(c1, c2);
-
-            int offsetRow = r * k - (r * (r - 1) / 2);
-            int idxInBlock = offsetRow + (c - r);
-            int base = i * blockSize;
-
-            res += data.get(base + idxInBlock);
+    private static float pairTable512(float[] table, int subspaces, byte[] c1, int o1, byte[] c2, int o2, int k,
+                                        int[] idx) {
+        final int block = k * (k + 1) / 2;
+        // Lane j reads from block j of the 16 that start at the gather's base offset.
+        final IntVector blocks = IntVector.zero(IntVector.SPECIES_512).addIndex(block);
+        FloatVector acc = FloatVector.zero(FloatVector.SPECIES_512);
+        int m = 0;
+        for (; m + 16 <= subspaces; m += 16) {
+            IntVector a = ((IntVector) ByteVector.fromArray(ByteVector.SPECIES_128, c1, o1 + m)
+                    .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)).lanewise(VectorOperators.AND, 0xff);
+            IntVector b = ((IntVector) ByteVector.fromArray(ByteVector.SPECIES_128, c2, o2 + m)
+                    .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)).lanewise(VectorOperators.AND, 0xff);
+            // Entry r * k - r * (r - 1) / 2 + (c - r) of the block, for row r = min and column c = max.
+            IntVector r = a.lanewise(VectorOperators.MIN, b), c = a.lanewise(VectorOperators.MAX, b);
+            r.lanewise(VectorOperators.MUL, k).lanewise(VectorOperators.SUB, r.lanewise(VectorOperators.MUL, r.lanewise(VectorOperators.SUB, 1)).lanewise(VectorOperators.ASHR, 1)).lanewise(VectorOperators.ADD, c.lanewise(VectorOperators.SUB, r)).lanewise(VectorOperators.ADD, blocks).intoArray(idx, 0);
+            acc = acc.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_512, table, m * block, idx, 0));
         }
-
-        return res;
+        // The last few subspaces, with no vectors.
+        float s0 = 0, s1 = 0;
+        int b = m * block;
+        for (; m + 2 <= subspaces; m += 2, b += 2 * block) {
+            s0 += table[b + pairEntry(c1[o1 + m], c2[o2 + m], k)];
+            s1 += table[b + block + pairEntry(c1[o1 + m + 1], c2[o2 + m + 1], k)];
+        }
+        if (m < subspaces) s0 += table[b + pairEntry(c1[o1 + m], c2[o2 + m], k)];
+        return acc.reduceLanes(VectorOperators.ADD) + (s0 + s1);
     }
 
-    float assembleAndSumPQ_256(
-            VectorFloat<?> data,
-            int subspaceCount,                  // = M
-            ByteSequence<?> baseOffsets1,
-            int baseOffsetsOffset1,
-            ByteSequence<?> baseOffsets2,
-            int baseOffsetsOffset2,
-            int clusterCount                    // = k
-    ) {
-        final VectorSpecies<Float> FSPECIES = FloatVector.SPECIES_256;
-        final int LANES = FSPECIES.length();
-        final int k = clusterCount;
-        final int blockSize = k * (k + 1) / 2;
-        final int M = subspaceCount;
-
-        int[] convOffsets = scratchInt256.get();
-        FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
-        FloatVector scale = FloatVector.zero(FloatVector.SPECIES_256).addIndex(blockSize);
-        FloatVector kvec = FloatVector.broadcast(FloatVector.SPECIES_256, k);
-        FloatVector onevec = FloatVector.broadcast(FloatVector.SPECIES_256, 1);
-        FloatVector twovec = FloatVector.broadcast(FloatVector.SPECIES_256, 0.5f);
-
-
-        for (int i = 0; i + LANES <= M; i += LANES) {
-
-            FloatVector c1v = fromByteSequence(ByteVector.SPECIES_64, baseOffsets1, i + baseOffsets1.offset() + baseOffsetsOffset1)
-                    .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
-                    .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_256)
-                    .convertShape(VectorOperators.I2F, FSPECIES, 0)
-                    .reinterpretAsFloats();
-
-            FloatVector c2v = fromByteSequence(ByteVector.SPECIES_64, baseOffsets2, i + baseOffsets2.offset() + baseOffsetsOffset2)
-                    .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
-                    .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_256)
-                    .convertShape(VectorOperators.I2F, FSPECIES, 0)
-                    .reinterpretAsFloats();
-
-            // b) r = min(c1,c2), c = max(c1,c2)
-            var r = c1v.min(c2v);
-            var c = c1v.max(c2v);
-
-            // c) offsetRow = r*k - (r*(r-1))/2
-            var rk = r.mul(kvec);
-            var triangular = r.mul(r.sub(onevec)).mul(twovec);
-            var offsetRow = rk.sub(triangular);
-
-            // d) idxInBlock = offsetRow + (c - r) + (i * blockSize)
-            offsetRow.add(c.sub(r)).add(scale)
-                    .convertShape(VectorOperators.F2I, IntVector.SPECIES_256, 0)
-                    .reinterpretAsInts()
-                    .intoArray(convOffsets, 0);
-
-            // e) gather LANES floats from `partials` at those indices
-            FloatVector chunk = fromVectorFloat(FSPECIES, data, i * blockSize, convOffsets, 0);
-
-            // f) horizontal sum the chunk and add to our scalar accumulator
-            sum = sum.add(chunk);
+    private static float pairTable256(float[] table, int subspaces, byte[] c1, int o1, byte[] c2, int o2, int k,
+                                        int[] idx) {
+        final int block = k * (k + 1) / 2;
+        // Lane j reads from block j of the 8 that start at the gather's base offset.
+        final IntVector blocks = IntVector.zero(IntVector.SPECIES_256).addIndex(block);
+        FloatVector acc = FloatVector.zero(FloatVector.SPECIES_256);
+        int m = 0;
+        for (; m + 8 <= subspaces; m += 8) {
+            IntVector a = ((IntVector) ByteVector.fromArray(ByteVector.SPECIES_64, c1, o1 + m)
+                    .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)).lanewise(VectorOperators.AND, 0xff);
+            IntVector b = ((IntVector) ByteVector.fromArray(ByteVector.SPECIES_64, c2, o2 + m)
+                    .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)).lanewise(VectorOperators.AND, 0xff);
+            // Entry r * k - r * (r - 1) / 2 + (c - r) of the block, for row r = min and column c = max.
+            IntVector r = a.lanewise(VectorOperators.MIN, b), c = a.lanewise(VectorOperators.MAX, b);
+            r.lanewise(VectorOperators.MUL, k).lanewise(VectorOperators.SUB, r.lanewise(VectorOperators.MUL, r.lanewise(VectorOperators.SUB, 1)).lanewise(VectorOperators.ASHR, 1)).lanewise(VectorOperators.ADD, c.lanewise(VectorOperators.SUB, r)).lanewise(VectorOperators.ADD, blocks).intoArray(idx, 0);
+            acc = acc.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_256, table, m * block, idx, 0));
         }
-
-        float res = sum.reduceLanes(VectorOperators.ADD);
-
-        //
-        // 3) Remainder: fall back to your scalar code for i % LANES != 0
-        //
-        for (int i = (M / LANES) * LANES; i < M; i++) {
-            int c1 = Byte.toUnsignedInt(baseOffsets1.get(i + baseOffsetsOffset1));
-            int c2 = Byte.toUnsignedInt(baseOffsets2.get(i + baseOffsetsOffset2));
-            int r = Math.min(c1, c2);
-            int c = Math.max(c1, c2);
-
-            int offsetRow = r * k - (r * (r - 1) / 2);
-            int idxInBlock = offsetRow + (c - r);
-            int base = i * blockSize;
-
-            res += data.get(base + idxInBlock);
+        // The last few subspaces, with no vectors.
+        float s0 = 0, s1 = 0;
+        int b = m * block;
+        for (; m + 2 <= subspaces; m += 2, b += 2 * block) {
+            s0 += table[b + pairEntry(c1[o1 + m], c2[o2 + m], k)];
+            s1 += table[b + block + pairEntry(c1[o1 + m + 1], c2[o2 + m + 1], k)];
         }
-
-        return res;
+        if (m < subspaces) s0 += table[b + pairEntry(c1[o1 + m], c2[o2 + m], k)];
+        return acc.reduceLanes(VectorOperators.ADD) + (s0 + s1);
     }
 
-    float assembleAndSumPQ_512(
-            VectorFloat<?> data,
-            int subspaceCount,                  // = M
-            ByteSequence<?> baseOffsets1,
-            int baseOffsetsOffset1,
-            ByteSequence<?> baseOffsets2,
-            int baseOffsetsOffset2,
-            int clusterCount                    // = k
-    ) {
-        final VectorSpecies<Float> FSPECIES = FloatVector.SPECIES_512;
-        final int LANES = FSPECIES.length();
-        final int k = clusterCount;
-        final int blockSize = k * (k + 1) / 2;
-        final int M = subspaceCount;
+    /** The index of the pair (x, y) in one subspace's upper-triangular block of k * (k + 1) / 2 entries. */
+    private static int pairEntry(byte x, byte y, int k) {
+        int a = Byte.toUnsignedInt(x), b = Byte.toUnsignedInt(y);
+        int r = Math.min(a, b), c = Math.max(a, b);
+        return r * k - (r * (r - 1) >> 1) + (c - r);
+    }
 
-        int[] convOffsets = scratchInt512.get();
-        FloatVector sum = FloatVector.zero(FloatVector.SPECIES_512);
-        FloatVector scale = FloatVector.zero(FloatVector.SPECIES_512).addIndex(blockSize);
-        FloatVector kvec = FloatVector.broadcast(FloatVector.SPECIES_512, k);
-        FloatVector onevec = FloatVector.broadcast(FloatVector.SPECIES_512, 1);
-        FloatVector twovec = FloatVector.broadcast(FloatVector.SPECIES_512, 0.5f);
+                // -----------------------------------------------------------------------
+    // ByteSequence similarity metrics – Panama SIMD implementations
+    //
+    // Strategy: widen signed bytes to int32 via B2I (no AND-mask needed for
+    // signed arithmetic), accumulate products in IntVector lanes, then reduce.
+    // The byte-vector species is 1/4 the width of the int species:
+    //   512-bit int (16 lanes) <- SPECIES_128 bytes
+    //   256-bit int  (8 lanes) <- SPECIES_64  bytes
+    //   128-bit preferred      <- scalar (ByteVector.SPECIES_32 does not exist;
+    //                             128-bit SIMD shows no benefit for this workload)
+    // -----------------------------------------------------------------------
 
-        for (int i = 0; i + LANES <= M; i += LANES) {
-            FloatVector c1v = fromByteSequence(ByteVector.SPECIES_128, baseOffsets1, i + baseOffsets1.offset() + baseOffsetsOffset1)
-                    .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
-                    .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_512)
-                    .convertShape(VectorOperators.I2F, FSPECIES, 0)
-                    .reinterpretAsFloats();
+    /**
+     * Vectorized dot product of two signed int8 byte vectors.
+     */
+    @Override
+    public float dotProduct(ByteSequence<?> a, ByteSequence<?> b) {
+        // Each register size's loop written out in this one method, compiled on its own (too large to inline);
+        // the loops are unchanged.
+        if (PREFERRED_BIT_SIZE == 512) {
+            final int length = a.length();
+            final int step   = ByteVector.SPECIES_128.length(); // 16
+            final int limit  = ByteVector.SPECIES_128.loopBound(length);
+            IntVector acc    = IntVector.zero(IntVector.SPECIES_512);
 
-            FloatVector c2v = fromByteSequence(ByteVector.SPECIES_128, baseOffsets2, i + baseOffsets2.offset() + baseOffsetsOffset2)
-                    .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
-                    .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_512)
-                    .convertShape(VectorOperators.I2F, FSPECIES, 0)
-                    .reinterpretAsFloats();
+            for (int i = 0; i < limit; i += step) {
+                IntVector va = ByteVector.fromArray(ByteVector.SPECIES_128, (byte[]) a.get(), a.offset() + i)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
+                        .reinterpretAsInts();
+                IntVector vb = ByteVector.fromArray(ByteVector.SPECIES_128, (byte[]) b.get(), b.offset() + i)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
+                        .reinterpretAsInts();
+                acc = acc.lanewise(VectorOperators.ADD, va.lanewise(VectorOperators.MUL, vb));
+            }
 
-            // b) r = min(c1,c2), c = max(c1,c2)
-            var r = c1v.min(c2v);
-            var c = c1v.max(c2v);
+            int result = acc.reduceLanes(VectorOperators.ADD);
+            for (int i = limit; i < length; i++) {
+                result += a.get(i) * b.get(i);
+            }
+            return result;
+        } else if (PREFERRED_BIT_SIZE == 256) {
+            final int length = a.length();
+            final int step   = ByteVector.SPECIES_64.length(); // 8
+            final int limit  = ByteVector.SPECIES_64.loopBound(length);
+            IntVector acc    = IntVector.zero(IntVector.SPECIES_256);
 
-            // c) offsetRow = r*k - (r*(r-1))/2
-            var rk = r.mul(kvec);
-            var triangular = r.mul(r.sub(onevec)).mul(twovec);
-            var offsetRow = rk.sub(triangular);
+            for (int i = 0; i < limit; i += step) {
+                IntVector va = ByteVector.fromArray(ByteVector.SPECIES_64, (byte[]) a.get(), a.offset() + i)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
+                        .reinterpretAsInts();
+                IntVector vb = ByteVector.fromArray(ByteVector.SPECIES_64, (byte[]) b.get(), b.offset() + i)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
+                        .reinterpretAsInts();
+                acc = acc.lanewise(VectorOperators.ADD, va.lanewise(VectorOperators.MUL, vb));
+            }
 
-            // d) idxInBlock = offsetRow + (c - r) + (i * blockSize)
-            offsetRow.add(c.sub(r)).add(scale)
-                    .convertShape(VectorOperators.F2I, IntVector.SPECIES_512, 0)
-                    .reinterpretAsInts()
-                    .intoArray(convOffsets, 0);
-
-            // e) gather LANES floats from `partials` at those indices
-            FloatVector chunk = fromVectorFloat(FSPECIES, data, i * blockSize, convOffsets, 0);
-
-            // f) horizontal sum the chunk and add to our scalar accumulator
-            sum = sum.add(chunk);
+            int result = acc.reduceLanes(VectorOperators.ADD);
+            for (int i = limit; i < length; i++) {
+                result += a.get(i) * b.get(i);
+            }
+            return result;
+        } else {
+            // ByteVector.SPECIES_32 does not exist; scalar is fastest at 128-bit width
+            final int length = a.length();
+            int result = 0;
+            for (int i = 0; i < length; i++) {
+                result += a.get(i) * b.get(i);
+            }
+            return result;
         }
-
-        float res = sum.reduceLanes(VectorOperators.ADD);
-
-        //
-        // 3) Remainder: fall back to your scalar code for i % LANES != 0
-        //
-        for (int i = (M / LANES) * LANES; i < M; i++) {
-            int c1 = Byte.toUnsignedInt(baseOffsets1.get(i + baseOffsetsOffset1));
-            int c2 = Byte.toUnsignedInt(baseOffsets2.get(i + baseOffsetsOffset2));
-            int r = Math.min(c1, c2);
-            int c = Math.max(c1, c2);
-
-            int offsetRow = r * k - (r * (r - 1) / 2);
-            int idxInBlock = offsetRow + (c - r);
-            int base = i * blockSize;
-
-            res += data.get(base + idxInBlock);
-        }
-
-        return res;
     }
 
     /**
-     * Vectorized calculation of Hamming distance for two arrays of long integers.
-     * Both arrays should have the same length.
-     *
-     * @param a The first array
-     * @param b The second array
-     * @return The Hamming distance
+     * Vectorized sum of squared differences between two signed int8 byte vectors.
      */
+    @Override
+    public float squareDistance(ByteSequence<?> a, ByteSequence<?> b) {
+        // Each register size's loop written out in this one method, compiled on its own (too large to inline);
+        // the loops are unchanged.
+        if (PREFERRED_BIT_SIZE == 512) {
+            final int length = a.length();
+            final int step   = ByteVector.SPECIES_128.length();
+            final int limit  = ByteVector.SPECIES_128.loopBound(length);
+            IntVector acc    = IntVector.zero(IntVector.SPECIES_512);
+
+            for (int i = 0; i < limit; i += step) {
+                IntVector va   = ByteVector.fromArray(ByteVector.SPECIES_128, (byte[]) a.get(), a.offset() + i)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
+                        .reinterpretAsInts();
+                IntVector vb   = ByteVector.fromArray(ByteVector.SPECIES_128, (byte[]) b.get(), b.offset() + i)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
+                        .reinterpretAsInts();
+                IntVector diff = va.lanewise(VectorOperators.SUB, vb);
+                acc = acc.lanewise(VectorOperators.ADD, diff.lanewise(VectorOperators.MUL, diff));
+            }
+
+            int result = acc.reduceLanes(VectorOperators.ADD);
+            for (int i = limit; i < length; i++) {
+                int diff = a.get(i) - b.get(i);
+                result += diff * diff;
+            }
+            return result;
+        } else if (PREFERRED_BIT_SIZE == 256) {
+            final int length = a.length();
+            final int step   = ByteVector.SPECIES_64.length();
+            final int limit  = ByteVector.SPECIES_64.loopBound(length);
+            IntVector acc    = IntVector.zero(IntVector.SPECIES_256);
+
+            for (int i = 0; i < limit; i += step) {
+                IntVector va   = ByteVector.fromArray(ByteVector.SPECIES_64, (byte[]) a.get(), a.offset() + i)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
+                        .reinterpretAsInts();
+                IntVector vb   = ByteVector.fromArray(ByteVector.SPECIES_64, (byte[]) b.get(), b.offset() + i)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
+                        .reinterpretAsInts();
+                IntVector diff = va.lanewise(VectorOperators.SUB, vb);
+                acc = acc.lanewise(VectorOperators.ADD, diff.lanewise(VectorOperators.MUL, diff));
+            }
+
+            int result = acc.reduceLanes(VectorOperators.ADD);
+            for (int i = limit; i < length; i++) {
+                int diff = a.get(i) - b.get(i);
+                result += diff * diff;
+            }
+            return result;
+        } else {
+            // ByteVector.SPECIES_32 does not exist; scalar is fastest at 128-bit width
+            final int length = a.length();
+            int result = 0;
+            for (int i = 0; i < length; i++) {
+                int diff = a.get(i) - b.get(i);
+                result += diff * diff;
+            }
+            return result;
+        }
+    }
+
+    /**
+     * Vectorized cosine similarity between two signed int8 byte vectors.
+     */
+    @Override
+    public float cosine(ByteSequence<?> a, ByteSequence<?> b) {
+        // Each register size's loop written out in this one method, compiled on its own (too large to inline);
+        // the loops are unchanged.
+        if (PREFERRED_BIT_SIZE == 512) {
+            final int length = a.length();
+            final int step   = ByteVector.SPECIES_128.length();
+            final int limit  = ByteVector.SPECIES_128.loopBound(length);
+            IntVector dot    = IntVector.zero(IntVector.SPECIES_512);
+            IntVector normA  = IntVector.zero(IntVector.SPECIES_512);
+            IntVector normB  = IntVector.zero(IntVector.SPECIES_512);
+
+            for (int i = 0; i < limit; i += step) {
+                IntVector va = ByteVector.fromArray(ByteVector.SPECIES_128, (byte[]) a.get(), a.offset() + i)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
+                        .reinterpretAsInts();
+                IntVector vb = ByteVector.fromArray(ByteVector.SPECIES_128, (byte[]) b.get(), b.offset() + i)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
+                        .reinterpretAsInts();
+                dot   = dot.lanewise(VectorOperators.ADD, va.lanewise(VectorOperators.MUL, vb));
+                normA = normA.lanewise(VectorOperators.ADD, va.lanewise(VectorOperators.MUL, va));
+                normB = normB.lanewise(VectorOperators.ADD, vb.lanewise(VectorOperators.MUL, vb));
+            }
+
+            long dotResult   = dot.reduceLanes(VectorOperators.ADD);
+            long normAResult = normA.reduceLanes(VectorOperators.ADD);
+            long normBResult = normB.reduceLanes(VectorOperators.ADD);
+
+            for (int i = limit; i < length; i++) {
+                int ai = a.get(i), bi = b.get(i);
+                dotResult   += ai * bi;
+                normAResult += ai * ai;
+                normBResult += bi * bi;
+            }
+            return (float) (dotResult / Math.sqrt((double) normAResult * normBResult));
+        } else if (PREFERRED_BIT_SIZE == 256) {
+            final int length = a.length();
+            final int step   = ByteVector.SPECIES_64.length();
+            final int limit  = ByteVector.SPECIES_64.loopBound(length);
+            IntVector dot    = IntVector.zero(IntVector.SPECIES_256);
+            IntVector normA  = IntVector.zero(IntVector.SPECIES_256);
+            IntVector normB  = IntVector.zero(IntVector.SPECIES_256);
+
+            for (int i = 0; i < limit; i += step) {
+                IntVector va = ByteVector.fromArray(ByteVector.SPECIES_64, (byte[]) a.get(), a.offset() + i)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
+                        .reinterpretAsInts();
+                IntVector vb = ByteVector.fromArray(ByteVector.SPECIES_64, (byte[]) b.get(), b.offset() + i)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
+                        .reinterpretAsInts();
+                dot   = dot.lanewise(VectorOperators.ADD, va.lanewise(VectorOperators.MUL, vb));
+                normA = normA.lanewise(VectorOperators.ADD, va.lanewise(VectorOperators.MUL, va));
+                normB = normB.lanewise(VectorOperators.ADD, vb.lanewise(VectorOperators.MUL, vb));
+            }
+
+            long dotResult   = dot.reduceLanes(VectorOperators.ADD);
+            long normAResult = normA.reduceLanes(VectorOperators.ADD);
+            long normBResult = normB.reduceLanes(VectorOperators.ADD);
+
+            for (int i = limit; i < length; i++) {
+                int ai = a.get(i), bi = b.get(i);
+                dotResult   += ai * bi;
+                normAResult += ai * ai;
+                normBResult += bi * bi;
+            }
+            return (float) (dotResult / Math.sqrt((double) normAResult * normBResult));
+        } else {
+            // ByteVector.SPECIES_32 does not exist; scalar is fastest at 128-bit width
+            final int length = a.length();
+            long dotResult = 0, normAResult = 0, normBResult = 0;
+            for (int i = 0; i < length; i++) {
+                int ai = a.get(i), bi = b.get(i);
+                dotResult   += ai * bi;
+                normAResult += ai * ai;
+                normBResult += bi * bi;
+            }
+            return (float) (dotResult / Math.sqrt((double) normAResult * normBResult));
+        }
+    }
+
     @Override
     public int hammingDistance(long[] a, long[] b) {
         var sum = LongVector.zero(LongVector.SPECIES_PREFERRED);
@@ -1483,7 +3539,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             var vb = LongVector.fromArray(LongVector.SPECIES_PREFERRED, b, i);
 
             var xorResult = va.lanewise(VectorOperators.XOR, vb);
-            sum = sum.add(xorResult.lanewise(VectorOperators.BIT_COUNT));
+            sum = sum.lanewise(VectorOperators.ADD, xorResult.lanewise(VectorOperators.BIT_COUNT));
         }
 
         int res = (int) sum.reduceLanes(VectorOperators.ADD);
@@ -1501,8 +3557,8 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         var accum = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, -Float.MAX_VALUE);
         int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(v.length());
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v, i);
-            accum = accum.max(a);
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v), i);
+            accum = accum.lanewise(VectorOperators.MAX, a);
         }
         float max = accum.reduceLanes(VectorOperators.MAX);
         for (int i = vectorizedLength; i < v.length(); i++) {
@@ -1516,8 +3572,8 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         var accum = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, Float.MAX_VALUE);
         int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(v.length());
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = fromVectorFloat(FloatVector.SPECIES_PREFERRED, v, i);
-            accum = accum.min(a);
+            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v), i);
+            accum = accum.lanewise(VectorOperators.MIN, a);
         }
         float min = accum.reduceLanes(VectorOperators.MIN);
         for (int i = vectorizedLength; i < v.length(); i++) {
@@ -1545,104 +3601,94 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         return Byte.toUnsignedInt(shuffles.get(offset + blockSize * codebookPosition + positionWithinBlock));
     }
 
+    /** As {@link #assembleAndSum}: every register size's loop in this one method, compiled on its own; loops unchanged. */
     @Override
     public float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude) {
-        return switch (PREFERRED_BIT_SIZE) {
-            case 512 ->
-                    pqDecodedCosineSimilarity512(encoded, encodedOffset, encodedLength, clusterCount, partialSums, aMagnitude, bMagnitude);
-            case 256 ->
-                    pqDecodedCosineSimilarity256(encoded, encodedOffset, encodedLength, clusterCount, partialSums, aMagnitude, bMagnitude);
-            case 128 ->
-                    pqDecodedCosineSimilarity128(encoded, encodedOffset, encodedLength, clusterCount, partialSums, aMagnitude, bMagnitude);
-            default -> throw new IllegalStateException("Unsupported vector width: " + PREFERRED_BIT_SIZE);
-        };
-    }
+        if (PREFERRED_BIT_SIZE == 512) {
+            var sum = FloatVector.zero(FloatVector.SPECIES_512);
+            var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_512);
 
-    float pqDecodedCosineSimilarity512(ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude) {
-        var sum = FloatVector.zero(FloatVector.SPECIES_512);
-        var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_512);
+            int[] convOffsets = scratchInt512.get();
+            int i = 0;
+            int limit = i + ByteVector.SPECIES_128.loopBound(encodedLength);
 
-        int[] convOffsets = scratchInt512.get();
-        int i = 0;
-        int limit = i + ByteVector.SPECIES_128.loopBound(baseOffsetsLength);
+            var scale = IntVector.zero(IntVector.SPECIES_512).addIndex(clusterCount);
 
-        var scale = IntVector.zero(IntVector.SPECIES_512).addIndex(clusterCount);
+            for (; i < limit; i += ByteVector.SPECIES_128.length()) {
 
-        for (; i < limit; i += ByteVector.SPECIES_128.length()) {
+                ByteVector.fromArray(ByteVector.SPECIES_128, (byte[]) encoded.get(), i + encoded.offset() + encodedOffset)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
+                        .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_512)
+                        .reinterpretAsInts()
+                        .add(scale)
+                        .intoArray(convOffsets, 0);
 
-            fromByteSequence(ByteVector.SPECIES_128, baseOffsets, i + baseOffsets.offset() + baseOffsetsOffset)
-                    .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
-                    .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_512)
-                    .reinterpretAsInts()
-                    .add(scale)
-                    .intoArray(convOffsets, 0);
+                var offset = i * clusterCount;
+                sum = sum.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_512, arr(partialSums), offset, convOffsets, 0));
+                vaMagnitude = vaMagnitude.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_512, arr(aMagnitude), offset, convOffsets, 0));
+            }
 
-            var offset = i * clusterCount;
-            sum = sum.add(fromVectorFloat(FloatVector.SPECIES_512, partialSums, offset, convOffsets, 0));
-            vaMagnitude = vaMagnitude.add(fromVectorFloat(FloatVector.SPECIES_512, aMagnitude, offset, convOffsets, 0));
+            float sumResult = sum.reduceLanes(VectorOperators.ADD);
+            float aMagnitudeResult = vaMagnitude.reduceLanes(VectorOperators.ADD);
+
+            for (; i < encodedLength; i++) {
+                int offset = clusterCount * i + Byte.toUnsignedInt(encoded.get(i + encodedOffset));
+                sumResult += partialSums.get(offset);
+                aMagnitudeResult += aMagnitude.get(offset);
+            }
+
+            return (float) (sumResult / Math.sqrt(aMagnitudeResult * bMagnitude));
         }
+        if (PREFERRED_BIT_SIZE == 256) {
+            var sum = FloatVector.zero(FloatVector.SPECIES_256);
+            var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_256);
 
-        float sumResult = sum.reduceLanes(VectorOperators.ADD);
-        float aMagnitudeResult = vaMagnitude.reduceLanes(VectorOperators.ADD);
+            int[] convOffsets = scratchInt256.get();
+            int i = 0;
+            int limit = ByteVector.SPECIES_64.loopBound(encodedLength);
 
-        for (; i < baseOffsetsLength; i++) {
-            int offset = clusterCount * i + Byte.toUnsignedInt(baseOffsets.get(i + baseOffsetsOffset));
-            sumResult += partialSums.get(offset);
-            aMagnitudeResult += aMagnitude.get(offset);
+            var scale = IntVector.zero(IntVector.SPECIES_256).addIndex(clusterCount);
+
+            for (; i < limit; i += ByteVector.SPECIES_64.length()) {
+
+                ByteVector.fromArray(ByteVector.SPECIES_64, (byte[]) encoded.get(), i + encoded.offset() + encodedOffset)
+                        .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
+                        .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_256)
+                        .reinterpretAsInts()
+                        .add(scale)
+                        .intoArray(convOffsets, 0);
+
+                var offset = i * clusterCount;
+                sum = sum.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_256, arr(partialSums), offset, convOffsets, 0));
+                vaMagnitude = vaMagnitude.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_256, arr(aMagnitude), offset, convOffsets, 0));
+            }
+
+            float sumResult = sum.reduceLanes(VectorOperators.ADD);
+            float aMagnitudeResult = vaMagnitude.reduceLanes(VectorOperators.ADD);
+
+            for (; i < encodedLength; i++) {
+                int offset = clusterCount * i + Byte.toUnsignedInt(encoded.get(i + encodedOffset));
+                sumResult += partialSums.get(offset);
+                aMagnitudeResult += aMagnitude.get(offset);
+            }
+
+            return (float) (sumResult / Math.sqrt(aMagnitudeResult * bMagnitude));
         }
+        if (PREFERRED_BIT_SIZE == 128) {
+            // benchmarking showed that a 128-bit SIMD implementation performed worse than scalar
+            float sum = 0.0f;
+            float aMag = 0.0f;
 
-        return (float) (sumResult / Math.sqrt(aMagnitudeResult * bMagnitude));
-    }
+            for (int m = 0; m < encodedLength; ++m) {
+                int centroidIndex = Byte.toUnsignedInt(encoded.get(m + encodedOffset));
+                var index = m * clusterCount + centroidIndex;
+                sum += partialSums.get(index);
+                aMag += aMagnitude.get(index);
+            }
 
-    float pqDecodedCosineSimilarity256(ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude) {
-        var sum = FloatVector.zero(FloatVector.SPECIES_256);
-        var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_256);
-
-        int[] convOffsets = scratchInt256.get();
-        int i = 0;
-        int limit = ByteVector.SPECIES_64.loopBound(baseOffsetsLength);
-
-        var scale = IntVector.zero(IntVector.SPECIES_256).addIndex(clusterCount);
-
-        for (; i < limit; i += ByteVector.SPECIES_64.length()) {
-
-            fromByteSequence(ByteVector.SPECIES_64, baseOffsets, i + baseOffsets.offset() + baseOffsetsOffset)
-                    .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
-                    .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_256)
-                    .reinterpretAsInts()
-                    .add(scale)
-                    .intoArray(convOffsets, 0);
-
-            var offset = i * clusterCount;
-            sum = sum.add(fromVectorFloat(FloatVector.SPECIES_256, partialSums, offset, convOffsets, 0));
-            vaMagnitude = vaMagnitude.add(fromVectorFloat(FloatVector.SPECIES_256, aMagnitude, offset, convOffsets, 0));
+            return (float) (sum / Math.sqrt(aMag * bMagnitude));
         }
-
-        float sumResult = sum.reduceLanes(VectorOperators.ADD);
-        float aMagnitudeResult = vaMagnitude.reduceLanes(VectorOperators.ADD);
-
-        for (; i < baseOffsetsLength; i++) {
-            int offset = clusterCount * i + Byte.toUnsignedInt(baseOffsets.get(i + baseOffsetsOffset));
-            sumResult += partialSums.get(offset);
-            aMagnitudeResult += aMagnitude.get(offset);
-        }
-
-        return (float) (sumResult / Math.sqrt(aMagnitudeResult * bMagnitude));
-    }
-
-    float pqDecodedCosineSimilarity128(ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude) {
-        // benchmarking showed that a 128-bit SIMD implementation performed worse than scalar
-        float sum = 0.0f;
-        float aMag = 0.0f;
-
-        for (int m = 0; m < baseOffsetsLength; ++m) {
-            int centroidIndex = Byte.toUnsignedInt(baseOffsets.get(m + baseOffsetsOffset));
-            var index = m * clusterCount + centroidIndex;
-            sum += partialSums.get(index);
-            aMag += aMagnitude.get(index);
-        }
-
-        return (float) (sum / Math.sqrt(aMag * bMagnitude));
+        throw new IllegalStateException("Unsupported vector width: " + PREFERRED_BIT_SIZE);
     }
 
     //---------------------------------------------
@@ -1652,19 +3698,6 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     static final FloatVector const1f = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, 1.f);
     static final FloatVector const05f = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, 0.5f);
 
-    FloatVector logisticNQT(FloatVector vector, float alpha, float x0) {
-        FloatVector temp = vector.fma(alpha, -alpha * x0);
-        VectorMask<Float> isPositive = temp.test(VectorOperators.IS_NEGATIVE).not();
-        IntVector p = temp.add(1, isPositive)
-                .convert(VectorOperators.F2I, 0)
-                .reinterpretAsInts();
-        FloatVector e = p.convert(VectorOperators.I2F, 0).reinterpretAsFloats();
-        IntVector m = temp.sub(e).fma(0.5f, 1).reinterpretAsInts();
-
-        temp = m.add(p.lanewise(VectorOperators.LSHL, 23)).reinterpretAsFloats();  // temp = m * 2^p
-        return temp.div(temp.add(1));
-    }
-
     float logisticNQT(float value, float alpha, float x0) {
         float temp = Math.fma(value, alpha, -alpha * x0);
         int p = (int) Math.floor(temp + 1);
@@ -1672,19 +3705,6 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
         temp = Float.intBitsToFloat(m + (p << 23));  // temp = m * 2^p
         return temp / (temp + 1);
-    }
-
-    FloatVector logitNQT(FloatVector vector, float inverseAlpha, float x0) {
-        FloatVector z = vector.div(const1f.sub(vector));
-
-        IntVector temp = z.reinterpretAsInts();
-        FloatVector p = temp.and(0x7f800000)
-                .lanewise(VectorOperators.LSHR, 23).sub(128)
-                .convert(VectorOperators.I2F, 0)
-                .reinterpretAsFloats();
-        FloatVector m = temp.lanewise(VectorOperators.AND, 0x007fffff).add(0x3f800000).reinterpretAsFloats();
-
-        return m.add(p).fma(inverseAlpha, x0);
     }
 
     float logitNQT(float value, float inverseAlpha, float x0) {
@@ -1698,35 +3718,11 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         return Math.fma(m + p, inverseAlpha, x0);
     }
 
-    FloatVector nvqDequantize8bit(ByteVector bytes, float inverseAlpha, float x0, float logisticScale, float logisticBias, int part) {
-        /*
-         * We unpack the vector using the FastLanes strategy:
-         * https://www.vldb.org/pvldb/vol16/p2132-afroozeh.pdf?ref=blog.lancedb.com
-         *
-         * We treat the ByteVector bytes as a vector of integers.
-         * | Int0                    | Int1                    | ...
-         * | Byte3 Byte2 Byte1 Byte0 | Byte3 Byte2 Byte1 Byte0 | ...
-         *
-         * The argument part indicates which byte we want to extract from each integer.
-         * With part=0, we extract
-         *      Int0\Byte0, Int1\Byte0, etc.
-         * With part=1, we shift by 8 bits and then extract
-         *      Int0\Byte1, Int1\Byte1, etc.
-         * With part=2, we shift by 16 bits and then extract
-         *      Int0\Byte2, Int1\Byte2, etc.
-         * With part=3, we shift by 24 bits and then extract
-         *      Int0\Byte3, Int1\Byte3, etc.
-         */
-        var arr = bytes.reinterpretAsInts()
-                .lanewise(VectorOperators.LSHR, 8 * part)
-                .lanewise(VectorOperators.AND, 0xff)
-                .convert(VectorOperators.I2F, 0)
-                .reinterpretAsFloats();
-
-        arr = arr.fma(logisticScale, logisticBias);
-        return logitNQT(arr, inverseAlpha, x0);
-    }
-
+    // The 8-bit codes are unpacked FastLanes-style (https://www.vldb.org/pvldb/vol16/p2132-afroozeh.pdf): a byte
+    // vector is read as int lanes, and part j of a block holds byte j of every lane (shifted right by 8 * j, masked
+    // to 0xff). nvqShuffleQueryInPlace8bit puts the query in the same order. The logistic and logit steps are written
+    // out in each kernel rather than called, so no vector is passed to or returned from a method that might not be
+    // inlined; the arithmetic is the same as in the scalar logisticNQT and logitNQT.
     @Override
     public void nvqQuantize8bit(VectorFloat<?> vector, float alpha, float x0, float minValue, float maxValue, ByteSequence<?> destination) {
         final int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(vector.length());
@@ -1739,14 +3735,20 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         var invLogisticScale = 255 / (logisticNQT(maxValue, scaledAlpha, scaledX0) - logisticBias);
 
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var arr = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vector, i);
-            arr = logisticNQT(arr, scaledAlpha, scaledX0);
-            arr = arr.sub(logisticBias).mul(invLogisticScale);
-            var bytes = arr.add(const05f)
+            // logisticNQT, written out in place (see the scalar version)
+            var x = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i);
+            var lt = x.lanewise(VectorOperators.FMA, scaledAlpha, -scaledAlpha * scaledX0);
+            var lp = lt.lanewise(VectorOperators.ADD, 1, lt.test(VectorOperators.IS_NEGATIVE).not())
+                    .convert(VectorOperators.F2I, 0).reinterpretAsInts();
+            var lm = lt.lanewise(VectorOperators.SUB, lp.convert(VectorOperators.I2F, 0).reinterpretAsFloats()).lanewise(VectorOperators.FMA, 0.5f, 1).reinterpretAsInts();
+            lt = lm.lanewise(VectorOperators.ADD, lp.lanewise(VectorOperators.LSHL, 23)).reinterpretAsFloats();
+            var arr = lt.lanewise(VectorOperators.DIV, lt.lanewise(VectorOperators.ADD, 1));
+            arr = arr.lanewise(VectorOperators.SUB, logisticBias).lanewise(VectorOperators.MUL, invLogisticScale);
+            var bytes = arr.lanewise(VectorOperators.ADD, const05f)
                     .convertShape(VectorOperators.F2B, ByteVector.SPECIES_PREFERRED, 0)
                     .reinterpretAsBytes();
 
-            intoByteSequence(bytes, destination, i, mask);
+            bytes.intoArray((byte[]) destination.get(), i, mask);
         }
 
         // Process the tail
@@ -1776,19 +3778,29 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         var invLogisticScale = 1 / logisticScale;
 
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var arr = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vector, i);
-            var recArr = logisticNQT(arr, scaledAlpha, scaledX0);
-            recArr = recArr.sub(logisticBias).mul(invLogisticScale);
-            recArr = recArr.add(const05f)
+            // logisticNQT, written out in place (see the scalar version)
+            var arr = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i);
+            var lt = arr.lanewise(VectorOperators.FMA, scaledAlpha, -scaledAlpha * scaledX0);
+            var lp = lt.lanewise(VectorOperators.ADD, 1, lt.test(VectorOperators.IS_NEGATIVE).not())
+                    .convert(VectorOperators.F2I, 0).reinterpretAsInts();
+            var lm = lt.lanewise(VectorOperators.SUB, lp.convert(VectorOperators.I2F, 0).reinterpretAsFloats()).lanewise(VectorOperators.FMA, 0.5f, 1).reinterpretAsInts();
+            lt = lm.lanewise(VectorOperators.ADD, lp.lanewise(VectorOperators.LSHL, 23)).reinterpretAsFloats();
+            var lr = lt.lanewise(VectorOperators.DIV, lt.lanewise(VectorOperators.ADD, 1));
+            var rq = lr.lanewise(VectorOperators.SUB, logisticBias).lanewise(VectorOperators.MUL, invLogisticScale).lanewise(VectorOperators.ADD, const05f)
                     .convert(VectorOperators.F2I, 0)
                     .reinterpretAsInts()
                     .convert(VectorOperators.I2F, 0)
-                    .reinterpretAsFloats();
-            recArr = recArr.fma(logisticScale, logisticBias);
-            recArr = logitNQT(recArr, invScaledAlpha, scaledX0);
+                    .reinterpretAsFloats()
+                    .fma(logisticScale, logisticBias);
+            // logitNQT, written out in place (see the scalar version)
+            var zrecArr = rq.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, rq)).reinterpretAsInts();
+            var precArr = zrecArr.lanewise(VectorOperators.AND, 0x7f800000).lanewise(VectorOperators.LSHR, 23).lanewise(VectorOperators.SUB, 128)
+                    .convert(VectorOperators.I2F, 0).reinterpretAsFloats();
+            var recArr = zrecArr.lanewise(VectorOperators.AND, 0x007fffff).lanewise(VectorOperators.ADD, 0x3f800000).reinterpretAsFloats()
+                    .add(precArr).lanewise(VectorOperators.FMA, invScaledAlpha, scaledX0);
 
-            var diff = arr.sub(recArr);
-            squaredSumVec = diff.fma(diff, squaredSumVec);
+            var diff = arr.lanewise(VectorOperators.SUB, recArr);
+            squaredSumVec = diff.lanewise(VectorOperators.FMA, diff, squaredSumVec);
         }
 
         float squaredSum = squaredSumVec.reduceLanes(VectorOperators.ADD);
@@ -1820,17 +3832,17 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         FloatVector squaredSumVec = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
 
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var arr = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vector, i);
-            var recArr = arr.sub(minValue).mul(constant / delta);
-            recArr = recArr.add(const05f)
+            var arr = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i);
+            var recArr = arr.lanewise(VectorOperators.SUB, minValue).lanewise(VectorOperators.MUL, constant / delta);
+            recArr = recArr.lanewise(VectorOperators.ADD, const05f)
                     .convert(VectorOperators.F2I, 0)
                     .reinterpretAsInts()
                     .convert(VectorOperators.I2F, 0)
                     .reinterpretAsFloats();
-            recArr = recArr.fma(delta / constant, minValue);
+            recArr = recArr.lanewise(VectorOperators.FMA, delta / constant, minValue);
 
-            var diff = arr.sub(recArr);
-            squaredSumVec = diff.fma(diff, squaredSumVec);
+            var diff = arr.lanewise(VectorOperators.SUB, recArr);
+            squaredSumVec = diff.lanewise(VectorOperators.FMA, diff, squaredSumVec);
         }
 
         float squaredSum = squaredSumVec.reduceLanes(VectorOperators.ADD);
@@ -1866,14 +3878,22 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         var logisticScale = (logisticNQT(maxValue, scaledAlpha, scaledX0) - logisticBias) / 255;
 
         for (int i = 0; i < vectorizedLength; i += ByteVector.SPECIES_PREFERRED.length()) {
-            var byteArr = fromByteSequence(ByteVector.SPECIES_PREFERRED, quantizedVector, i);
+            var byteArr = ByteVector.fromArray(ByteVector.SPECIES_PREFERRED, (byte[]) quantizedVector.get(), i);
 
             for (int j = 0; j < 4; j++) {
-                var v1 = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vector, i + floatStep * j);
-                var v2 = nvqDequantize8bit(byteArr, invScaledAlpha, scaledX0, logisticScale, logisticBias, j);
+                var v1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i + floatStep * j);
+                // Byte j of each int lane (see the note above nvqQuantize8bit), scaled back from 0..255
+                var qv2 = byteArr.reinterpretAsInts().lanewise(VectorOperators.LSHR, 8 * j).lanewise(VectorOperators.AND, 0xff)
+                        .convert(VectorOperators.I2F, 0).reinterpretAsFloats().lanewise(VectorOperators.FMA, logisticScale, logisticBias);
+                // logitNQT, written out in place (see the scalar version)
+                var zv2 = qv2.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, qv2)).reinterpretAsInts();
+                var pv2 = zv2.lanewise(VectorOperators.AND, 0x7f800000).lanewise(VectorOperators.LSHR, 23).lanewise(VectorOperators.SUB, 128)
+                        .convert(VectorOperators.I2F, 0).reinterpretAsFloats();
+                var v2 = zv2.lanewise(VectorOperators.AND, 0x007fffff).lanewise(VectorOperators.ADD, 0x3f800000).reinterpretAsFloats()
+                        .add(pv2).lanewise(VectorOperators.FMA, invScaledAlpha, scaledX0);
 
-                var diff = v1.sub(v2);
-                squaredSumVec = diff.fma(diff, squaredSumVec);
+                var diff = v1.lanewise(VectorOperators.SUB, v2);
+                squaredSumVec = diff.lanewise(VectorOperators.FMA, diff, squaredSumVec);
             }
         }
 
@@ -1907,14 +3927,21 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         var logisticBias = logisticNQT(minValue, scaledAlpha, scaledX0);
         var logisticScale = (logisticNQT(maxValue, scaledAlpha, scaledX0) - logisticBias) / 255;
 
-
         for (int i = 0; i < vectorizedLength; i += ByteVector.SPECIES_PREFERRED.length()) {
-            var byteArr = fromByteSequence(ByteVector.SPECIES_PREFERRED, quantizedVector, i);
+            var byteArr = ByteVector.fromArray(ByteVector.SPECIES_PREFERRED, (byte[]) quantizedVector.get(), i);
 
             for (int j = 0; j < 4; j++) {
-                var v1 = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vector, i + floatStep * j);
-                var v2 = nvqDequantize8bit(byteArr, invScaledAlpha, scaledX0, logisticScale, logisticBias, j);
-                dotProdVec = v1.fma(v2, dotProdVec);
+                var v1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i + floatStep * j);
+                // Byte j of each int lane (see the note above nvqQuantize8bit), scaled back from 0..255
+                var qv2 = byteArr.reinterpretAsInts().lanewise(VectorOperators.LSHR, 8 * j).lanewise(VectorOperators.AND, 0xff)
+                        .convert(VectorOperators.I2F, 0).reinterpretAsFloats().lanewise(VectorOperators.FMA, logisticScale, logisticBias);
+                // logitNQT, written out in place (see the scalar version)
+                var zv2 = qv2.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, qv2)).reinterpretAsInts();
+                var pv2 = zv2.lanewise(VectorOperators.AND, 0x7f800000).lanewise(VectorOperators.LSHR, 23).lanewise(VectorOperators.SUB, 128)
+                        .convert(VectorOperators.I2F, 0).reinterpretAsFloats();
+                var v2 = zv2.lanewise(VectorOperators.AND, 0x007fffff).lanewise(VectorOperators.ADD, 0x3f800000).reinterpretAsFloats()
+                        .add(pv2).lanewise(VectorOperators.FMA, invScaledAlpha, scaledX0);
+                dotProdVec = v1.lanewise(VectorOperators.FMA, v2, dotProdVec);
             }
         }
 
@@ -1954,17 +3981,24 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         int floatStep = FloatVector.SPECIES_PREFERRED.length();
 
         for (int i = 0; i < vectorizedLength; i += ByteVector.SPECIES_PREFERRED.length()) {
-            var byteArr = fromByteSequence(ByteVector.SPECIES_PREFERRED, quantizedVector, i);
+            var byteArr = ByteVector.fromArray(ByteVector.SPECIES_PREFERRED, (byte[]) quantizedVector.get(), i);
 
             for (int j = 0; j < 4; j++) {
-                var va = fromVectorFloat(FloatVector.SPECIES_PREFERRED, vector, i + floatStep * j);
-                var vb = nvqDequantize8bit(byteArr, invScaledAlpha, scaledX0, logisticScale, logisticBias, j);
+                var va = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i + floatStep * j);
+                // Byte j of each int lane (see the note above nvqQuantize8bit), scaled back from 0..255
+                var qvd = byteArr.reinterpretAsInts().lanewise(VectorOperators.LSHR, 8 * j).lanewise(VectorOperators.AND, 0xff)
+                        .convert(VectorOperators.I2F, 0).reinterpretAsFloats().lanewise(VectorOperators.FMA, logisticScale, logisticBias);
+                // logitNQT, written out in place (see the scalar version)
+                var zvd = qvd.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, qvd)).reinterpretAsInts();
+                var pvd = zvd.lanewise(VectorOperators.AND, 0x7f800000).lanewise(VectorOperators.LSHR, 23).lanewise(VectorOperators.SUB, 128)
+                        .convert(VectorOperators.I2F, 0).reinterpretAsFloats();
+                var vd = zvd.lanewise(VectorOperators.AND, 0x007fffff).lanewise(VectorOperators.ADD, 0x3f800000).reinterpretAsFloats()
+                        .add(pvd).lanewise(VectorOperators.FMA, invScaledAlpha, scaledX0);
 
-                var vCentroid = fromVectorFloat(FloatVector.SPECIES_PREFERRED, centroid, i + floatStep * j);
-                vb = vb.add(vCentroid);
+                var vb = vd.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(centroid), i + floatStep * j));
 
-                vsum = va.fma(vb, vsum);
-                vbMagnitude = vb.fma(vb, vbMagnitude);
+                vsum = va.lanewise(VectorOperators.FMA, vb, vsum);
+                vbMagnitude = vb.lanewise(VectorOperators.FMA, vb, vbMagnitude);
             }
         }
 
@@ -2017,6 +4051,149 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         }
     }
 
+    // PQ query tables. Every search builds one: for each subspace, the query's dot product with (or squared distance
+    // to) each of its centroids. From codebooks transposed so that one vector holds the same dimension of consecutive
+    // centroids, every score builds up lane by lane with multiply-adds against the broadcast query value: no
+    // reductions, no per-centroid calls. Scoring centroid by centroid through dotProduct put the vector operations
+    // deep below the decoder, where C2 can leave them as calls that put every centroid's vectors on the heap.
+
+    @Override
+    public boolean supportsTransposedPartialSums() {
+        return true;
+    }
+
+    @Override
+    public void calculatePartialSumsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
+                                               int clusterCount, VectorFloat<?> query, VectorFloat<?> center,
+                                               VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
+        boolean dot;
+        switch (vsf) {
+            case DOT_PRODUCT: dot = true; break;
+            case EUCLIDEAN: dot = false; break;
+            default: throw new UnsupportedOperationException("Unsupported similarity function " + vsf);
+        }
+        float[] t = arr(transposed), q = arr(query), mu = arr(center), out = arr(partialSums);
+        int subspaces = subspaceSizes.length, dimension = 0;
+        if (subspaceOffsets.length != subspaces) throw new IllegalArgumentException("subspace sizes and offsets differ in length");
+        for (int m = 0; m < subspaces; m++) dimension = Math.max(dimension, subspaceSizes[m] + subspaceOffsets[m]);
+        Objects.checkFromIndexSize(0, dimension, q.length);
+        Objects.checkFromIndexSize(0, dimension, mu.length);
+        Objects.checkFromIndexSize(0, Math.multiplyExact(clusterCount, dimension), t.length);
+        Objects.checkFromIndexSize(0, Math.multiplyExact(clusterCount, subspaces), out.length);
+        if (dot) transposedDotSums(t, subspaceSizes, subspaceOffsets, clusterCount, q, mu, out);
+        else transposedSquareSums(t, subspaceSizes, subspaceOffsets, clusterCount, q, mu, out);
+    }
+
+    // The exact vector class, so a store states its vector's shape instead of relying on C2's type profile, which some
+    // compiles lose for a loop-carried accumulator (the store then puts the vector on the heap).
+    private static final Class<?> PREFERRED_FLOAT_CLASS = FloatVector.SPECIES_PREFERRED.vectorType();
+
+    /**
+     * The whole DOT_PRODUCT query table from transposed codebooks. Four vectors of centroids are in flight at once; the last centroids use a masked
+     * vector. The query is centered here, {@code q[i] - mu[i]}, with the arithmetic of subtracting the vectors first.
+     * One operation per body and the species named directly, never through a local, so every compile of the body
+     * (including one entered mid-loop) knows each vector's shape; compiled on its own (above C2's inline limit).
+     */
+    private static void transposedDotSums(float[] t, int[] subspaceSizes, int[] subspaceOffsets, int k, float[] q, float[] mu,
+                                  float[] out) {
+        final int lanes = FloatVector.SPECIES_PREFERRED.length();
+        for (int m = 0; m < subspaceSizes.length; m++) {
+            int size = subspaceSizes[m], offset = subspaceOffsets[m];
+            int base = k * offset, outBase = m * k;
+            int c = 0;
+            for (; c + 4 * lanes <= k; c += 4 * lanes) {
+                int row = base + c;
+                var x = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, q[offset] - mu[offset]);
+                var acc0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row).lanewise(VectorOperators.MUL, x);
+                var acc1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row + lanes).lanewise(VectorOperators.MUL, x);
+                var acc2 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row + 2 * lanes).lanewise(VectorOperators.MUL, x);
+                var acc3 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row + 3 * lanes).lanewise(VectorOperators.MUL, x);
+                for (int d = 1; d < size; d++) {
+                    row += k;
+                    x = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, q[offset + d] - mu[offset + d]);
+                    acc0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row).lanewise(VectorOperators.FMA, x, acc0);
+                    acc1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row + lanes).lanewise(VectorOperators.FMA, x, acc1);
+                    acc2 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row + 2 * lanes).lanewise(VectorOperators.FMA, x, acc2);
+                    acc3 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row + 3 * lanes).lanewise(VectorOperators.FMA, x, acc3);
+                }
+                ((FloatVector) PREFERRED_FLOAT_CLASS.cast(acc0)).intoArray(out, outBase + c);
+                ((FloatVector) PREFERRED_FLOAT_CLASS.cast(acc1)).intoArray(out, outBase + c + lanes);
+                ((FloatVector) PREFERRED_FLOAT_CLASS.cast(acc2)).intoArray(out, outBase + c + 2 * lanes);
+                ((FloatVector) PREFERRED_FLOAT_CLASS.cast(acc3)).intoArray(out, outBase + c + 3 * lanes);
+            }
+            for (; c < k; c += lanes) {
+                var mask = FloatVector.SPECIES_PREFERRED.indexInRange(c, k);
+                int row = base + c;
+                var acc = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row, mask)
+                        .lanewise(VectorOperators.MUL, FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, q[offset] - mu[offset]));
+                for (int d = 1; d < size; d++) {
+                    row += k;
+                    acc = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row, mask)
+                            .lanewise(VectorOperators.FMA, FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, q[offset + d] - mu[offset + d]), acc);
+                }
+                ((FloatVector) PREFERRED_FLOAT_CLASS.cast(acc)).intoArray(out, outBase + c, mask);
+            }
+        }
+    }
+
+    /**
+     * The whole EUCLIDEAN query table from transposed codebooks. Four vectors of centroids are in flight at once; the last centroids use a masked
+     * vector. The query is centered here, {@code q[i] - mu[i]}, with the arithmetic of subtracting the vectors first.
+     * One operation per body and the species named directly, never through a local, so every compile of the body
+     * (including one entered mid-loop) knows each vector's shape; compiled on its own (above C2's inline limit).
+     */
+    private static void transposedSquareSums(float[] t, int[] subspaceSizes, int[] subspaceOffsets, int k, float[] q, float[] mu,
+                                  float[] out) {
+        final int lanes = FloatVector.SPECIES_PREFERRED.length();
+        for (int m = 0; m < subspaceSizes.length; m++) {
+            int size = subspaceSizes[m], offset = subspaceOffsets[m];
+            int base = k * offset, outBase = m * k;
+            int c = 0;
+            for (; c + 4 * lanes <= k; c += 4 * lanes) {
+                int row = base + c;
+                var x = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, q[offset] - mu[offset]);
+                var d0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row).lanewise(VectorOperators.SUB, x);
+                var d1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row + lanes).lanewise(VectorOperators.SUB, x);
+                var d2 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row + 2 * lanes).lanewise(VectorOperators.SUB, x);
+                var d3 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row + 3 * lanes).lanewise(VectorOperators.SUB, x);
+                var acc0 = d0.lanewise(VectorOperators.MUL, d0);
+                var acc1 = d1.lanewise(VectorOperators.MUL, d1);
+                var acc2 = d2.lanewise(VectorOperators.MUL, d2);
+                var acc3 = d3.lanewise(VectorOperators.MUL, d3);
+                for (int d = 1; d < size; d++) {
+                    row += k;
+                    x = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, q[offset + d] - mu[offset + d]);
+                    d0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row).lanewise(VectorOperators.SUB, x);
+                    d1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row + lanes).lanewise(VectorOperators.SUB, x);
+                    d2 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row + 2 * lanes).lanewise(VectorOperators.SUB, x);
+                    d3 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row + 3 * lanes).lanewise(VectorOperators.SUB, x);
+                    acc0 = d0.lanewise(VectorOperators.FMA, d0, acc0);
+                    acc1 = d1.lanewise(VectorOperators.FMA, d1, acc1);
+                    acc2 = d2.lanewise(VectorOperators.FMA, d2, acc2);
+                    acc3 = d3.lanewise(VectorOperators.FMA, d3, acc3);
+                }
+                ((FloatVector) PREFERRED_FLOAT_CLASS.cast(acc0)).intoArray(out, outBase + c);
+                ((FloatVector) PREFERRED_FLOAT_CLASS.cast(acc1)).intoArray(out, outBase + c + lanes);
+                ((FloatVector) PREFERRED_FLOAT_CLASS.cast(acc2)).intoArray(out, outBase + c + 2 * lanes);
+                ((FloatVector) PREFERRED_FLOAT_CLASS.cast(acc3)).intoArray(out, outBase + c + 3 * lanes);
+            }
+            for (; c < k; c += lanes) {
+                var mask = FloatVector.SPECIES_PREFERRED.indexInRange(c, k);
+                int row = base + c;
+                var diff = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row, mask)
+                        .lanewise(VectorOperators.SUB, FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, q[offset] - mu[offset]));
+                var acc = diff.lanewise(VectorOperators.MUL, diff);
+                for (int d = 1; d < size; d++) {
+                    row += k;
+                    diff = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, t, row, mask)
+                            .lanewise(VectorOperators.SUB, FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, q[offset + d] - mu[offset + d]));
+                    acc = diff.lanewise(VectorOperators.FMA, diff, acc);
+                }
+                ((FloatVector) PREFERRED_FLOAT_CLASS.cast(acc)).intoArray(out, outBase + c, mask);
+            }
+        }
+    }
+
     @Override
     public void calculatePartialSums(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> query, int queryOffset, VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
         int codebookBase = codebookIndex * clusterCount;
@@ -2043,17 +4220,16 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     public float ashDotRow(float[] Arow, float[] x) {
         assert Arow.length == x.length : "Arow.length != x.length";
 
-        final VectorSpecies<Float> SPEC = FloatVector.SPECIES_PREFERRED;
         final int len = x.length;
-        final int upper = SPEC.loopBound(len);
+        final int upper = FloatVector.SPECIES_PREFERRED.loopBound(len);
 
-        FloatVector sum = FloatVector.zero(SPEC);
+        FloatVector sum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
 
         int i = 0;
-        for (; i < upper; i += SPEC.length()) {
-            FloatVector va = FloatVector.fromArray(SPEC, Arow, i);
-            FloatVector vx = FloatVector.fromArray(SPEC, x, i);
-            sum = va.fma(vx, sum);
+        for (; i < upper; i += FloatVector.SPECIES_PREFERRED.length()) {
+            FloatVector va = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, Arow, i);
+            FloatVector vx = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, x, i);
+            sum = va.lanewise(VectorOperators.FMA, vx, sum);
         }
 
         float acc = sum.reduceLanes(VectorOperators.ADD);
@@ -2064,6 +4240,12 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         }
 
         return acc;
+    }
+
+    /** Whole-matrix, batch and lower-precision query projections: {@link PanamaASHProjection}. */
+    @Override
+    public AshProjection prepareAshProjection(float[][] matrix) {
+        return ASH_SIMD && PanamaASHProjection.supported() ? new PanamaASHProjection(matrix) : VectorUtilSupport.super.prepareAshProjection(matrix);
     }
 
     @Override
@@ -2081,14 +4263,13 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                                   int packedBase,
                                   int d,
                                   int words) {
-        final VectorSpecies<Float> SPEC = FloatVector.SPECIES_PREFERRED;
-        final int LANES = SPEC.length();
+        final int LANES = FloatVector.SPECIES_PREFERRED.length();
 
         // 4 Accumulators to hide instruction latency (Pipeline depth ~4)
-        FloatVector acc0 = FloatVector.zero(SPEC);
-        FloatVector acc1 = FloatVector.zero(SPEC);
-        FloatVector acc2 = FloatVector.zero(SPEC);
-        FloatVector acc3 = FloatVector.zero(SPEC);
+        FloatVector acc0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc1 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc2 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc3 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
 
         // Pre-calculate mask extraction constants based on LANES
         long laneMask;
@@ -2116,15 +4297,15 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                 long m = (wordBits >>> off) & laneMask;
 
                 if (m != 0) {
-                    VectorMask<Float> bitMask = VectorMask.fromLong(SPEC, m);
-                    FloatVector loaded = FloatVector.fromArray(SPEC, tildeQ, qOffset + baseDim + off);
+                    VectorMask<Float> bitMask = VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, m);
+                    FloatVector loaded = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qOffset + baseDim + off);
 
                     // Round-robin distribution to accumulators to break dependency chains
                     switch (accumulatorIdx & 3) { // (idx % 4)
-                        case 0 -> acc0 = acc0.add(loaded, bitMask);
-                        case 1 -> acc1 = acc1.add(loaded, bitMask);
-                        case 2 -> acc2 = acc2.add(loaded, bitMask);
-                        case 3 -> acc3 = acc3.add(loaded, bitMask);
+                        case 0 -> acc0 = acc0.lanewise(VectorOperators.ADD, loaded, bitMask);
+                        case 1 -> acc1 = acc1.lanewise(VectorOperators.ADD, loaded, bitMask);
+                        case 2 -> acc2 = acc2.lanewise(VectorOperators.ADD, loaded, bitMask);
+                        case 3 -> acc3 = acc3.lanewise(VectorOperators.ADD, loaded, bitMask);
                     }
                 }
                 accumulatorIdx++;
@@ -2144,23 +4325,31 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                 long m = (wordBits >>> off) & laneMask;
                 if (m == 0) continue;
 
-                VectorMask<Float> bitMask = VectorMask.fromLong(SPEC, m);
+                VectorMask<Float> bitMask = VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, m);
                 int absIdx = qOffset + localIdx;
 
                 if (localIdx + LANES <= d) {
                     // Safe unmasked load
-                    acc0 = acc0.add(FloatVector.fromArray(SPEC, tildeQ, absIdx), bitMask);
+                    acc0 = acc0.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, absIdx), bitMask);
                 } else {
                     // Boundary masked load
-                    VectorMask<Float> rangeMask = SPEC.indexInRange(absIdx, qOffset + d);
-                    acc0 = acc0.add(FloatVector.fromArray(SPEC, tildeQ, absIdx, rangeMask),
+                    VectorMask<Float> rangeMask = FloatVector.SPECIES_PREFERRED.indexInRange(absIdx, qOffset + d);
+                    acc0 = acc0.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, absIdx, rangeMask),
                             bitMask.and(rangeMask));
                 }
             }
         }
 
         // Reduce all accumulators
-        return addLanesPairwise(acc0.add(acc1).add(acc2).add(acc3));
+        // Fixed-order lane sum, as in the note above ROTATE_32.
+        var laneSum = acc0.lanewise(VectorOperators.ADD, acc1).lanewise(VectorOperators.ADD, acc2).lanewise(VectorOperators.ADD, acc3);
+        if (ROTATE_32 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_32));
+        if (ROTATE_16 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_16));
+        if (ROTATE_8 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_8));
+        if (ROTATE_4 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_4));
+        if (ROTATE_2 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_2));
+        laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_1));
+        return laneSum.lane(0);
     }
 
     public float ashMaskedAdd_512(
@@ -2244,12 +4433,11 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             long[] packedVectors,
             int packedBase,
             int d) {
-        final VectorSpecies<Float> spec = FloatVector.SPECIES_PREFERRED;
 
-        FloatVector acc0 = FloatVector.zero(spec);
-        FloatVector acc1 = FloatVector.zero(spec);
-        FloatVector acc2 = FloatVector.zero(spec);
-        FloatVector acc3 = FloatVector.zero(spec);
+        FloatVector acc0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc1 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc2 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc3 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
 
         int fullWords = d >>> 6;
 
@@ -2257,10 +4445,14 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             int qBase = qOffset + (w << 6);
             long packed = packedVectors[packedBase + w];
 
-            acc0 = addMasked16(acc0, tildeQ, qBase, packed, 0, spec);
-            acc1 = addMasked16(acc1, tildeQ, qBase + 16, packed, 16, spec);
-            acc2 = addMasked16(acc2, tildeQ, qBase + 32, packed, 32, spec);
-            acc3 = addMasked16(acc3, tildeQ, qBase + 48, packed, 48, spec);
+            acc0 = acc0.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 0) & 0xFFFFL));
+            acc1 = acc1.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 16) & 0xFFFFL));
+            acc2 = acc2.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 32) & 0xFFFFL));
+            acc3 = acc3.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 48) & 0xFFFFL));
         }
 
         int remainder = d & 63;
@@ -2269,28 +4461,36 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             long packed = packedVectors[packedBase + fullWords];
 
             if (remainder > 0) {
-                acc0 = addMaskedTail(
-                        acc0, tildeQ, qBase, packed, 0,
-                        Math.min(remainder, 16), spec);
+                VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, Math.min(remainder, 16));
+                acc0 = acc0.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase, valid),
+                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 0) & 0xFFFFL).and(valid));
             }
             if (remainder > 16) {
-                acc1 = addMaskedTail(
-                        acc1, tildeQ, qBase + 16, packed, 16,
-                        Math.min(remainder - 16, 16), spec);
+                VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, Math.min(remainder - 16, 16));
+                acc1 = acc1.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16, valid),
+                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 16) & 0xFFFFL).and(valid));
             }
             if (remainder > 32) {
-                acc2 = addMaskedTail(
-                        acc2, tildeQ, qBase + 32, packed, 32,
-                        Math.min(remainder - 32, 16), spec);
+                VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, Math.min(remainder - 32, 16));
+                acc2 = acc2.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32, valid),
+                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 32) & 0xFFFFL).and(valid));
             }
             if (remainder > 48) {
-                acc3 = addMaskedTail(
-                        acc3, tildeQ, qBase + 48, packed, 48,
-                        remainder - 48, spec);
+                VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, remainder - 48);
+                acc3 = acc3.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48, valid),
+                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 48) & 0xFFFFL).and(valid));
             }
         }
 
-        return reduce4(acc0, acc1, acc2, acc3);
+        // Fixed-order lane sum, as in the note above ROTATE_32.
+        var laneSum = acc0.lanewise(VectorOperators.ADD, acc1).lanewise(VectorOperators.ADD, acc2.lanewise(VectorOperators.ADD, acc3));
+        if (ROTATE_32 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_32));
+        if (ROTATE_16 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_16));
+        if (ROTATE_8 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_8));
+        if (ROTATE_4 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_4));
+        if (ROTATE_2 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_2));
+        laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_1));
+        return laneSum.lane(0);
     }
 
     private float ashMaskedAdd8(
@@ -2299,16 +4499,15 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             long[] packedVectors,
             int packedBase,
             int d) {
-        final VectorSpecies<Float> spec = FloatVector.SPECIES_PREFERRED;
 
-        FloatVector acc0 = FloatVector.zero(spec);
-        FloatVector acc1 = FloatVector.zero(spec);
-        FloatVector acc2 = FloatVector.zero(spec);
-        FloatVector acc3 = FloatVector.zero(spec);
-        FloatVector acc4 = FloatVector.zero(spec);
-        FloatVector acc5 = FloatVector.zero(spec);
-        FloatVector acc6 = FloatVector.zero(spec);
-        FloatVector acc7 = FloatVector.zero(spec);
+        FloatVector acc0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc1 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc2 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc3 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc4 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc5 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc6 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector acc7 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
 
         int fullWords = d >>> 6;
         int w = 0;
@@ -2318,18 +4517,26 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             int qBase = qOffset + (w << 6);
 
             long packed0 = packedVectors[packedBase + w];
-            acc0 = addMasked16(acc0, tildeQ, qBase, packed0, 0, spec);
-            acc1 = addMasked16(acc1, tildeQ, qBase + 16, packed0, 16, spec);
-            acc2 = addMasked16(acc2, tildeQ, qBase + 32, packed0, 32, spec);
-            acc3 = addMasked16(acc3, tildeQ, qBase + 48, packed0, 48, spec);
+            acc0 = acc0.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed0 >>> 0) & 0xFFFFL));
+            acc1 = acc1.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed0 >>> 16) & 0xFFFFL));
+            acc2 = acc2.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed0 >>> 32) & 0xFFFFL));
+            acc3 = acc3.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed0 >>> 48) & 0xFFFFL));
 
             long packed1 = packedVectors[packedBase + w + 1];
             int qBase1 = qBase + 64;
 
-            acc4 = addMasked16(acc4, tildeQ, qBase1, packed1, 0, spec);
-            acc5 = addMasked16(acc5, tildeQ, qBase1 + 16, packed1, 16, spec);
-            acc6 = addMasked16(acc6, tildeQ, qBase1 + 32, packed1, 32, spec);
-            acc7 = addMasked16(acc7, tildeQ, qBase1 + 48, packed1, 48, spec);
+            acc4 = acc4.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase1),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed1 >>> 0) & 0xFFFFL));
+            acc5 = acc5.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase1 + 16),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed1 >>> 16) & 0xFFFFL));
+            acc6 = acc6.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase1 + 32),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed1 >>> 32) & 0xFFFFL));
+            acc7 = acc7.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase1 + 48),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed1 >>> 48) & 0xFFFFL));
         }
 
         // One remaining complete word.
@@ -2337,10 +4544,14 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             int qBase = qOffset + (w << 6);
             long packed = packedVectors[packedBase + w];
 
-            acc0 = addMasked16(acc0, tildeQ, qBase, packed, 0, spec);
-            acc1 = addMasked16(acc1, tildeQ, qBase + 16, packed, 16, spec);
-            acc2 = addMasked16(acc2, tildeQ, qBase + 32, packed, 32, spec);
-            acc3 = addMasked16(acc3, tildeQ, qBase + 48, packed, 48, spec);
+            acc0 = acc0.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 0) & 0xFFFFL));
+            acc1 = acc1.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 16) & 0xFFFFL));
+            acc2 = acc2.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 32) & 0xFFFFL));
+            acc3 = acc3.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48),
+                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 48) & 0xFFFFL));
         }
 
         int remainder = d & 63;
@@ -2349,123 +4560,52 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             long packed = packedVectors[packedBase + fullWords];
 
             if (remainder > 0) {
-                acc4 = addMaskedTail(
-                        acc4, tildeQ, qBase, packed, 0,
-                        Math.min(remainder, 16), spec);
+                VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, Math.min(remainder, 16));
+                acc4 = acc4.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase, valid),
+                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 0) & 0xFFFFL).and(valid));
             }
             if (remainder > 16) {
-                acc5 = addMaskedTail(
-                        acc5, tildeQ, qBase + 16, packed, 16,
-                        Math.min(remainder - 16, 16), spec);
+                VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, Math.min(remainder - 16, 16));
+                acc5 = acc5.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16, valid),
+                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 16) & 0xFFFFL).and(valid));
             }
             if (remainder > 32) {
-                acc6 = addMaskedTail(
-                        acc6, tildeQ, qBase + 32, packed, 32,
-                        Math.min(remainder - 32, 16), spec);
+                VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, Math.min(remainder - 32, 16));
+                acc6 = acc6.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32, valid),
+                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 32) & 0xFFFFL).and(valid));
             }
             if (remainder > 48) {
-                acc7 = addMaskedTail(
-                        acc7, tildeQ, qBase + 48, packed, 48,
-                        remainder - 48, spec);
+                VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, remainder - 48);
+                acc7 = acc7.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48, valid),
+                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 48) & 0xFFFFL).and(valid));
             }
         }
 
-        return reduce8(
-                acc0, acc1, acc2, acc3,
-                acc4, acc5, acc6, acc7);
+        // Fixed-order lane sum, as in the note above ROTATE_32.
+        var laneSum = acc0.lanewise(VectorOperators.ADD, acc1).lanewise(VectorOperators.ADD, acc2.lanewise(VectorOperators.ADD, acc3)).lanewise(VectorOperators.ADD, acc4.lanewise(VectorOperators.ADD, acc5).lanewise(VectorOperators.ADD, acc6.lanewise(VectorOperators.ADD, acc7)));
+        if (ROTATE_32 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_32));
+        if (ROTATE_16 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_16));
+        if (ROTATE_8 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_8));
+        if (ROTATE_4 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_4));
+        if (ROTATE_2 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_2));
+        laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_1));
+        return laneSum.lane(0);
     }
 
-    private static FloatVector addMasked16(
-            FloatVector accumulator,
-            float[] values,
-            int valueOffset,
-            long packed,
-            int bitShift,
-            VectorSpecies<Float> spec) {
-        long bits = (packed >>> bitShift) & 0xFFFFL;
-        VectorMask<Float> selected = VectorMask.fromLong(spec, bits);
-
-        return accumulator.add(
-                FloatVector.fromArray(spec, values, valueOffset),
-                selected);
-    }
-
-    private static FloatVector addMaskedTail(
-            FloatVector accumulator,
-            float[] values,
-            int valueOffset,
-            long packed,
-            int bitShift,
-            int laneCount,
-            VectorSpecies<Float> spec) {
-        VectorMask<Float> validLanes =
-                spec.indexInRange(0, laneCount);
-
-        long bits = (packed >>> bitShift) & 0xFFFFL;
-        VectorMask<Float> selected =
-                VectorMask.fromLong(spec, bits).and(validLanes);
-
-        FloatVector vector =
-                FloatVector.fromArray(
-                        spec,
-                        values,
-                        valueOffset,
-                        validLanes);
-
-        return accumulator.add(vector, selected);
-    }
-
-    private static float reduce4(
-            FloatVector acc0,
-            FloatVector acc1,
-            FloatVector acc2,
-            FloatVector acc3) {
-        FloatVector sum01 = acc0.add(acc1);
-        FloatVector sum23 = acc2.add(acc3);
-
-        return addLanesPairwise(sum01.add(sum23));
-    }
-
-    private static float reduce8(
-            FloatVector acc0,
-            FloatVector acc1,
-            FloatVector acc2,
-            FloatVector acc3,
-            FloatVector acc4,
-            FloatVector acc5,
-            FloatVector acc6,
-            FloatVector acc7) {
-        FloatVector sum01 = acc0.add(acc1);
-        FloatVector sum23 = acc2.add(acc3);
-        FloatVector sum45 = acc4.add(acc5);
-        FloatVector sum67 = acc6.add(acc7);
-
-        return addLanesPairwise(sum01.add(sum23).add(sum45.add(sum67)));
-    }
-
-    // Shuffles that rotate SPECIES_PREFERRED by half, a quarter, ... of its lanes, for addLanesPairwise.
-    private static final VectorShuffle<Float>[] PAIRWISE_ROTATIONS = pairwiseRotations();
-
-    @SuppressWarnings("unchecked")
-    private static VectorShuffle<Float>[] pairwiseRotations() {
-        int lanes = FloatVector.SPECIES_PREFERRED.length();
-        int steps = Integer.numberOfTrailingZeros(lanes);
-        VectorShuffle<Float>[] rotations = (VectorShuffle<Float>[]) new VectorShuffle<?>[steps];
-        for (int s = 0, half = lanes / 2; s < steps; s++, half /= 2)
-            rotations[s] = VectorShuffle.iota(FloatVector.SPECIES_PREFERRED, half, 1, true);
-        return rotations;
-    }
-
-    /**
-     * The sum of {@code v}'s lanes (a SPECIES_PREFERRED vector) by a fixed tree of lane-wise adds: each lane plus
-     * the lane half the width away, then a quarter, and so on. Unlike reduceLanes, whose order can change when the
-     * JIT compiles its caller, every step here is exact lane-wise arithmetic, so the result
-     * is the same compiled or not; and unlike a lane-by-lane loop it stays in vector registers.
-     */
-    private static float addLanesPairwise(FloatVector v) {
-        for (VectorShuffle<Float> rotation : PAIRWISE_ROTATIONS) v = v.add(v.rearrange(rotation));
-        return v.lane(0);
-    }
+    // Fixed-order lane sums. Kernels that must give the same score compiled or interpreted add a vector's lanes by a
+    // fixed tree of lane-wise adds instead of reduceLanes, whose order can change when the JIT compiles the caller:
+    // each lane plus the lane half the width away, then a quarter, and so on, written out in each kernel (a helper
+    // taking the vector can be left uninlined, which puts the vector on the heap). These rotate SPECIES_PREFERRED by
+    // 32, 16, 8, 4, 2 and 1 lanes; a rotation as wide as the vector is null and its step folds away. Six steps cover
+    // the widest vectors the Vector API allows (2048 bits, 64 lanes).
+    private static final int ROTATE_LANES = FloatVector.SPECIES_PREFERRED.length();
+    private static final VectorShuffle<Float>
+            ROTATE_32 = 32 < ROTATE_LANES ? VectorShuffle.iota(FloatVector.SPECIES_PREFERRED, 32, 1, true) : null,
+            ROTATE_16 = 16 < ROTATE_LANES ? VectorShuffle.iota(FloatVector.SPECIES_PREFERRED, 16, 1, true) : null,
+            ROTATE_8 = 8 < ROTATE_LANES ? VectorShuffle.iota(FloatVector.SPECIES_PREFERRED, 8, 1, true) : null,
+            ROTATE_4 = 4 < ROTATE_LANES ? VectorShuffle.iota(FloatVector.SPECIES_PREFERRED, 4, 1, true) : null,
+            ROTATE_2 = 2 < ROTATE_LANES ? VectorShuffle.iota(FloatVector.SPECIES_PREFERRED, 2, 1, true) : null,
+            ROTATE_1 = VectorShuffle.iota(FloatVector.SPECIES_PREFERRED, 1, 1, true);
 
     @Override
     public void ashMaskedAddBlockAllWords(float[] tildeQ,
@@ -2484,12 +4624,11 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         // Optimization: amortize horizontal reductions.
         // Instead of reducing each masked chunk immediately, we accumulate masked
         // vectors into a vector register accumulator and reduce once per lane.
-        final VectorSpecies<Float> SPEC = FloatVector.SPECIES_PREFERRED;
-        final int LANES = SPEC.length();
+        final int LANES = FloatVector.SPECIES_PREFERRED.length();
 
         for (int lane = 0; lane < blockLen; lane++) {
             // Vector accumulator: stays in registers (no array accumulation).
-            FloatVector accVec = FloatVector.zero(SPEC);
+            FloatVector accVec = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
 
             // Scalar accumulator for unusual widths fallback only.
             float scalarAcc = 0f;
@@ -2505,7 +4644,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                     int qBase = baseDim + off;
 
                     // Range mask for tail dims beyond d
-                    VectorMask<Float> inRange = SPEC.indexInRange(qBase, d);
+                    VectorMask<Float> inRange = FloatVector.SPECIES_PREFERRED.indexInRange(qBase, d);
 
                     long maskBits;
                     if (LANES == 16) {
@@ -2531,18 +4670,26 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                     if (maskBits == 0L) continue;
 
                     VectorMask<Float> bitMask =
-                            VectorMask.fromLong(SPEC, maskBits).and(inRange);
+                            VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, maskBits).and(inRange);
 
                     // masked load (paper)
-                    FloatVector masked = FloatVector.fromArray(SPEC, tildeQ, qBase, bitMask);
+                    FloatVector masked = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase, bitMask);
 
                     // amortized accumulation (register)
-                    accVec = accVec.add(masked);
+                    accVec = accVec.lanewise(VectorOperators.ADD, masked);
                 }
             }
 
             // One horizontal sum per lane (instead of per chunk)
-            float maskedAdd = addLanesPairwise(accVec) + scalarAcc;
+            // Fixed-order lane sum, as in the note above ROTATE_32.
+            var laneSum = accVec;
+            if (ROTATE_32 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_32));
+            if (ROTATE_16 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_16));
+            if (ROTATE_8 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_8));
+            if (ROTATE_4 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_4));
+            if (ROTATE_2 != null) laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_2));
+            laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_1));
+            float maskedAdd = laneSum.lane(0) + scalarAcc;
 
             outMaskedAdd[lane] = maskedAdd;
         }

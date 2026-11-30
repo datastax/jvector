@@ -100,16 +100,54 @@ public final class VectorUtil {
   }
 
   /**
+   * Computes {@code dotProduct(q, targets[i])} into {@code results[i]} for each {@code i < count}, with the same
+   * result for each pair as the two-argument method; implementations may score several targets in one pass.
+   *
+   * @throws IllegalArgumentException if a target's dimension differs from the query's.
+   */
+  public static void dotProduct(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+    checkBulkLengths(q, targets, count, results);
+    impl.dotProduct(q, targets, count, results);
+  }
+
+  /** The bulk form of {@link #cosine(VectorFloat, VectorFloat)}; see {@link #dotProduct(VectorFloat, VectorFloat[], int, float[])}. */
+  public static void cosine(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+    checkBulkLengths(q, targets, count, results);
+    impl.cosine(q, targets, count, results);
+  }
+
+  /** The bulk form of {@link #squareL2Distance(VectorFloat, VectorFloat)}; see {@link #dotProduct(VectorFloat, VectorFloat[], int, float[])}. */
+  public static void squareL2Distance(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+    checkBulkLengths(q, targets, count, results);
+    impl.squareDistance(q, targets, count, results);
+  }
+
+  private static void checkBulkLengths(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+    if (count > targets.length || count > results.length) {
+      throw new IllegalArgumentException("count " + count + " exceeds targets (" + targets.length + ") or results (" + results.length + ")");
+    }
+    int length = q.length();
+    for (int i = 0; i < count; i++) {
+      if (targets[i].length() != length) {
+        throw new IllegalArgumentException("vector dimensions differ: " + length + "!=" + targets[i].length());
+      }
+    }
+  }
+
+  /**
    * Tries a bulk closest-centroid operation by squared L2 distance. Returns -1
    * when unsupported, allowing callers to retain their existing Java scan.
    * Equal distances retain the first centroid. No distance array is allocated.
-   * With assertions enabled, a second distance scan checks that every distance is finite.
+   * Callers must supply finite centroids; with assertions enabled, the selected distance is checked.
+   * Unlike the callers' fallback loops, which assert every distance, this does not fail when finite
+   * inputs overflow to an infinite distance for a centroid that is not selected.
    */
   public static int tryClosestCentroid(VectorFloat<?> point, int pointOffset,
                                     VectorFloat<?> centroids, int centroidCount, int dimension) {
     int nearest = impl.tryClosestCentroid(point, pointOffset, centroids, centroidCount, dimension);
-    // Preserve the former loop's finite-distance checks; this repeats the scan only with -ea.
-    assert nearest < 0 || centroidDistancesAreFinite(point, pointOffset, centroids, centroidCount, dimension);
+    // Hot path, and production runs with -ea: check only the selected distance (O(dimension), no provider
+    // call), which also catches a non-finite point. Centroids are checked where they are built.
+    assert nearest < 0 || Float.isFinite(squareDistanceForAssert(point, pointOffset, centroids, nearest * dimension, dimension));
     return nearest;
   }
 
@@ -144,14 +182,45 @@ public final class VectorUtil {
     return impl.tryUpdateKMeansDistances(points, centroid, minima, scratch);
   }
 
-  private static boolean centroidDistancesAreFinite(VectorFloat<?> point, int pointOffset,
-                                                    VectorFloat<?> centroids, int centroidCount, int dimension) {
-    for (int i = 0; i < centroidCount; i++) {
-      if (!Float.isFinite(impl.squareDistance(point, pointOffset, centroids, i * dimension, dimension))) {
-        return false;
-      }
+  /**
+   * Optionally writes the closest contiguous centroid of each of {@code count} points stored one dimension per row
+   * (coordinate j of point i at {@code j * count + i}) into {@code nearest}, keeping the first centroid on equal
+   * squared L2 distances. Returns {@code false} without writing when unsupported.
+   */
+  public static boolean tryClosestCentroids(VectorFloat<?> block, int count, int dimension,
+                                            VectorFloat<?> centroids, int centroidCount, int[] nearest) {
+    return impl.tryClosestCentroids(block, count, dimension, centroids, centroidCount, nearest);
+  }
+
+  /**
+   * As {@link #tryClosestCentroids}, by the anisotropic loss of unit-length points (see
+   * {@link VectorUtilSupport#tryClosestCentroidsAnisotropic}). Returns {@code false} without writing when unsupported.
+   */
+  public static boolean tryClosestCentroidsAnisotropic(VectorFloat<?> block, int count, int dimension,
+                                                       VectorFloat<?> pointNormsSquared, VectorFloat<?> centroids,
+                                                       VectorFloat<?> centroidNormsSquared, int centroidCount,
+                                                       float parallelCostMultiplier, int[] nearest) {
+    return impl.tryClosestCentroidsAnisotropic(block, count, dimension, pointNormsSquared, centroids, centroidNormsSquared,
+                                               centroidCount, parallelCostMultiplier, nearest);
+  }
+
+  /**
+   * Optionally lowers each point's k-means++ minimum to its squared L2 distance from one centroid, for points stored
+   * as for {@link #tryClosestCentroids}, and returns the sum of the updated minima. Returns a negative value without
+   * writing when unsupported.
+   */
+  public static float tryUpdateMinima(VectorFloat<?> block, int count, int dimension,
+                                      VectorFloat<?> centroids, int centroidOffset, VectorFloat<?> minima, int minimaOffset) {
+    return impl.tryUpdateMinima(block, count, dimension, centroids, centroidOffset, minima, minimaOffset);
+  }
+
+  private static float squareDistanceForAssert(VectorFloat<?> a, int aOffset, VectorFloat<?> b, int bOffset, int length) {
+    float sum = 0;
+    for (int i = 0; i < length; i++) {
+      float d = a.get(aOffset + i) - b.get(bOffset + i);
+      sum += d * d;
     }
-    return true;
+    return sum;
   }
 
   /**
@@ -231,8 +300,99 @@ public final class VectorUtil {
     return impl.assembleAndSum(data, dataBase, dataOffsets, dataOffsetsOffset, dataOffsetsLength);
   }
 
+  public static int pqCodePairStride(int minWidth, int maxWidth) {
+    return impl.pqCodePairStride(minWidth, maxWidth);
+  }
+
+  public static boolean pqCodePairUsesTable(int minWidth) {
+    return impl.pqCodePairUsesTable(minWidth);
+  }
+
+  public static boolean pqDecodeSupported(int width) {
+    return impl.pqDecodeSupported(width);
+  }
+
+  public static Object pqDecodeScratch(int floats) {
+    return impl.pqDecodeScratch(floats);
+  }
+
+  public static float pqDecode(VectorFloat<?> codebooks, int clusterCount, int width, int subspaces,
+                               ByteSequence<?> code, int codeOffset, Object scratch, int offset) {
+    return impl.pqDecode(codebooks, clusterCount, width, subspaces, code, codeOffset, scratch, offset);
+  }
+
+  public static float pqDecodeAndCompare(VectorFloat<?> codebooks, int clusterCount, int width, int subspaces,
+                                         ByteSequence<?> code, int codeOffset, Object scratch, int offset,
+                                         int otherOffset, float[] result) {
+    return impl.pqDecodeAndCompare(codebooks, clusterCount, width, subspaces, code, codeOffset, scratch, offset,
+                                   otherOffset, result);
+  }
+
+  /** See {@link VectorUtilSupport#pqScratchDot}: {@code length} is a multiple of 64 floats. */
+  public static float pqScratchDot(Object scratch, int offset1, int offset2, int length) {
+    return impl.pqScratchDot(scratch, offset1, offset2, length);
+  }
+
+  /** See {@link VectorUtilSupport#pqScratchClear}. */
+  public static void pqScratchClear(Object scratch, int offset, int length) {
+    impl.pqScratchClear(scratch, offset, length);
+  }
+
+  /** See {@link VectorUtilSupport#pqScratchSquareDistance}: {@code length} is a multiple of 64 floats. */
+  public static float pqScratchSquareDistance(Object scratch, int offset1, int offset2, int length) {
+    return impl.pqScratchSquareDistance(scratch, offset1, offset2, length);
+  }
+
+  public static float pqCodePairSimilarity(boolean dot, VectorFloat<?> codebooks, int clusterCount,
+                                          int[] subspaceOffsets, int[] subspaceWidths, int minWidth, int maxWidth, int[] dimBase,
+                                          ByteSequence<?> code1, int offset1, ByteSequence<?> code2, int offset2) {
+    return impl.pqCodePairSimilarity(dot, codebooks, clusterCount, subspaceOffsets, subspaceWidths, minWidth, maxWidth, dimBase,
+                                     code1, offset1, code2, offset2);
+  }
+
   public static float assembleAndSumPQ(VectorFloat<?> data, int subspaceCount, ByteSequence<?> dataOffsets1, int dataOffsetsOffset1, ByteSequence<?> dataOffsets2, int dataOffsetsOffset2, int clusterCount) {
     return impl.assembleAndSumPQ(data, subspaceCount, dataOffsets1, dataOffsetsOffset1, dataOffsets2, dataOffsetsOffset2, clusterCount);
+  }
+
+  /**
+   * Returns the dot product of two signed int8 byte vectors.
+   *
+   * @throws IllegalArgumentException if the vectors' dimensions differ.
+   */
+  public static float dotProduct(ByteSequence<?> a, ByteSequence<?> b) {
+    if (a.length() != b.length()) {
+      throw new IllegalArgumentException("vector dimensions differ: " + a.length() + "!=" + b.length());
+    }
+    return impl.dotProduct(a, b);
+  }
+
+  /**
+   * Returns the sum of squared differences of two signed int8 byte vectors.
+   *
+   * @throws IllegalArgumentException if the vectors' dimensions differ.
+   */
+  public static float squareL2Distance(ByteSequence<?> a, ByteSequence<?> b) {
+    if (a.length() != b.length()) {
+      throw new IllegalArgumentException("vector dimensions differ: " + a.length() + "!=" + b.length());
+    }
+    return impl.squareDistance(a, b);
+  }
+
+  /**
+   * Returns the cosine similarity of two signed int8 byte vectors.
+   * <p>
+   * As with the float overload, zero vectors (all components zero) are not supported: their norm is zero,
+   * so the result is NaN. Callers must not pass zero vectors; this is checked with an assertion.
+   *
+   * @throws IllegalArgumentException if the vectors' dimensions differ.
+   */
+  public static float cosine(ByteSequence<?> a, ByteSequence<?> b) {
+    if (a.length() != b.length()) {
+      throw new IllegalArgumentException("vector dimensions differ: " + a.length() + "!=" + b.length());
+    }
+    float r = impl.cosine(a, b);
+    assert Float.isFinite(r) : String.format("cosine(%s, %s) = %s", a, b, r);
+    return r;
   }
 
   public static int hammingDistance(long[] v1, long[] v2) {
@@ -241,6 +401,17 @@ public final class VectorUtil {
 
   public static void calculatePartialSums(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> query, int offset, VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
     impl.calculatePartialSums(codebook, codebookIndex, size, clusterCount, query, offset, vsf, partialSums);
+  }
+
+  public static boolean supportsTransposedPartialSums() {
+    return impl.supportsTransposedPartialSums();
+  }
+
+  public static void calculatePartialSumsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
+                                                    int clusterCount, VectorFloat<?> query, VectorFloat<?> center,
+                                                    VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
+    impl.calculatePartialSumsTransposed(transposed, subspaceSizes, subspaceOffsets, clusterCount, query, center, vsf,
+                                        partialSums);
   }
 
   public static void calculatePartialSelfMagnitudes(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> partialMagnitudes) {
