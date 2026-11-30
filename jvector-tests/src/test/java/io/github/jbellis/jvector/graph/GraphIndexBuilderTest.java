@@ -354,7 +354,7 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
     public void testPQNeighborUniquenessAcrossLayers() throws IOException {
         var ravv = MockVectorValues.fromValues(createRandomFloatVectors(2000, 32, getRandom()));
         var pq = ProductQuantization.compute(ravv, 8, 256, true);
-        var bsp = BuildScoreProvider.pqBuildScoreProvider(VectorSimilarityFunction.EUCLIDEAN, (PQVectors) pq.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool()));
+        var bsp = BuildScoreProvider.pqBuildScoreProvider(VectorSimilarityFunction.EUCLIDEAN, (PQVectors) pq.encodeAll(ravv));
         for (int degree : new int[] {8, 16, 32}) {
             try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), degree, 100, 1.2f, 1.2f, true)) {
                 for (int node = 0; node < ravv.size(); node++) {
@@ -629,19 +629,67 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         providers.put("full precision", BuildScoreProvider.randomAccessScoreProvider(ravv, vsf));
         providers.put("PQ", BuildScoreProvider.pqBuildScoreProvider(vsf, pq.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
         providers.put("ASH", BuildScoreProvider.ashBuildScoreProvider(ash.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
-        for (var e : providers.entrySet()) {
-            assertEquals("reconnected (" + e.getKey() + ")", 0, cutAndCleanup(ravv, e.getValue()));
+        for (boolean addHierarchy : new boolean[] {false, true}) {
+            for (var e : providers.entrySet()) {
+                assertEquals("reconnected (" + e.getKey() + ", hierarchy=" + addHierarchy + ")", 0,
+                             cutAndCleanup(ravv, e.getValue(), addHierarchy));
+            }
+        }
+    }
+
+    /**
+     * An upper-layer node and its layer-0 neighbors cut off on both sides in layer 0: nothing outside links in and
+     * nothing inside links out. A search for one of them descends to that upper-layer node, so its layer-0 search
+     * never leaves the cluster; reconnection must still link the cluster in.
+     */
+    @Test
+    public void testCleanupReconnectsClosedClusterUnderUpperLayerNode() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(2000, 16, new Random(8)));
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, true)) {
+            for (int node = 0; node < ravv.size(); node++) {
+                builder.addGraphNode(node, ravv.getVector(node));
+            }
+            var graph = (OnHeapGraphIndex) builder.getGraph();
+            int entry = graph.entryNode().node;
+            int top = -1;
+            for (int node = 0; node < ravv.size() && top < 0; node++) {
+                if (node != entry && graph.contains(1, node)) {
+                    top = node;
+                }
+            }
+            assertTrue("found an upper-layer node", top >= 0);
+            var cluster = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            cluster.set(top);
+            for (var it = graph.getNeighborsIterator(0, top); it.hasNext(); ) {
+                int neighbor = it.nextInt();
+                if (neighbor != entry) {
+                    cluster.set(neighbor);
+                }
+            }
+            var outside = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            for (int node = 0; node < ravv.size(); node++) {
+                if (!cluster.get(node)) {
+                    outside.set(node);
+                }
+            }
+            for (int node = 0; node < ravv.size(); node++) {
+                graph.layers[0].replaceDeletedNeighbors(node, cluster.get(node) ? outside : cluster, new NodeArray(0));
+            }
+            assertTrue("cluster unreachable before cleanup", unreachable(graph) >= cluster.cardinality());
+            builder.cleanup();
+            assertReachableWithinDegree(graph, "closed cluster under an upper-layer node");
         }
     }
 
     private static int cutAndCleanup() throws IOException {
         var ravv = MockVectorValues.fromValues(createRandomFloatVectors(500, 16, new Random(3)));
-        return cutAndCleanup(ravv, BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN));
+        return cutAndCleanup(ravv, BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN), false);
     }
 
     /** Builds a graph, cuts every in-edge to 5 nodes (node 0 among them), runs cleanup(), returns unreachable nodes. */
-    private static int cutAndCleanup(RandomAccessVectorValues ravv, BuildScoreProvider bsp) throws IOException {
-        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, false)) {
+    private static int cutAndCleanup(RandomAccessVectorValues ravv, BuildScoreProvider bsp, boolean addHierarchy) throws IOException {
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, addHierarchy)) {
             for (int node = ravv.size() - 1; node >= 0; node--) { // last id first, so the entry node is not 0
                 builder.addGraphNode(node, ravv.getVector(node));
             }
