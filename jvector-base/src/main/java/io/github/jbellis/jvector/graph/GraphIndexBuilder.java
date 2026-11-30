@@ -1046,26 +1046,10 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      */
     private boolean reinsertTreeSafe(int level, int node, AtomicFixedBitSet visited, int[] parent,
                                      VamanaDiversityProvider diversity) {
-        var candidates = searchMarked(level, node, visited);
         // one diversity score function per orphan, shared by every eviction check
         var nodeSf = scoreProvider.diversityScoreFunctionFor(node);
-        int first = -1;
-        if (candidates.size() > 0) {
-            var selected = new FixedBitSet(candidates.size());
-            diversity.retainDiverse(candidates, graph.getDegree(level), 0, selected);
-            for (int i = 0; i < candidates.size(); i++) {
-                if (selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, first < 0)
-                        && first < 0) {
-                    first = candidates.getNode(i);
-                }
-            }
-            // no diverse candidate could take an edge (small or fragmented graphs): any other search result
-            for (int i = 0; first < 0 && i < candidates.size(); i++) {
-                if (!selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, true)) {
-                    first = candidates.getNode(i);
-                }
-            }
-        }
+        var candidates = searchMarked(level, node, visited, null);
+        int first = linkCandidates(level, node, candidates, nodeSf, parent, diversity);
         if (first < 0) {
             // then any marked node the orphan already links to
             for (var it = graph.getNeighborsIterator(level, node); first < 0 && it.hasNext(); ) {
@@ -1074,6 +1058,20 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                     first = neighbor;
                 }
             }
+        }
+        // Every node found holds only tree edges, as hubs can once many orphans hang from them (unnormalized
+        // DOT_PRODUCT makes the largest vectors everyone's nearest): search again past the nodes tried, until one
+        // takes an edge or no marked node is left. Each round excludes at least one more node, so it ends.
+        FixedBitSet tried = null;
+        while (first < 0 && candidates.size() > 0) {
+            if (tried == null) {
+                tried = new FixedBitSet(graph.getIdUpperBound());
+            }
+            for (int i = 0; i < candidates.size(); i++) {
+                tried.set(candidates.getNode(i));
+            }
+            candidates = searchMarked(level, node, visited, tried);
+            first = linkCandidates(level, node, candidates, nodeSf, parent, diversity);
         }
         if (first < 0) {
             return false;
@@ -1084,13 +1082,41 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     }
 
     /**
-     * Searches {@code level} for {@code node}'s own vector, descending the layers above it as insertion does, and
-     * returns the marked nodes found, best first. The descent carries every node it visits into the layer searched,
-     * the marked entry node among them, so a marked node is always found.
+     * Links {@code node} tree-safely from the diverse candidates, then, if none took an edge, from any other one.
+     *
+     * @return the first candidate that took an edge, or -1
      */
-    private NodeArray searchMarked(int level, int node, AtomicFixedBitSet visited) {
+    private int linkCandidates(int level, int node, NodeArray candidates, ScoreFunction nodeSf, int[] parent,
+                               VamanaDiversityProvider diversity) {
+        if (candidates.size() == 0) {
+            return -1;
+        }
+        int first = -1;
+        var selected = new FixedBitSet(candidates.size());
+        diversity.retainDiverse(candidates, graph.getDegree(level), 0, selected);
+        for (int i = 0; i < candidates.size(); i++) {
+            if (selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, first < 0)
+                    && first < 0) {
+                first = candidates.getNode(i);
+            }
+        }
+        // no diverse candidate could take an edge (small or fragmented graphs): any other search result
+        for (int i = 0; first < 0 && i < candidates.size(); i++) {
+            if (!selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, true)) {
+                first = candidates.getNode(i);
+            }
+        }
+        return first;
+    }
+
+    /**
+     * Searches {@code level} for {@code node}'s own vector, descending the layers above it as insertion does, and
+     * returns the marked nodes found that are not {@code excluded}, best first. The descent carries every node it
+     * visits into the layer searched, the marked entry node among them, so a marked node is found unless excluded.
+     */
+    private NodeArray searchMarked(int level, int node, AtomicFixedBitSet visited, Bits excluded) {
         var ssp = scoreProvider.searchProviderFor(node);
-        Bits marked = other -> other != node && visited.get(other);
+        Bits marked = other -> other != node && visited.get(other) && (excluded == null || !excluded.get(other));
         try (var gs = searchers.get()) {
             gs.setView(graph.getView());
             gs.initializeInternal(ssp, graph.entryNode(), marked);
