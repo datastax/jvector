@@ -393,6 +393,10 @@ public abstract class PQVectors implements CompressedVectors {
     /**
      * {@inheritDoc}
      * <p>
+     * <b>May return a function the thread reuses:</b> the thread's next call can repoint it to the new node, so never
+     * hold two at once. For example, after {@code a = diversityFunctionFor(5, vsf); b = diversityFunctionFor(9, vsf)},
+     * {@code a} may score node 9.
+     * <p>
      * For graph construction, which calls it through {@code GraphIndexBuilder} and {@code BuildScoreProvider}: the
      * returned function may reuse vectors decoded earlier in the same diversity prune (see {@link #beginDiversityPrune}).
      * Use it only on the thread that created it, within the current prune, and only until that thread's next call (which
