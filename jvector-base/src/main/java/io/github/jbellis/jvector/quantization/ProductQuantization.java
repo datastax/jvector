@@ -138,7 +138,7 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         var subvectorSizesAndOffsets = getSubvectorSizesAndOffsets(ravv.dimension(), M);
         var vectors = extractTrainingVectors(ravv, parallelExecutor);
 
-        // The training vectors are centered one subvector at a time inside createCodebooks, never as a full copy.
+        // The training vectors are centered as each subspace is copied into k-means blocks, never as a full copy.
         VectorFloat<?> globalCentroid = globallyCenter ? KMeansPlusPlusClusterer.centroidOf(vectors) : null;
 
         // derive the codebooks
@@ -779,7 +779,6 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         return KMeansPlusPlusClusterer.blocks(vectors::get, vectors.size(), subvectorSizeAndOffset[m][1], subvectorSizeAndOffset[m][0],
                                               globalCentroid);
     }
-
 
     int closestCentroidIndex(VectorFloat<?> subvector, int m, VectorFloat<?> codebook) {
         int index = 0;
