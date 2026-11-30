@@ -182,6 +182,38 @@ public final class VectorUtil {
     return impl.tryUpdateKMeansDistances(points, centroid, minima, scratch);
   }
 
+  /**
+   * Optionally writes the closest contiguous centroid of each of {@code count} points stored one dimension per row
+   * (coordinate j of point i at {@code j * count + i}) into {@code nearest}, keeping the first centroid on equal
+   * squared L2 distances. Returns {@code false} without writing when unsupported.
+   */
+  public static boolean tryClosestCentroids(VectorFloat<?> block, int count, int dimension,
+                                            VectorFloat<?> centroids, int centroidCount, int[] nearest) {
+    return impl.tryClosestCentroids(block, count, dimension, centroids, centroidCount, nearest);
+  }
+
+  /**
+   * As {@link #tryClosestCentroids}, by the anisotropic loss of unit-length points (see
+   * {@link VectorUtilSupport#tryClosestCentroidsAnisotropic}). Returns {@code false} without writing when unsupported.
+   */
+  public static boolean tryClosestCentroidsAnisotropic(VectorFloat<?> block, int count, int dimension,
+                                                       VectorFloat<?> pointNormsSquared, VectorFloat<?> centroids,
+                                                       VectorFloat<?> centroidNormsSquared, int centroidCount,
+                                                       float parallelCostMultiplier, int[] nearest) {
+    return impl.tryClosestCentroidsAnisotropic(block, count, dimension, pointNormsSquared, centroids, centroidNormsSquared,
+                                               centroidCount, parallelCostMultiplier, nearest);
+  }
+
+  /**
+   * Optionally lowers each point's k-means++ minimum to its squared L2 distance from one centroid, for points stored
+   * as for {@link #tryClosestCentroids}, and returns the sum of the updated minima. Returns a negative value without
+   * writing when unsupported.
+   */
+  public static float tryUpdateMinima(VectorFloat<?> block, int count, int dimension,
+                                      VectorFloat<?> centroids, int centroidOffset, VectorFloat<?> minima, int minimaOffset) {
+    return impl.tryUpdateMinima(block, count, dimension, centroids, centroidOffset, minima, minimaOffset);
+  }
+
   private static float squareDistanceForAssert(VectorFloat<?> a, int aOffset, VectorFloat<?> b, int bOffset, int length) {
     float sum = 0;
     for (int i = 0; i < length; i++) {
@@ -268,6 +300,14 @@ public final class VectorUtil {
     return impl.assembleAndSum(data, dataBase, dataOffsets, dataOffsetsOffset, dataOffsetsLength);
   }
 
+  public static int pqCodePairStride(int minWidth, int maxWidth) {
+    return impl.pqCodePairStride(minWidth, maxWidth);
+  }
+
+  public static boolean pqCodePairUsesTable(int minWidth) {
+    return impl.pqCodePairUsesTable(minWidth);
+  }
+
   public static float pqCodePairSimilarity(boolean dot, VectorFloat<?> codebooks, int clusterCount,
                                           int[] subspaceOffsets, int[] subspaceWidths, int minWidth, int maxWidth, int[] dimBase,
                                           ByteSequence<?> code1, int offset1, ByteSequence<?> code2, int offset2) {
@@ -326,6 +366,17 @@ public final class VectorUtil {
 
   public static void calculatePartialSums(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> query, int offset, VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
     impl.calculatePartialSums(codebook, codebookIndex, size, clusterCount, query, offset, vsf, partialSums);
+  }
+
+  public static boolean supportsTransposedPartialSums() {
+    return impl.supportsTransposedPartialSums();
+  }
+
+  public static void calculatePartialSumsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
+                                                    int clusterCount, VectorFloat<?> query, VectorFloat<?> center,
+                                                    VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
+    impl.calculatePartialSumsTransposed(transposed, subspaceSizes, subspaceOffsets, clusterCount, query, center, vsf,
+                                        partialSums);
   }
 
   public static void calculatePartialSelfMagnitudes(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> partialMagnitudes) {
