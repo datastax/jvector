@@ -2099,7 +2099,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             best1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best1.blend(sum1, closer1));
             best2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best2.blend(sum2, closer2));
             best3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best3.blend(sum3, closer3));
-            FloatVector id = FloatVector.broadcast(KMEANS_FLOATS, centroid);
+            FloatVector id = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.broadcast(KMEANS_FLOATS, (float) centroid));
             index0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index0.blend(id, closer0));
             index1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index1.blend(id, closer1));
             index2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index2.blend(id, closer2));
@@ -2141,7 +2141,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             VectorMask<Float> closer0 = loss0.lt(best0), closer1 = loss1.lt(best1);
             best0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best0.blend(loss0, closer0));
             best1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best1.blend(loss1, closer1));
-            FloatVector id = FloatVector.broadcast(KMEANS_FLOATS, centroid);
+            FloatVector id = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.broadcast(KMEANS_FLOATS, (float) centroid));
             index0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index0.blend(id, closer0));
             index1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index1.blend(id, closer1));
         }
