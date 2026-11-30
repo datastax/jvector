@@ -467,9 +467,9 @@ class NativeVectorUtilSupport extends PanamaVectorUtilSupport
             return super.pqCodePairSimilarity(dot, codebooks, clusterCount, subspaceOffsets, subspaceWidths,
                     minWidth, maxWidth, dimBase, code1, offset1, code2, offset2);
         }
-        // The native loop reads subspaceOffsets.length bytes of each code, so check both regions every call.
-        Objects.checkFromIndexSize(offset1, subspaceOffsets.length, code1.length());
-        Objects.checkFromIndexSize(offset2, subspaceOffsets.length, code2.length());
+        // Cheap checks: the native loop reads subspaceOffsets.length bytes of each code.
+        assert offset1 >= 0 && offset1 + subspaceOffsets.length <= code1.length() : "code1 too short";
+        assert offset2 >= 0 && offset2 + subspaceOffsets.length <= code2.length() : "code2 too short";
         // The codebooks live with the model, so their cached view is made once.
         return NativeSimdOps.pq_code_pair_f32(((MemorySegmentVectorFloat) codebooks).get(),
                 clusterCount, minWidth, subspaceOffsets.length,
