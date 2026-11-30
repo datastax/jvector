@@ -1141,7 +1141,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         }
         // The search's neighborhood gets its own forced link, so the orphan is also reachable from the region a search
         // for it reaches, independent of its own neighbors.
-        var takers = new NodeArray(4);
+        var takers = new NodeArray(4); // grows: every node that takes an edge here gets an exit back
         int fromSearch = linkCandidates(level, node, candidates, selected, nodeSf, visited, parent, linked, takers);
         if (first < 0) {
             first = fromSearch;
@@ -1297,19 +1297,15 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      */
     private boolean addExit(int level, int node, int to, float score, ScoreFunction nodeSf, boolean mustLink) {
         var it = graph.getNeighborsIterator(level, node);
-        boolean full = it.size() >= graph.getDegree(level);
+        if (it.size() < graph.getDegree(level)) {
+            return graph.replaceEdge(level, node, -1, to, score); // refuses an edge the node already has
+        }
         float toScore = nodeSf.similarityTo(to);
         ScoreFunction toSf = null;
         int evict = -1, fallback = -1;
         float evictScore = Float.POSITIVE_INFINITY, fallbackScore = Float.POSITIVE_INFINITY;
         while (it.hasNext()) {
             int neighbor = it.nextInt();
-            if (neighbor == to) {
-                return false;
-            }
-            if (!full) {
-                continue;
-            }
             float s = nodeSf.similarityTo(neighbor);
             if (s < fallbackScore) {
                 fallback = neighbor;
@@ -1325,12 +1321,10 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 }
             }
         }
-        if (!full) {
-            return graph.replaceEdge(level, node, -1, to, score);
-        }
         if (evict < 0 && mustLink) {
             evict = fallback;
         }
+        // refused if the node already links to "to"
         return evict >= 0 && graph.replaceEdge(level, node, evict, to, score);
     }
 
