@@ -1791,6 +1791,16 @@ instructions the processor supports:</p>
 <td>FP32</td>
 <td></td>
 </tr>
+<tr>
+<td>Panama provider (JDK 21+)</td>
+<td>FP32</td>
+<td><code>int8</code> and <code>fp16</code> run in Java there, more slowly than FP32; the native provider is recommended for ASH.</td>
+</tr>
+<tr>
+<td>Scalar provider, or Panama on JDK 20</td>
+<td>FP32</td>
+<td><code>int8</code> and <code>fp16</code> are not supported; use <code>auto</code> or <code>fp32</code>.</td>
+</tr>
 </tbody>
 </table>
 <p>To require INT8 and fail if it is unavailable, rather than fall back:</p>
