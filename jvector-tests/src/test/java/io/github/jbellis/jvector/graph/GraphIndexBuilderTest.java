@@ -519,80 +519,145 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
     }
 
     /**
-     * Pruning can drop the last in-edge of a node. cleanup() must leave every node reachable from the entry node
-     * in layer 0 while keeping the degree cap, for sequential and parallel builds, flat and hierarchical.
+     * Pruning alone leaves nodes unreachable at a small degree. The same graph is built twice, sequentially so both
+     * builds match: with reconnection off to show the orphans exist, then on, when none may remain in any layer.
+     * Parallel builds are checked too.
      */
     @Test
-    public void testCleanupLeavesEveryNodeReachable() throws IOException {
-        for (boolean addHierarchy : new boolean[] {false, true}) {
-            for (int seed = 0; seed < 6; seed++) {
-                var ravv = MockVectorValues.fromValues(createRandomFloatVectors(600, 32, new Random(seed)));
-                var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
-                try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 16, 1.2f, 1.2f, addHierarchy)) {
-                    if (seed % 2 == 0) {
-                        for (int node = 0; node < ravv.size(); node++) {
-                            builder.addGraphNode(node, ravv.getVector(node));
-                        }
-                        builder.cleanup();
-                    } else {
+    public void testPruningOrphansAreReconnected() throws IOException {
+        var config = io.github.jbellis.jvector.management.GraphIndexBuilderConfig.getInstance();
+        boolean previous = config.isReconnectOrphans();
+        try {
+            for (boolean addHierarchy : new boolean[] {false, true}) {
+                int orphansWithoutRepair = 0;
+                for (int seed = 0; seed < 3; seed++) {
+                    var ravv = MockVectorValues.fromValues(createRandomFloatVectors(2000, 8, new Random(100 + seed)));
+                    String what = "hierarchy=" + addHierarchy + ", seed=" + seed;
+                    config.setReconnectOrphans(false);
+                    try (var builder = sequentialBuild(ravv, VectorSimilarityFunction.EUCLIDEAN, 4, addHierarchy)) {
+                        orphansWithoutRepair += unreachableInAnyLayer(builder.getGraph());
+                    }
+                    config.setReconnectOrphans(true);
+                    try (var builder = sequentialBuild(ravv, VectorSimilarityFunction.EUCLIDEAN, 4, addHierarchy)) {
+                        assertReachableWithinDegree(builder.getGraph(), what);
+                    }
+                    try (var builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN),
+                                                             ravv.dimension(), 4, 20, 1.2f, 1.2f, addHierarchy)) {
                         builder.build(ravv);
+                        assertReachableWithinDegree(builder.getGraph(), what + ", parallel build");
                     }
-                    assertReachableWithinDegree(builder.getGraph(), "hierarchy=" + addHierarchy + ", seed=" + seed);
                 }
+                assertTrue("pruning left orphans to repair (hierarchy=" + addHierarchy + ")", orphansWithoutRepair > 0);
             }
+        } finally {
+            config.setReconnectOrphans(previous);
         }
     }
 
-    /** Well-separated clusters leave whole groups unreachable; each must be linked from the reachable side. */
+    /**
+     * Tight, far-apart clusters in 16 dimensions: pruning keeps few edges between them. After cleanup() every node
+     * must be reachable, and a search for each cluster's center must land in that cluster.
+     */
     @Test
-    public void testCleanupReconnectsDisconnectedClusters() throws IOException {
-        int clusters = 8;
-        for (boolean addHierarchy : new boolean[] {false, true}) {
-            for (int seed = 0; seed < 6; seed++) {
-                var random = new Random(seed);
-                float[][] centers = new float[clusters][2];
-                for (var center : centers) {
-                    center[0] = (float) (random.nextGaussian() * 5);
-                    center[1] = (float) (random.nextGaussian() * 5);
-                }
-                var vectors = new ArrayList<VectorFloat<?>>();
-                for (int i = 0; i < 1200; i++) {
-                    var center = centers[i % clusters];
-                    vectors.add(vts.createFloatVector(new float[] {
-                            center[0] + (float) (random.nextGaussian() * 0.2),
-                            center[1] + (float) (random.nextGaussian() * 0.2)}));
-                }
-                var ravv = new ListRandomAccessVectorValues(vectors, 2);
-                var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
-                try (var builder = new GraphIndexBuilder(bsp, 2, 8, 30, 1.2f, 1.2f, addHierarchy)) {
-                    for (int node = 0; node < ravv.size(); node++) {
-                        builder.addGraphNode(node, ravv.getVector(node));
-                    }
-                    builder.cleanup();
-                    assertReachableWithinDegree(builder.getGraph(), "hierarchy=" + addHierarchy + ", seed=" + seed);
-                }
+    public void testSeparatedClustersAreReconnectedAndFound() throws IOException {
+        int clusters = 10, perCluster = 150, dim = 16;
+        var random = new Random(12);
+        float[][] centers = new float[clusters][dim];
+        for (var center : centers) {
+            for (int d = 0; d < dim; d++) {
+                center[d] = (float) (random.nextGaussian() * 20);
             }
         }
-    }
-
-    /** DOT_PRODUCT scores can be negative; a node dissimilar to all others must still be linked in. */
-    @Test
-    public void testCleanupReconnectsNodeWithOnlyNegativeSimilarities() throws IOException {
-        var random = new Random(1);
         var vectors = new ArrayList<VectorFloat<?>>();
-        for (int i = 0; i < 200; i++) {
-            vectors.add(vts.createFloatVector(new float[] {10f + (float) random.nextGaussian(), (float) random.nextGaussian()}));
-        }
-        vectors.add(50, vts.createFloatVector(new float[] {-10f, 0f}));
-        var ravv = new ListRandomAccessVectorValues(vectors, 2);
-        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.DOT_PRODUCT);
-        try (var builder = new GraphIndexBuilder(bsp, 2, 8, 40, 1.2f, 1.2f, false)) {
-            for (int node = 0; node < ravv.size(); node++) {
-                builder.addGraphNode(node, ravv.getVector(node));
+        for (int i = 0; i < clusters * perCluster; i++) {
+            float[] v = centers[i % clusters].clone();
+            for (int d = 0; d < dim; d++) {
+                v[d] += (float) (random.nextGaussian() * 0.5);
             }
-            builder.cleanup();
-            assertReachableWithinDegree(builder.getGraph(), "dot product");
+            vectors.add(vts.createFloatVector(v));
         }
+        var ravv = new ListRandomAccessVectorValues(vectors, dim);
+        var vsf = VectorSimilarityFunction.EUCLIDEAN;
+        for (boolean addHierarchy : new boolean[] {false, true}) {
+            try (var builder = sequentialBuild(ravv, vsf, 6, addHierarchy)) {
+                var graph = builder.getGraph();
+                assertReachableWithinDegree(graph, "clusters, hierarchy=" + addHierarchy);
+                for (int c = 0; c < clusters; c++) {
+                    var top = GraphSearcher.search(vts.createFloatVector(centers[c]), 1, 20, ravv, vsf, graph, io.github.jbellis.jvector.util.Bits.ALL);
+                    assertEquals("cluster of the node found for center " + c + " (hierarchy=" + addHierarchy + ")",
+                                 c, top.getNodes()[0].node % clusters);
+                }
+            }
+        }
+    }
+
+    /**
+     * DOT_PRODUCT on unnormalized vectors can score below zero, and makes the largest vectors everyone's nearest
+     * neighbors: most of this graph, and every outlier pointing away from the rest, is unreachable without the repair.
+     * With it, every node must be reachable, flat and hierarchical, even though the hubs' lists fill with tree edges.
+     */
+    @Test
+    public void testNegativeScoreOutliersAreReconnected() throws IOException {
+        var random = new Random(13);
+        var vectors = new ArrayList<VectorFloat<?>>();
+        for (int i = 0; i < 400; i++) {
+            vectors.add(vts.createFloatVector(new float[] {10f + (float) random.nextGaussian(),
+                    (float) random.nextGaussian(), (float) random.nextGaussian()}));
+        }
+        float[][] outliers = {{-10f, 0f, 0f}, {0f, -10f, 0f}, {0f, 0f, -10f}, {-7f, -7f, 0f}};
+        int[] at = {37, 150, 281, 399}; // inserted in ascending position order, so each keeps its index
+        for (int k = 0; k < outliers.length; k++) {
+            vectors.add(at[k], vts.createFloatVector(outliers[k]));
+        }
+        var ravv = new ListRandomAccessVectorValues(vectors, 3);
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        var config = io.github.jbellis.jvector.management.GraphIndexBuilderConfig.getInstance();
+        boolean previous = config.isReconnectOrphans();
+        try {
+            for (boolean addHierarchy : new boolean[] {false, true}) {
+                String what = "negative outliers, hierarchy=" + addHierarchy;
+                config.setReconnectOrphans(false);
+                try (var builder = sequentialBuild(ravv, vsf, 6, addHierarchy)) {
+                    var graph = builder.getGraph();
+                    assertTrue("unreachable without repair (" + what + ")", unreachable(graph) > 0);
+                    assertTrue("an outlier unreachable without repair (" + what + ")", unreachableAmong(graph, at));
+                }
+                config.setReconnectOrphans(true);
+                try (var builder = sequentialBuild(ravv, vsf, 6, addHierarchy)) {
+                    assertReachableWithinDegree(builder.getGraph(), what);
+                }
+            }
+        } finally {
+            config.setReconnectOrphans(previous);
+        }
+    }
+
+    /** Whether any of {@code nodes} is unreachable from the entry node in layer 0. */
+    private static boolean unreachableAmong(ImmutableGraphIndex graph, int[] nodes) throws IOException {
+        var seen = reached(graph, 0);
+        for (int node : nodes) {
+            if (!seen.get(node)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static GraphIndexBuilder sequentialBuild(RandomAccessVectorValues ravv, VectorSimilarityFunction vsf, int m, boolean addHierarchy) {
+        var builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(ravv, vsf), ravv.dimension(), m, 20, 1.2f, 1.2f, addHierarchy);
+        for (int node = 0; node < ravv.size(); node++) {
+            builder.addGraphNode(node, ravv.getVector(node));
+        }
+        builder.cleanup();
+        return builder;
+    }
+
+    private static int unreachableInAnyLayer(ImmutableGraphIndex graph) throws IOException {
+        int total = 0;
+        for (int level = 0; level <= graph.getMaxLevel(); level++) {
+            total += unreachable(graph, level);
+        }
+        return total;
     }
 
     /**
@@ -785,6 +850,11 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
     }
 
     private static int unreachable(ImmutableGraphIndex graph, int level) throws IOException {
+        return graph.size(level) - reached(graph, level).cardinality();
+    }
+
+    /** The nodes reachable from the entry node in {@code level}, by a plain depth-first walk. */
+    private static java.util.BitSet reached(ImmutableGraphIndex graph, int level) throws IOException {
         try (var view = graph.getView()) {
             var seen = new java.util.BitSet(view.getIdUpperBound());
             var stack = new java.util.ArrayDeque<Integer>();
@@ -799,7 +869,7 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
                     }
                 }
             }
-            return graph.size(level) - seen.cardinality();
+            return seen;
         }
     }
 
