@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.graph.diversity;
 
+import io.github.jbellis.jvector.annotations.VisibleForTesting;
 import io.github.jbellis.jvector.graph.NodeArray;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
@@ -43,6 +44,7 @@ public class VamanaDiversityProvider implements DiversityProvider {
      * @return the fraction of short edges (neighbors within alpha=1.0)
      */
     public double retainDiverse(NodeArray neighbors, int maxDegree, int diverseBefore, BitSet selected) {
+        scoreProvider.beginDiversityPrune();
         for (int i = 0; i < min(diverseBefore, maxDegree); i++) {
             selected.set(i);
         }
@@ -78,17 +80,29 @@ public class VamanaDiversityProvider implements DiversityProvider {
         return shortEdges;
     }
 
+    /**
+     * The similarity to a selected neighbor above which a candidate scoring {@code score} is pruned. Alpha above 1
+     * always loosens the test: a score of at least 0 is multiplied by alpha, as before, and a negative one is divided
+     * by it. When the score and that similarity have the same sign this is RobustPrune; with mixed signs the
+     * candidate is pruned, at every alpha, only if its score is the negative one. Public so the compactor can share it.
+     */
+    @VisibleForTesting
+    public static float diversityThreshold(float score, float alpha) {
+        return score >= 0 ? score * alpha : score / alpha;
+    }
+
     // is the candidate node with the given score closer to the base node than it is to any of the
     // already-selected neighbors
     private static boolean isDiverse(int node, float score, NodeArray others, ScoreFunction sf, BitSet selected, float alpha) {
         assert others.size() > 0;
 
+        float threshold = diversityThreshold(score, alpha);
         for (int i = selected.nextSetBit(0); i != DocIdSetIterator.NO_MORE_DOCS; i = selected.nextSetBit(i + 1)) {
             int otherNode = others.getNode(i);
             if (node == otherNode) {
                 break;
             }
-            if (sf.similarityTo(otherNode) > score * alpha) {
+            if (sf.similarityTo(otherNode) > threshold) {
                 return false;
             }
         }

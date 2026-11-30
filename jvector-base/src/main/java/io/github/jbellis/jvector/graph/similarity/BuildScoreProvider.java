@@ -39,6 +39,15 @@ import java.util.function.Supplier;
  * Encapsulates comparing node distances for GraphIndexBuilder.
  */
 public interface BuildScoreProvider {
+    /**
+     * Drops caches kept only to speed up building, such as PQ centroid-pair tables. The builder calls this when a
+     * build phase ends ({@link io.github.jbellis.jvector.graph.GraphIndexBuilder#cleanup()} and close); later scoring
+     * recreates what it needs. Builds running at the same time may share a model, whose caches one build's release
+     * makes the others recreate (slower, scores unchanged), but not one set of compressed vectors.
+     */
+    default void releaseBuildCaches() {
+    }
+
     VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
 
     /**
@@ -136,6 +145,14 @@ public interface BuildScoreProvider {
     }
 
     /**
+     * Called on the pruning thread at the start of each diversity prune, before its {@link #diversityScoreFunctionFor}
+     * calls. Providers that keep per-prune state reset it here, and a provider that wraps another must pass it on: a
+     * wrapper that doesn't can make PQ diversity scoring reuse vectors decoded before a node's codes changed.
+     */
+    default void beginDiversityPrune() {
+    }
+
+    /**
      * Returns a BSP that performs exact score comparisons using the given RandomAccessVectorValues and VectorSimilarityFunction.
      *
      * Helper method for the special case that mapping between graph node IDs and ravv ordinals is the identity function.
@@ -182,8 +199,7 @@ public interface BuildScoreProvider {
                     };
                 }
                 var vector = vectors.get().getVector(node1);
-                var vc = vectorsCopy.get();
-                return node2 -> similarityFunction.compare(vector, vc.getVector(node2));
+                return new VectorValuesScoreFunction(vector, similarityFunction, vectorsCopy.get());
             }
 
             @Override
@@ -255,6 +271,16 @@ public interface BuildScoreProvider {
                 // like searchProviderFor, this skips reranking; diversity scores code pairs straight
                 // from the PQ codebooks
                 return pqv.diversityFunctionFor(node1, vsf);
+            }
+
+            @Override
+            public void releaseBuildCaches() {
+                pqv.releaseBuildCaches();
+            }
+
+            @Override
+            public void beginDiversityPrune() {
+                pqv.beginDiversityPrune();
             }
 
             @Override

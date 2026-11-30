@@ -86,6 +86,9 @@ public class GraphIndexBuilderConfig implements GraphIndexBuilderSettings, Manag
     // ── Singleton ────────────────────────────────────────────────────────────
     // Initialized at class-load time; the JVM guarantees exactly-once, thread-safe
     // initialization of static fields.
+    /** The system property that sets the starting {@link #getPqPairScoring()} mode. */
+    public static final String PQ_PAIR_SCORING_PROPERTY = "jvector.pq.pairScoring";
+
     private static final GraphIndexBuilderConfig INSTANCE = new GraphIndexBuilderConfig();
 
     public static GraphIndexBuilderConfig getInstance() {
@@ -106,6 +109,8 @@ public class GraphIndexBuilderConfig implements GraphIndexBuilderSettings, Manag
     private volatile int pqK = 256;
     private volatile boolean pqCenterData = false;
     private volatile float pqAnisotropicThreshold = -1.0f;
+    // How PQ code pairs are scored in builds; starts from the jvector.pq.pairScoring system property
+    private volatile String pqPairScoring = pairScoringProperty();
 
     // ── Constructor ──────────────────────────────────────────────────────────
 
@@ -237,6 +242,45 @@ public class GraphIndexBuilderConfig implements GraphIndexBuilderSettings, Manag
         this.pqAnisotropicThreshold = threshold;
         if (Float.compare(previous, threshold) != 0) {
             logger.info("JMX: pqAnisotropicThreshold changed {} → {}", previous, threshold);
+        }
+    }
+
+    @Override
+    public String getPqPairScoring() {
+        return pqPairScoring;
+    }
+
+    @Override
+    public void setPqPairScoring(String mode) {
+        String canonical = canonicalPairScoring(mode);
+        String previous = this.pqPairScoring;
+        this.pqPairScoring = canonical;
+        if (!previous.equals(canonical)) {
+            logger.info("JMX: pqPairScoring changed {} → {}", previous, canonical);
+        }
+    }
+
+    // An invalid property value must not stop this class from loading, since loading and searching PQ indexes read it
+    private static String pairScoringProperty() {
+        String mode = System.getProperty(PQ_PAIR_SCORING_PROPERTY, "auto");
+        try {
+            return canonicalPairScoring(mode);
+        } catch (IllegalArgumentException e) {
+            logger.warn("{}; using auto", e.getMessage());
+            return "auto";
+        }
+    }
+
+    private static String canonicalPairScoring(String mode) {
+        String canonical = mode == null ? "" : mode.trim().toLowerCase(Locale.ROOT);
+        switch (canonical) {
+            case "auto":
+            case "table":
+            case "direct":
+                return canonical;
+            default:
+                throw new IllegalArgumentException("Invalid PQ pair scoring mode: '" + mode + "'. Valid values: auto, table, direct"
+                                                   + " (property " + PQ_PAIR_SCORING_PROPERTY + ")");
         }
     }
 }

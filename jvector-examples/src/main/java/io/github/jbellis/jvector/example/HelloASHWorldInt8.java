@@ -106,7 +106,7 @@ public class HelloASHWorldInt8 {
                 // Fused ASH finds candidates; NVQ reranks 20 candidates down to 10.
                 // One searcher/prepared state per in-flight query; reuse after completion.
                 var result = searcher.search(view.scoreProviderFor(prepared, true),
-                        10, 20, 0.0f, 0.0f, Bits.ALL);
+                        10, 20, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
                 System.out.println("Synchronous top 10 for query 0 (vector ordinal, similarity score):");
                 for (var hit : result.getNodes()) System.out.printf("  %d  %.6f%n", hit.node, hit.score);
                 System.out.println("Visited nodes: " + result.getVisitedCount());

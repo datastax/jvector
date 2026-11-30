@@ -71,19 +71,19 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
      */
     public static float fillPartialSums(ProductQuantization pq, VectorFloat<?> query, VectorSimilarityFunction vsf,
                                         VectorFloat<?> partialSums) {
+        if (vsf != VectorSimilarityFunction.COSINE) {
+            pq.calculateCenteredPartialSums(query, vsf, partialSums);
+            return 0.0f;
+        }
         VectorFloat<?> center = pq.globalCentroid;
         var centeredQuery = center == null ? query : VectorUtil.sub(query, center);
         // the cosine numerator is the same partial sums as DOT_PRODUCT's
-        var tableFunction = vsf == VectorSimilarityFunction.COSINE ? VectorSimilarityFunction.DOT_PRODUCT : vsf;
+        pq.calculatePartialSums(centeredQuery, VectorSimilarityFunction.DOT_PRODUCT, partialSums);
         float queryMagSum = 0.0f;
         for (var i = 0; i < pq.getSubspaceCount(); i++) {
             int offset = pq.subvectorSizesAndOffsets[i][1];
             int size = pq.subvectorSizesAndOffsets[i][0];
-            var codebook = pq.codebooks[i];
-            VectorUtil.calculatePartialSums(codebook, i, size, pq.getClusterCount(), centeredQuery, offset, tableFunction, partialSums);
-            if (vsf == VectorSimilarityFunction.COSINE) {
-                queryMagSum += VectorUtil.dotProduct(centeredQuery, offset, centeredQuery, offset, size);
-            }
+            queryMagSum += VectorUtil.dotProduct(centeredQuery, offset, centeredQuery, offset, size);
         }
         return queryMagSum;
     }

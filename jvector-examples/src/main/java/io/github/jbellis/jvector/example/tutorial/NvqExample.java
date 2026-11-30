@@ -150,7 +150,8 @@ public class NvqExample {
                     // The reranker automatically uses the NVQ vectors stored in the graph
                     var reranker = scoringView.rerankerFor(query, vsf);
                     var ssp = new DefaultSearchScoreProvider(asf, reranker);
-                    return searcher.search(ssp, topK, rerankK, 0.0f, 0.0f, Bits.ALL);
+                    return searcher.search(ssp, topK, rerankK,
+                                           Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
                 })
                 .collect(Collectors.toList());
         } catch (Exception e) {

@@ -151,12 +151,26 @@ public class BinaryQuantization implements VectorCompressor<long[]> {
         return "BinaryQuantization";
     }
 
+    /**
+     * BQ stores only signs. This reports the error at the best scale for the stored signs: the
+     * mean squared error after applying the least-squares scale, which is the mean absolute
+     * component of the vector, so the result is mean(x^2) - mean(|x|)^2. It grows with the
+     * vector's squared length. The scale isn't stored, because Hamming scoring ignores magnitude,
+     * so this is a best case. It is not the error of a decoded vector, since BQ has no decoder,
+     * and it isn't comparable with the decoded error PQ or NVQ report.
+     */
     @Override
     public double reconstructionError(VectorFloat<?> vector) {
+        double scale = 0;
+        for (int i = 0; i < vector.length(); i++) {
+            scale += Math.abs(vector.get(i));
+        }
+        scale /= vector.length();
+
         double sum = 0;
         for (int i = 0; i < vector.length(); i++) {
-            boolean bit = vector.get(i) > 0;
-            double diff = (bit ? 1.0f : 0.0f) - vector.get(i);
+            float value = vector.get(i);
+            double diff = (value > 0 ? scale : -scale) - value;
             sum += diff * diff;
         }
         return sum / vector.length();

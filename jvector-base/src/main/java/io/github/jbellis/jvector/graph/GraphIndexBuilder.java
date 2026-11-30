@@ -887,9 +887,15 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         }
         try {
             ((AutoCloseable) supplier).close();
-        } catch (Exception e) {
+        } catch (Exception | Error e) {
             if (failure != null) {
-                failure.addSuppressed(e);
+                if (failure != e) {
+                    failure.addSuppressed(e);
+                }
+            } else if (e instanceof Error) {
+                throw (Error) e;
+            } else if (e instanceof RuntimeException) {
+                throw (RuntimeException) e;
             } else {
                 throw new RuntimeException(e);
             }
@@ -956,8 +962,17 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      * Must be called before writing to disk.
      * <p>
      * May be called multiple times, but should not be called during concurrent modifications to the graph.
+     * Releases the score provider's build caches when done ({@link BuildScoreProvider#releaseBuildCaches()}).
      */
     public void cleanup() {
+        try {
+            cleanupGraph();
+        } finally {
+            scoreProvider.releaseBuildCaches();
+        }
+    }
+
+    private void cleanupGraph() {
         if (graph.size(0) == 0) {
             return;
         }
@@ -1348,6 +1363,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
 
     @Override
     public void close() throws IOException {
+        scoreProvider.releaseBuildCaches();
         try {
             searchers.close();
         } catch (Exception e) {

@@ -93,6 +93,11 @@ public abstract class CompressorParameters {
 
         @Override
         public VectorCompressor<?> computeCompressor(DataSet ds) {
+            // Trains on the construction pool when training runs in it, otherwise on the library's default pools.
+            if (ForkJoinTask.inForkJoinPool()) {
+                var pool = ForkJoinTask.getPool();
+                return ProductQuantization.compute(ds.getBaseRavv(), m, k, isCentered, anisotropicThreshold, pool, pool);
+            }
             return ProductQuantization.compute(ds.getBaseRavv(), m, k, isCentered, anisotropicThreshold);
         }
 

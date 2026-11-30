@@ -63,15 +63,24 @@ public class GraphSearcher implements IndexSearcher {
     final NodeQueue approximateResults;
     private final NodeQueue rerankedResults;
     private final IntHashSet visited;
+    // the marker passed to processNeighbors for the visited set; created once per searcher, since it captures
+    // nothing but the final visited set
+    private final GraphIndex.IntMarker visitedMarker;
     private final NodesUnsorted evictedResults;
     // Scored nodes that the current layer search can no longer expand (see searchOneLayer); they return to the
     // candidates at the next layer search, so a later layer or resume() sees the same candidates as before.
     private final NodesUnsorted deferredCandidates;
+    // The neighbors scored by one expansion, collected by the view (see searchOneLayer). NodesUnsorted.add is
+    // small, so the JIT inlines it into the view whatever order the methods are compiled in.
+    private final NodesUnsorted scoredNeighbors = new NodesUnsorted(64);
+    private final GraphIndex.NeighborProcessor collectScored = scoredNeighbors::add;
 
     // Search parameters that we save here for use by resume()
     private Bits acceptOrds;
     private SearchScoreProvider scoreProvider;
     private CachingReranker cachingReranker;
+    // the layer-0 threshold of the last search or resume, which resume(additionalK, rerankK) applies again
+    private float resumeThreshold = Float.NEGATIVE_INFINITY;
 
     private boolean pruneSearch;
     private boolean boundCandidates = true;
@@ -116,6 +125,7 @@ public class GraphSearcher implements IndexSearcher {
         this.approximateResults = new NodeQueue(new BoundedLongHeap(100), NodeQueue.Order.MIN_HEAP);
         this.rerankedResults = new NodeQueue(new BoundedLongHeap(100), NodeQueue.Order.MIN_HEAP);
         this.visited = new IntHashSet();
+        this.visitedMarker = visited::add;
 
         this.pruneSearch = false;
         this.scoreTrackerFactory = new ScoreTracker.ScoreTrackerFactory();
@@ -307,7 +317,8 @@ public class GraphSearcher implements IndexSearcher {
         warnIfNotRecorded(graph, similarityFunction);
         try (var searcher = new GraphSearcher(graph)) {
             var ssp = DefaultSearchScoreProvider.exact(queryVector, similarityFunction, vectors);
-            return searcher.search(ssp, topK, rerankK, 0.f, 0.f, acceptOrds);
+            // NEGATIVE_INFINITY, not 0.0f: DOT_PRODUCT scores of non-unit vectors can be negative
+            return searcher.search(ssp, topK, rerankK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, acceptOrds);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
@@ -361,18 +372,19 @@ public class GraphSearcher implements IndexSearcher {
      *                        continue until at least `topK` results have been found, or until the entire graph has been
      *                        searched.
      * @param rerankK         the number of (approximately-scored) results to rerank before returning the best `topK`.
-     * @param threshold       the minimum similarity (0..1) to accept; 0 will accept everything for EUCLIDEAN and COSINE.
-     *                        DOT_PRODUCT is not bounded unless callers pre-normalize vectors to unit length and
-     *                        requires Float.NEGATIVE_INFINITY rather than 0. May be used with a large topK to find
-     *                        (approximately) all nodes above the given threshold.
+     * @param threshold       the minimum similarity to accept; Float.NEGATIVE_INFINITY accepts every node. 0 does too
+     *                        for EUCLIDEAN and COSINE, whose exact scores are in [0, 1], but not for DOT_PRODUCT on
+     *                        vectors that are not unit length, whose scores are unbounded. May be used with a large
+     *                        topK to find (approximately) all nodes above the given threshold.
      *                        If threshold > 0 then the search will stop when it is probabilistically unlikely
      *                        to find more nodes above the threshold, even if `topK` results have not yet been found.
+     *                        `resume(additionalK, rerankK)` keeps it.
      * @param rerankFloor     (Experimental!) Candidates whose approximate similarity is at least this value
      *                        will be reranked with the exact score (which requires loading a high-res vector from disk)
      *                        and included in the final results.  (Potentially leaving fewer than topK entries
      *                        in the results.)  Other candidates will be discarded, but will be potentially
      *                        resurfaced if `resume` is called.  This is intended for use when combining results
-     *                        from multiple indexes.
+     *                        from multiple indexes. Float.NEGATIVE_INFINITY reranks every candidate.
      * @param acceptOrds      a Bits instance indicating which nodes are acceptable results.
      *                        If {@link Bits#ALL}, all nodes are acceptable.
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
@@ -409,15 +421,17 @@ public class GraphSearcher implements IndexSearcher {
      *
      * @param scoreProvider   provides functions to return the similarity of a given node to the query vector
      * @param entry           the entry point to the graph. Assumed to be not null.
-     * @param topK            the number of results to look for. With threshold=0, the search will continue until at least
-     *                        `topK` results have been found, or until the entire graph has been searched.
+     * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will
+     *                        continue until at least `topK` results have been found, or until the entire graph has
+     *                        been searched.
      * @param rerankK         the number of (approximately-scored) results to rerank before returning the best `topK`.
-     * @param threshold       the minimum similarity (0..1) to accept; 0 will accept everything for EUCLIDEAN and COSINE.
-     *                        DOT_PRODUCT is not bounded unless callers pre-normalize vectors to unit length and
-     *                        requires Float.NEGATIVE_INFINITY rather than 0. May be used with a large topK to find
-     *                        (approximately) all nodes above the given threshold.
+     * @param threshold       the minimum similarity to accept; Float.NEGATIVE_INFINITY accepts every node. 0 does too
+     *                        for EUCLIDEAN and COSINE, whose exact scores are in [0, 1], but not for DOT_PRODUCT on
+     *                        vectors that are not unit length, whose scores are unbounded. May be used with a large
+     *                        topK to find (approximately) all nodes above the given threshold.
      *                        If threshold > 0 then the search will stop when it is probabilistically unlikely
      *                        to find more nodes above the threshold, even if `topK` results have not yet been found.
+     *                        `resume(additionalK, rerankK)` keeps it.
      * @param acceptOrds      a Bits instance indicating which nodes are acceptable results.
      *                        If {@link Bits#ALL}, all nodes are acceptable.
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
@@ -446,19 +460,21 @@ public class GraphSearcher implements IndexSearcher {
         }
 
         // Now do the main search at layer 0
-        searchLayer0(topK, rerankK, threshold);;
+        searchLayer0(topK, rerankK, threshold);
     }
 
     /**
      * @param scoreProvider   provides functions to return the similarity of a given node to the query vector
-     * @param topK            the number of results to look for. With threshold=0, the search will continue until at least
-     *                        `topK` results have been found, or until the entire graph has been searched.
-     * @param threshold       the minimum similarity (0..1) to accept; 0 will accept everything for EUCLIDEAN and COSINE.
-     *                        DOT_PRODUCT is not bounded unless callers pre-normalize vectors to unit length and
-     *                        requires Float.NEGATIVE_INFINITY rather than 0. May be used with a large topK to find
-     *                        (approximately) all nodes above the given threshold.
+     * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will
+     *                        continue until at least `topK` results have been found, or until the entire graph has
+     *                        been searched.
+     * @param threshold       the minimum similarity to accept; Float.NEGATIVE_INFINITY accepts every node. 0 does too
+     *                        for EUCLIDEAN and COSINE, whose exact scores are in [0, 1], but not for DOT_PRODUCT on
+     *                        vectors that are not unit length, whose scores are unbounded. May be used with a large
+     *                        topK to find (approximately) all nodes above the given threshold.
      *                        If threshold > 0 then the search will stop when it is probabilistically unlikely
      *                        to find more nodes above the threshold, even if `topK` results have not yet been found.
+     *                        `resume(additionalK, rerankK)` keeps it.
      * @param acceptOrds      a Bits instance indicating which nodes are acceptable results.
      *                        If {@link Bits#ALL}, all nodes are acceptable.
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
@@ -469,14 +485,16 @@ public class GraphSearcher implements IndexSearcher {
                                int topK,
                                float threshold,
                                Bits acceptOrds) {
-        return search(scoreProvider, topK, topK, threshold, 0.0f, acceptOrds);
+        // a rerank floor of NEGATIVE_INFINITY, not 0.0f: DOT_PRODUCT scores of non-unit vectors can be negative
+        return search(scoreProvider, topK, topK, threshold, Float.NEGATIVE_INFINITY, acceptOrds);
     }
 
 
     /**
      * @param scoreProvider   provides functions to return the similarity of a given node to the query vector
-     * @param topK            the number of results to look for. With threshold=0, the search will continue until at least
-     *                        `topK` results have been found, or until the entire graph has been searched.
+     * @param topK            the number of results to look for. With threshold=Float.NEGATIVE_INFINITY, the search will
+     *                        continue until at least `topK` results have been found, or until the entire graph has
+     *                        been searched.
      * @param acceptOrds      a Bits instance indicating which nodes are acceptable results.
      *                        If {@link Bits#ALL}, all nodes are acceptable.
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
@@ -505,6 +523,7 @@ public class GraphSearcher implements IndexSearcher {
         // save search parameters for potential later resume
         initializeScoreProvider(scoreProvider);
         this.acceptOrds = Bits.intersectionOf(rawAcceptOrds, view.liveNodes());
+        this.resumeThreshold = Float.NEGATIVE_INFINITY;
 
         // reset the scratch data structures
         approximateResults.clear();
@@ -542,7 +561,7 @@ public class GraphSearcher implements IndexSearcher {
      *
      * @param scoreProvider       the current query's scoring/approximation logic
      * @param rerankK             how many results to over-query for approximate ranking
-     * @param threshold           similarity threshold, or 0f if none
+     * @param threshold           similarity threshold, or Float.NEGATIVE_INFINITY if none
      * @param level               which layer to search
      *                            <p>
      *                            Modifies the internal search state.
@@ -617,26 +636,7 @@ public class GraphSearcher implements IndexSearcher {
             boolean tracking = !(scoreTracker instanceof ScoreTracker.NoOpTracker);
 
             var scoreFunction = scoreProvider.scoreFunction();
-            var neighborProcessor = new GraphIndex.NeighborProcessor() {
-                int visits;
-
-                @Override
-                public void process(int node2, float score) {
-                    visits++;
-                    if (tracking) scoreTracker.track(score);
-                    if (trackBest && (acceptAll || acceptOrdsThisLayer.get(node2)) && score >= threshold) {
-                        offerScored(node2, score, rerankK);
-                    }
-                    if (bounded) {
-                        if (!mayExpand(score, rerankK)) {
-                            deferredCandidates.add(node2, score);
-                            return;
-                        }
-                    }
-                    candidates.push(node2, score);
-                }
-            };
-
+            int visits = 0;
             // the main search loop
             while (candidates.size() > 0) {
                 if (stopSearch(candidates, scoreTracker, rerankK, threshold, adaptive)) {
@@ -660,10 +660,30 @@ public class GraphSearcher implements IndexSearcher {
                 }
                 expandedCount++;
 
-                // score the neighbors of the top candidate and add them to the queue
-                view.processNeighbors(level, topCandidateNode, scoreFunction, visited::add, neighborProcessor);
+                // Score the neighbors of the top candidate and add them to the queue. The view only collects the
+                // scores; they are handled here, in this method's compiled code, not in a callback whose inlining
+                // into the view depends on the order in which the JIT compiles the two.
+                scoredNeighbors.clear();
+                view.processNeighbors(level, topCandidateNode, scoreFunction, visitedMarker, collectScored);
+                int count = scoredNeighbors.size();
+                int[] nodes = scoredNeighbors.node;
+                float[] scores = scoredNeighbors.score;
+                visits += count;
+                for (int i = 0; i < count; i++) {
+                    int node2 = nodes[i];
+                    float score = scores[i];
+                    if (tracking) scoreTracker.track(score);
+                    if (trackBest && (acceptAll || acceptOrdsThisLayer.get(node2)) && score >= threshold) {
+                        offerScored(node2, score, rerankK);
+                    }
+                    if (bounded && !mayExpand(score, rerankK)) {
+                        deferredCandidates.add(node2, score);
+                        continue;
+                    }
+                    candidates.push(node2, score);
+                }
             }
-            visitedCount += neighborProcessor.visits;
+            visitedCount += visits;
         } catch (Throwable t) {
             // clear scratch structures if terminated via throwable, as they may not have been drained
             approximateResults.clear();
@@ -672,6 +692,7 @@ public class GraphSearcher implements IndexSearcher {
     }
 
     private void searchLayer0(int topK, int rerankK, float threshold) {
+        resumeThreshold = threshold;
         // rR is persistent to save on allocations
         rerankedResults.clear();
         rerankedResults.setMaxSize(topK);
@@ -780,7 +801,6 @@ public class GraphSearcher implements IndexSearcher {
         return bestScored.size() < rerankK || !(score < expandBar);
     }
 
-    @SuppressWarnings("StatementWithEmptyBody")
     private void addTopCandidate(int topCandidateNode, float topCandidateScore, int rerankK) {
         // add the new node to the results queue, and any evicted node to evictedResults in case we resume later
         // (push() can't tell us what node was evicted when the queue was already full, so we examine that manually)
@@ -792,9 +812,10 @@ public class GraphSearcher implements IndexSearcher {
             evictedResults.add(evictedNode, evictedScore);
             approximateResults.push(topCandidateNode, topCandidateScore);
         } else {
-            // score is exactly equal to the worst candidate in our results, so we don't bother
-            // changing the results queue.  (We still want to check its neighbors to see if one of them
-            // is better.)
+            // The score is not above the worst result: a tie, or with adaptive stopping a lower score. The node has
+            // left the candidate queue and is marked visited, so keep it for resume(), which could not return it
+            // otherwise. (We still check its neighbors.)
+            evictedResults.add(topCandidateNode, topCandidateScore);
         }
     }
 
@@ -802,6 +823,8 @@ public class GraphSearcher implements IndexSearcher {
      * Experimental!
      * <p>
      * Resume the previous search where it left off and search for the best `additionalK` neighbors.
+     * The threshold of that search still applies, for every similarity function, so only nodes scoring at least the
+     * threshold are returned; its rerankFloor does not.
      * It is NOT valid to call this method before calling
      * `search`, but `resume` may be called as many times as desired once the search is initialized.
      * <p>
@@ -812,7 +835,8 @@ public class GraphSearcher implements IndexSearcher {
         visitedCount = 0;
         expandedCount = 0;
         expandedCountBaseLayer = 0;
-        return resume(additionalK, rerankK, 0.0f, 0.0f);
+        // the rerank floor is NEGATIVE_INFINITY, not 0.0f: DOT_PRODUCT scores of non-unit vectors can be negative
+        return resume(additionalK, rerankK, resumeThreshold, Float.NEGATIVE_INFINITY);
     }
 
     @Override

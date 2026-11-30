@@ -39,19 +39,37 @@ public enum VectorSimilarityFunction {
     public float compare(VectorFloat<?> v1, VectorFloat<?> v2) {
       return 1 / (1 + VectorUtil.squareL2Distance(v1, v2));
     }
+
+    @Override
+    public void compare(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+      VectorUtil.squareL2Distance(q, targets, count, results);
+      for (int i = 0; i < count; i++) {
+        results[i] = 1 / (1 + results[i]);
+      }
+    }
   },
 
   /**
-   * Dot product. NOTE: this similarity is intended as an optimized way to perform cosine
-   * similarity. In order to use it, all vectors must be normalized, including both document and
-   * query vectors. Using dot product with vectors that are not normalized can result in errors or
-   * poor search results. Floating point vectors must be normalized to be of unit length, while byte
-   * vectors should simply all have the same norm.
+   * Dot product, scored as {@code (1 + dot) / 2}. With vectors normalized to unit length, including
+   * the query, this ranks like cosine similarity and scores fall in [0, 1].
+   * <p>
+   * Vectors need not be unit length. The score is then unbounded and is negative whenever the dot
+   * product is below -1, so 0 does not accept every node: pass {@code Float.NEGATIVE_INFINITY} as the
+   * threshold or rerank floor of a search that should. Graphs of vectors that are not unit length
+   * may give lower recall, and binary quantization approximates cosine similarity, not the dot product.
    */
   DOT_PRODUCT {
     @Override
     public float compare(VectorFloat<?> v1, VectorFloat<?> v2) {
       return (1 + VectorUtil.dotProduct(v1, v2)) / 2;
+    }
+
+    @Override
+    public void compare(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+      VectorUtil.dotProduct(q, targets, count, results);
+      for (int i = 0; i < count; i++) {
+        results[i] = (1 + results[i]) / 2;
+      }
     }
   },
 
@@ -66,6 +84,14 @@ public enum VectorSimilarityFunction {
     public float compare(VectorFloat<?> v1, VectorFloat<?> v2) {
       return (1 + VectorUtil.cosine(v1, v2)) / 2;
     }
+
+    @Override
+    public void compare(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
+      VectorUtil.cosine(q, targets, count, results);
+      for (int i = 0; i < count; i++) {
+        results[i] = (1 + results[i]) / 2;
+      }
+    }
   };
 
   /**
@@ -77,4 +103,16 @@ public enum VectorSimilarityFunction {
    * @return the value of the similarity function applied to the two vectors
    */
   public abstract float compare(VectorFloat<?> v1, VectorFloat<?> v2);
+
+  /**
+   * Computes {@code compare(q, targets[i])} into {@code results[i]} for each {@code i < count}. Each result equals
+   * the one {@link #compare(VectorFloat, VectorFloat)} returns for the same pair; scoring the targets together lets
+   * the vector provider overlap their memory loads.
+   *
+   * @param q a vector
+   * @param targets the vectors to compare with {@code q}, each of its dimension
+   * @param count how many of {@code targets} to compare
+   * @param results receives the scores, at least {@code count} long
+   */
+  public abstract void compare(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results);
 }
