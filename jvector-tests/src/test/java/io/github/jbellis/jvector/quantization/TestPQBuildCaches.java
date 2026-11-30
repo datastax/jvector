@@ -34,11 +34,14 @@ import java.util.concurrent.ForkJoinPool;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
-/** The centroid-pair tables a PQ build creates for diversity scoring are released when the build's cleanup runs. */
+/**
+ * The caches a PQ build creates for diversity scoring (the vectors' centroid-pair tables and the model's padded
+ * codebook copy) are released when the build's cleanup runs. The model's transposed copy, which search reads, stays.
+ */
 @ThreadLeakScope(ThreadLeakScope.Scope.NONE)
 public class TestPQBuildCaches extends RandomizedTest {
     @Test
-    public void cleanupReleasesPairTables() throws Exception {
+    public void cleanupReleasesBuildCaches() throws Exception {
         var vts = VectorizationProvider.getInstance().getVectorTypeSupport();
         Random random = new Random(1902);
         int dimension = 64, count = 600;
@@ -49,19 +52,23 @@ public class TestPQBuildCaches extends RandomizedTest {
             vectors.add(v);
         }
         var ravv = new ListRandomAccessVectorValues(vectors, dimension);
-        // 16-float subspaces, where providers that score pairs by table use one
-        var pq = ProductQuantization.compute(ravv, dimension / 16, 256, false);
-        PQVectors pqv = (PQVectors) pq.encodeAll(ravv, ForkJoinPool.commonPool());
-        // the vectors' own bytes: the model keeps its scoring layouts by design
-        long before = pqv.ramBytesUsed() - pq.ramBytesUsed();
         var vsf = VectorSimilarityFunction.EUCLIDEAN;
-        try (var builder = new GraphIndexBuilder(BuildScoreProvider.pqBuildScoreProvider(vsf, pqv), dimension, 8, 30, 1.2f, 1.2f, false)) {
-            for (int i = 0; i < count; i++) builder.addGraphNode(i, ravv.getVector(i));
-            if (pq.scoresPairsByTable()) {
-                assertTrue("the build made a pair table", pqv.pairTable(vsf) != null && pqv.ramBytesUsed() - pq.ramBytesUsed() > before);
+        // 16-float subspaces, where providers may score pairs by table, and 4-float ones, scored from the padded copy
+        for (int subspaces : new int[]{dimension / 16, dimension / 4}) {
+            var pq = ProductQuantization.compute(ravv, subspaces, 256, false);
+            PQVectors pqv = (PQVectors) pq.encodeAll(ravv, ForkJoinPool.commonPool());
+            // a query table first, so the model's search-time copy exists before and after the build
+            pqv.precomputedScoreFunctionFor(vectors.get(0), vsf);
+            long vectorsBefore = pqv.ramBytesUsed() - pq.ramBytesUsed(), modelBefore = pq.ramBytesUsed();
+            try (var builder = new GraphIndexBuilder(BuildScoreProvider.pqBuildScoreProvider(vsf, pqv), dimension, 8, 30, 1.2f, 1.2f, false)) {
+                for (int i = 0; i < count; i++) builder.addGraphNode(i, ravv.getVector(i));
+                String where = "subspaces=" + subspaces;
+                assertTrue(where + ": the build made a cache",
+                           pqv.ramBytesUsed() - pq.ramBytesUsed() > vectorsBefore || pq.ramBytesUsed() > modelBefore);
+                builder.cleanup();
+                assertEquals(where + ": cleanup released the vectors' caches", vectorsBefore, pqv.ramBytesUsed() - pq.ramBytesUsed());
+                assertEquals(where + ": cleanup released the model's build copy", modelBefore, pq.ramBytesUsed());
             }
-            builder.cleanup();
-            assertEquals("cleanup released the build caches", before, pqv.ramBytesUsed() - pq.ramBytesUsed());
         }
     }
 }

@@ -590,6 +590,14 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         }
     }
 
+    /**
+     * Drops the padded codebook copy that only diversity scoring in builds reads ({@link #codebookLayout}), so a model
+     * kept for search does not hold it. Scorers already made keep their copy; the next one makes it again.
+     */
+    void releaseBuildCaches() {
+        codebookLayout.set(null);
+    }
+
     CodebookLayout codebookLayout() {
         CodebookLayout layout = codebookLayout.get();
         if (layout != null) return layout;
