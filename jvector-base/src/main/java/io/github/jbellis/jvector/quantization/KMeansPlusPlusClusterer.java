@@ -22,9 +22,7 @@ import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.IntFunction;
@@ -64,6 +62,9 @@ public class KMeansPlusPlusClusterer {
     private final int dimension;
     // each block's squared point norms, for anisotropic assignment; null for unweighted clustering
     private final VectorFloat<?>[] blockNormsSquared;
+    // points grouped by cluster for the anisotropic centroid update, reused across rounds (see updateCentroidsAnisotropic)
+    private int[] clusterOrder;
+    private int[] clusterStarts;
     // the cluster each point is assigned to
     private final int[] assignments;
     // the centroids of each cluster, as one big k*M-dimension vector
@@ -604,16 +605,27 @@ public class KMeansPlusPlusClusterer {
         // here we invert that as ocm = 1 / pcm
         float orthogonalCostMultiplier = 1.0f / pcm;
 
-        // turn the point -> cluster assignments into cluster -> list of points so we don't
-        // have to make `k` passes over `assignments`
-        var pointsByCluster = new HashMap<Integer, List<Integer>>();
+        // group the points by cluster, in ascending order within each, so we don't have to make `k` passes over
+        // `assignments`: cluster c's points are clusterOrder[clusterStarts[c] .. clusterStarts[c + 1])
+        if (clusterOrder == null) {
+            clusterOrder = new int[pointCount];
+            clusterStarts = new int[k + 1];
+        }
+        Arrays.fill(clusterStarts, 0);
+        for (int assignment : assignments) {
+            clusterStarts[assignment + 1]++;
+        }
+        for (int c = 0; c < k; c++) {
+            clusterStarts[c + 1] += clusterStarts[c];
+        }
+        int[] next = Arrays.copyOf(clusterStarts, k);
         for (int i = 0; i < assignments.length; i++) {
-            pointsByCluster.computeIfAbsent(assignments[i], __ -> new ArrayList<>()).add(i);
+            clusterOrder[next[assignments[i]]++] = i;
         }
 
         for (int i = 0; i < k; i++) {
-            var L = pointsByCluster.getOrDefault(i, List.of());
-            if (L.isEmpty()) {
+            int size = clusterStarts[i + 1] - clusterStarts[i];
+            if (size == 0) {
                 // no points assigned to this cluster
                 initializeCentroidToRandomPoint(i);
                 continue;
@@ -622,20 +634,25 @@ public class KMeansPlusPlusClusterer {
             // Calculate the mean and outer product sums for all points in the cluster k
             var mean = vectorTypeSupport.createFloatVector(dimensions);
             var outerProdSums = new Matrix(dimensions, dimensions);
-            for (int j : L) {
-                var point = points[j];
+            for (int at = clusterStarts[i]; at < clusterStarts[i + 1]; at++) {
+                var point = points[clusterOrder[at]];
                 // update mean
                 addInPlace(mean, point);
-                // update outer product sum
+                // update outer product sum with x x^T / |x|^2, in place: the same float operations per entry as
+                // scaling a copy of x by x_r, scaling that by 1 / |x|^2 and adding it
                 float denom = dotProduct(point, point);
                 if (denom > 0) {
-                    var op = Matrix.outerProduct(point, point);
-                    op.scale(1.0f / denom);
-                    outerProdSums.addInPlace(op);
+                    float inverse = 1.0f / denom;
+                    for (int r = 0; r < dimensions; r++) {
+                        float xr = point.get(r);
+                        for (int col = 0; col < dimensions; col++) {
+                            outerProdSums.addTo(r, col, point.get(col) * xr * inverse);
+                        }
+                    }
                 }
             }
-            outerProdSums.scale((1 - orthogonalCostMultiplier) / L.size());
-            scale(mean, 1.0f / L.size());
+            outerProdSums.scale((1 - orthogonalCostMultiplier) / size);
+            scale(mean, 1.0f / size);
 
             // Add (orthogonalCostMultiplier * I) factor
             for (int j = 0; j < dimensions; j++) {
