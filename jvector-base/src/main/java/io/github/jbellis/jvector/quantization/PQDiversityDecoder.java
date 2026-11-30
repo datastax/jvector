@@ -45,7 +45,7 @@ final class PQDiversityDecoder {
     private static final AtomicLong IDS = new AtomicLong();
 
     private final long id = IDS.incrementAndGet();
-    // The scratches of the threads that pruned for this decoder, kept while it (and so its build) is reachable.
+    // The scratches of the live threads that pruned for this decoder, kept while it (and so its build) is reachable.
     private final Set<Scratch> scratches = ConcurrentHashMap.newKeySet();
     // How a thread's reusable score function reaches this decoder without keeping it (and its vectors) alive.
     private final WeakReference<PQDiversityDecoder> self = new WeakReference<>(this);
@@ -93,8 +93,18 @@ final class PQDiversityDecoder {
 
     /** Starts the scratch over for this decoder, keeping it for as long as this decoder lives. */
     private void restart(Scratch scratch) {
-        if (scratch.owner != id) scratches.add(scratch);
+        if (scratch.owner != id && scratches.add(scratch)) forgetExitedThreads();
         scratch.reset(id, rowLength, subspaces * width);
+    }
+
+    /** Drops the scratches of threads that have exited; runs once per thread that joins this decoder. */
+    private void forgetExitedThreads() {
+        scratches.removeIf(s -> !s.thread.isAlive());
+    }
+
+    /** How many threads' scratches this decoder keeps. */
+    int scratchCount() {
+        return scratches.size();
     }
 
     /**

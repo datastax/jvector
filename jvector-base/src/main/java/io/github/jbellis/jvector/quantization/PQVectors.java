@@ -374,7 +374,7 @@ public abstract class PQVectors implements CompressedVectors {
     }
 
     /** The decoder for the similarity, or null when the pair kernel scores these codes. */
-    private PQDiversityDecoder diversityDecoder(VectorSimilarityFunction similarityFunction) {
+    PQDiversityDecoder diversityDecoder(VectorSimilarityFunction similarityFunction) {
         int i = similarityFunction.ordinal();
         var decoder = diversityDecoders.get(i);
         if (decoder != null || (noDiversityDecoder & (1 << i)) != 0) return decoder;

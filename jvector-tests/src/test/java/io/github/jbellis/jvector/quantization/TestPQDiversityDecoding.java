@@ -152,6 +152,34 @@ public class TestPQDiversityDecoding extends RandomizedTest {
         assertTrue("expected an AssertionError, got " + thrown.get(), thrown.get() instanceof AssertionError);
     }
 
+    /** A decoder keeps only live threads' rows: a thread joining it drops those of threads that have exited. */
+    @Test
+    public void testExitedThreadsReleaseTheirRows() throws Exception {
+        int dimension = SUBSPACES * 8;
+        List<VectorFloat<?>> vectors = randomVectors(new Random(4), dimension);
+        var ravv = new ListRandomAccessVectorValues(vectors, dimension);
+        PQVectors pqv = ProductQuantization.compute(ravv, SUBSPACES, 256, true).encodeAll(ravv, ForkJoinPool.commonPool());
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        assumeTrue("needs decode-once at width 8", VectorUtil.pqDecodeSupported(8));
+        var thrown = new AtomicReference<Throwable>();
+        for (int i = 0; i < 4; i++) {
+            var worker = new Thread(() -> {
+                try {
+                    pqv.beginDiversityPrune();
+                    pqv.diversityFunctionFor(0, vsf).similarityTo(1);
+                } catch (Throwable t) {
+                    thrown.set(t);
+                }
+            });
+            worker.start();
+            worker.join();
+        }
+        assertEquals(null, thrown.get());
+        pqv.beginDiversityPrune();
+        pqv.diversityFunctionFor(0, vsf).similarityTo(1);
+        assertEquals("only this thread's rows remain", 1, pqv.diversityDecoder(vsf).scratchCount());
+    }
+
     /** Prunes of different row layouts taking turns on one thread share the thread's rows, padding included. */
     @Test
     public void testLayoutsTakeTurns() {
