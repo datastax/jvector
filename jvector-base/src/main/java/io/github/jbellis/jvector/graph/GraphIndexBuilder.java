@@ -946,7 +946,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         var visited = new AtomicFixedBitSet(upper);
         int[] parent = new int[upper]; // reused per layer: read only for nodes claimed in the same layer
         var diversity = new VamanaDiversityProvider(scoreProvider, alpha);
-        for (int level = 0; level <= graph.getMaxLevel(); level++) {
+        // top down, so each repair search descends through layers already repaired
+        for (int level = graph.getMaxLevel(); level >= 0; level--) {
             reconnectOrphans(level, visited, parent, diversity);
             visited.clear();
         }
@@ -954,16 +955,16 @@ public class GraphIndexBuilder implements Closeable, Accountable {
 
     /** Makes every node of {@code level} reachable from the entry node in that layer. */
     private void reconnectOrphans(int level, AtomicFixedBitSet visited, int[] parent, VamanaDiversityProvider diversity) {
-        int upper = graph.getIdUpperBound();
         int entry = graph.entryNode().node;
         parent[entry] = -1; // the array may hold another node's id, a valid ordinal
         visited.set(entry);
         walk(level, entry, visited, parent);
 
         int orphans = 0, reinserted = 0, unrepaired = 0;
-        for (int node = visited.nextClearBit(0); node < upper; node = visited.nextClearBit(node + 1)) {
-            if (!graph.contains(level, node)) {
-                continue; // not a live node of this layer
+        for (var nodes = graph.getNodes(level); nodes.hasNext(); ) {
+            int node = nodes.nextInt();
+            if (visited.get(node)) {
+                continue; // reachable, or reached through an orphan reinserted earlier
             }
             orphans++;
             if (reinsertTreeSafe(level, node, visited, parent, diversity)) {

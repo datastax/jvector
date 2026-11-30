@@ -178,28 +178,6 @@ public class AtomicFixedBitSet extends BitSet {
         }
     }
 
-    /**
-     * Returns the index of the first clear bit at or after {@code index}, or {@link #length()} if there is none.
-     * Reads one 64-bit word at a time.
-     */
-    public int nextClearBit(int index) {
-        assert index >= 0 : "index=" + index;
-        int i = index(index);
-        if (i >= storage.length()) {
-            return length();
-        }
-        long word = ~storage.get(i) & (-1L << (index & 63)); // clear bits at or after index
-        while (true) {
-            if (word != 0) {
-                return Math.min((i << 6) + Long.numberOfTrailingZeros(word), length());
-            }
-            if (++i >= storage.length()) {
-                return length();
-            }
-            word = ~storage.get(i);
-        }
-    }
-
     @Override
     public long ramBytesUsed() {
         final int longSizeInBytes = Long.BYTES;
