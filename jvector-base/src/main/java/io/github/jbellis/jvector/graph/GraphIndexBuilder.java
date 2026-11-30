@@ -978,6 +978,9 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 orphans[count++] = node;
             }
         }
+        if (count == 0) {
+            return;
+        }
 
         // The searches and diversity selections only read the graph, so each batch runs them in parallel against the
         // nodes marked before it; the edges are then added one orphan at a time, as tree safety requires. A candidate
@@ -1028,10 +1031,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 }
             }
         }
-        if (count > 0) {
-            logger.debug("Reinserted {} unreachable nodes in layer {} ({} searched again, {} left unreachable)",
-                         reinserted, level, searchedAgain, unrepaired);
-        }
+        logger.debug("Reinserted {} unreachable nodes in layer {} ({} searched again, {} left unreachable)",
+                     reinserted, level, searchedAgain, unrepaired);
         if (unrepaired > 0) {
             logger.warn("{} nodes in layer {} are still unreachable from the entry node after reconnection", unrepaired, level);
         }
