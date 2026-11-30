@@ -1258,7 +1258,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         // Exactly one vector wide (the PQ subvector size on 128-bit hardware): handle it here.
         if (length == FloatVector.SPECIES_PREFERRED.length())
             return FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset)
-                .mul(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset)).reduceLanes(VectorOperators.ADD);
+                .lanewise(VectorOperators.MUL, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset)).reduceLanes(VectorOperators.ADD);
 
         //Common case first
         if (length >= 4 * FloatVector.SPECIES_PREFERRED.length())
@@ -1273,15 +1273,15 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             int i = 0;
             if (length >= 2 * vectorLength) {
                 FloatVector sum1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset + vectorLength)
-                        .fma(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset + vectorLength), sum0);
+                        .lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset + vectorLength), sum0);
                 sum0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset)
-                        .fma(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset), sum0);
+                        .lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset), sum0);
                 sum0 = sum0.lanewise(VectorOperators.ADD, sum1);
                 i = 2 * vectorLength;
             }
             if (length - i >= vectorLength) {
                 sum0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset + i)
-                        .fma(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset + i), sum0);
+                        .lanewise(VectorOperators.FMA, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset + i), sum0);
                 i += vectorLength;
             }
 
@@ -1300,7 +1300,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         if (length < FloatVector.SPECIES_128.length()) {
             if (length == FloatVector.SPECIES_64.length())
                 return FloatVector.fromArray(FloatVector.SPECIES_64, arr(v1), v1offset)
-                    .mul(FloatVector.fromArray(FloatVector.SPECIES_64, arr(v2), v2offset)).reduceLanes(VectorOperators.ADD);
+                    .lanewise(VectorOperators.MUL, FloatVector.fromArray(FloatVector.SPECIES_64, arr(v2), v2offset)).reduceLanes(VectorOperators.ADD);
 
             final int vectorizedLength = FloatVector.SPECIES_64.loopBound(length);
             FloatVector sum = FloatVector.zero(FloatVector.SPECIES_64);
@@ -1322,7 +1322,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         } else if (length < FloatVector.SPECIES_256.length()) {
             if (length == FloatVector.SPECIES_128.length())
                 return FloatVector.fromArray(FloatVector.SPECIES_128, arr(v1), v1offset)
-                    .mul(FloatVector.fromArray(FloatVector.SPECIES_128, arr(v2), v2offset)).reduceLanes(VectorOperators.ADD);
+                    .lanewise(VectorOperators.MUL, FloatVector.fromArray(FloatVector.SPECIES_128, arr(v2), v2offset)).reduceLanes(VectorOperators.ADD);
 
             final int vectorizedLength = FloatVector.SPECIES_128.loopBound(length);
             FloatVector sum = FloatVector.zero(FloatVector.SPECIES_128);
@@ -1345,7 +1345,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         } else {
             if (length == FloatVector.SPECIES_256.length())
                 return FloatVector.fromArray(FloatVector.SPECIES_256, arr(v1), v1offset)
-                    .mul(FloatVector.fromArray(FloatVector.SPECIES_256, arr(v2), v2offset)).reduceLanes(VectorOperators.ADD);
+                    .lanewise(VectorOperators.MUL, FloatVector.fromArray(FloatVector.SPECIES_256, arr(v2), v2offset)).reduceLanes(VectorOperators.ADD);
 
             final int vectorizedLength = FloatVector.SPECIES_256.loopBound(length);
             FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
@@ -1710,7 +1710,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             if (length == FloatVector.SPECIES_PREFERRED.length())
                 {
                 var diff = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset)
-                        .sub(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset));
+                        .lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset));
                 return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
             }
 
@@ -1741,7 +1741,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             if (length == FloatVector.SPECIES_64.length())
                 {
                 var diff = FloatVector.fromArray(FloatVector.SPECIES_64, arr(v1), v1offset)
-                        .sub(FloatVector.fromArray(FloatVector.SPECIES_64, arr(v2), v2offset));
+                        .lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_64, arr(v2), v2offset));
                 return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
             }
 
@@ -1770,7 +1770,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             if (length == FloatVector.SPECIES_128.length())
                 {
                 var diff = FloatVector.fromArray(FloatVector.SPECIES_128, arr(v1), v1offset)
-                        .sub(FloatVector.fromArray(FloatVector.SPECIES_128, arr(v2), v2offset));
+                        .lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_128, arr(v2), v2offset));
                 return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
             }
 
@@ -1799,7 +1799,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             if (length == FloatVector.SPECIES_256.length())
                 {
                 var diff = FloatVector.fromArray(FloatVector.SPECIES_256, arr(v1), v1offset)
-                        .sub(FloatVector.fromArray(FloatVector.SPECIES_256, arr(v2), v2offset));
+                        .lanewise(VectorOperators.SUB, FloatVector.fromArray(FloatVector.SPECIES_256, arr(v2), v2offset));
                 return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
             }
 
@@ -2084,17 +2084,17 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             FloatVector sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), sum1 = sum0, sum2 = sum0, sum3 = sum0;
             for (int j = 0, row = i; j < w; j++, row += n) {
                 float cj = c[at + j];
-                FloatVector d0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).sub(cj);
-                FloatVector d1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).sub(cj);
-                FloatVector d2 = FloatVector.fromArray(KMEANS_FLOATS, p, row + 2 * lanes).sub(cj);
-                FloatVector d3 = FloatVector.fromArray(KMEANS_FLOATS, p, row + 3 * lanes).sub(cj);
-                sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d0.fma(d0, sum0));
-                sum1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d1.fma(d1, sum1));
-                sum2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d2.fma(d2, sum2));
-                sum3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d3.fma(d3, sum3));
+                FloatVector d0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).lanewise(VectorOperators.SUB, cj);
+                FloatVector d1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).lanewise(VectorOperators.SUB, cj);
+                FloatVector d2 = FloatVector.fromArray(KMEANS_FLOATS, p, row + 2 * lanes).lanewise(VectorOperators.SUB, cj);
+                FloatVector d3 = FloatVector.fromArray(KMEANS_FLOATS, p, row + 3 * lanes).lanewise(VectorOperators.SUB, cj);
+                sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d0.lanewise(VectorOperators.FMA, d0, sum0));
+                sum1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d1.lanewise(VectorOperators.FMA, d1, sum1));
+                sum2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d2.lanewise(VectorOperators.FMA, d2, sum2));
+                sum3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d3.lanewise(VectorOperators.FMA, d3, sum3));
             }
-            VectorMask<Float> closer0 = sum0.lt(best0), closer1 = sum1.lt(best1), closer2 = sum2.lt(best2),
-                    closer3 = sum3.lt(best3);
+            VectorMask<Float> closer0 = sum0.compare(VectorOperators.LT, best0), closer1 = sum1.compare(VectorOperators.LT, best1), closer2 = sum2.compare(VectorOperators.LT, best2),
+                    closer3 = sum3.compare(VectorOperators.LT, best3);
             best0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best0.blend(sum0, closer0));
             best1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best1.blend(sum1, closer1));
             best2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best2.blend(sum2, closer2));
@@ -2130,15 +2130,15 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             FloatVector dot0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), dot1 = dot0;
             for (int j = 0, row = i; j < w; j++, row += n) {
                 FloatVector cj = FloatVector.broadcast(KMEANS_FLOATS, c[at + j]);
-                dot0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(KMEANS_FLOATS, p, row).fma(cj, dot0));
-                dot1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).fma(cj, dot1));
+                dot0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(KMEANS_FLOATS, p, row).lanewise(VectorOperators.FMA, cj, dot0));
+                dot1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).lanewise(VectorOperators.FMA, cj, dot1));
             }
             float cNorm = cn[centroid];
-            FloatVector parallel0 = dot0.sub(norm0), parallel1 = dot1.sub(norm1);
-            FloatVector parallelError0 = parallel0.mul(parallel0), parallelError1 = parallel1.mul(parallel1);
-            FloatVector loss0 = parallelError0.mul(pcm).add(dot0.mul(-2).add(cNorm).add(norm0).sub(parallelError0));
-            FloatVector loss1 = parallelError1.mul(pcm).add(dot1.mul(-2).add(cNorm).add(norm1).sub(parallelError1));
-            VectorMask<Float> closer0 = loss0.lt(best0), closer1 = loss1.lt(best1);
+            FloatVector parallel0 = dot0.lanewise(VectorOperators.SUB, norm0), parallel1 = dot1.lanewise(VectorOperators.SUB, norm1);
+            FloatVector parallelError0 = parallel0.lanewise(VectorOperators.MUL, parallel0), parallelError1 = parallel1.lanewise(VectorOperators.MUL, parallel1);
+            FloatVector loss0 = parallelError0.lanewise(VectorOperators.MUL, pcm).lanewise(VectorOperators.ADD, dot0.lanewise(VectorOperators.MUL, -2f).lanewise(VectorOperators.ADD, cNorm).lanewise(VectorOperators.ADD, norm0).lanewise(VectorOperators.SUB, parallelError0));
+            FloatVector loss1 = parallelError1.lanewise(VectorOperators.MUL, pcm).lanewise(VectorOperators.ADD, dot1.lanewise(VectorOperators.MUL, -2f).lanewise(VectorOperators.ADD, cNorm).lanewise(VectorOperators.ADD, norm1).lanewise(VectorOperators.SUB, parallelError1));
+            VectorMask<Float> closer0 = loss0.compare(VectorOperators.LT, best0), closer1 = loss1.compare(VectorOperators.LT, best1);
             best0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best0.blend(loss0, closer0));
             best1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best1.blend(loss1, closer1));
             FloatVector id = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.broadcast(KMEANS_FLOATS, (float) centroid));
@@ -2164,19 +2164,19 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             FloatVector sum0 = FloatVector.zero(KMEANS_FLOATS), sum1 = FloatVector.zero(KMEANS_FLOATS);
             for (int j = 0, row = i; j < w; j++, row += n) {
                 float cj = c[co + j];
-                FloatVector d0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).sub(cj);
-                FloatVector d1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).sub(cj);
-                sum0 = d0.fma(d0, sum0);
-                sum1 = d1.fma(d1, sum1);
+                FloatVector d0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).lanewise(VectorOperators.SUB, cj);
+                FloatVector d1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).lanewise(VectorOperators.SUB, cj);
+                sum0 = d0.lanewise(VectorOperators.FMA, d0, sum0);
+                sum1 = d1.lanewise(VectorOperators.FMA, d1, sum1);
             }
-            FloatVector min0 = FloatVector.fromArray(KMEANS_FLOATS, minima, mo + i).min(sum0);
-            FloatVector min1 = FloatVector.fromArray(KMEANS_FLOATS, minima, mo + i + lanes).min(sum1);
+            FloatVector min0 = FloatVector.fromArray(KMEANS_FLOATS, minima, mo + i).lanewise(VectorOperators.MIN, sum0);
+            FloatVector min1 = FloatVector.fromArray(KMEANS_FLOATS, minima, mo + i + lanes).lanewise(VectorOperators.MIN, sum1);
             min0.intoArray(minima, mo + i);
             min1.intoArray(minima, mo + i + lanes);
-            total0 = total0.add(min0);
-            total1 = total1.add(min1);
+            total0 = total0.lanewise(VectorOperators.ADD, min0);
+            total1 = total1.lanewise(VectorOperators.ADD, min1);
         }
-        float total = total0.add(total1).reduceLanes(VectorOperators.ADD);
+        float total = total0.lanewise(VectorOperators.ADD, total1).reduceLanes(VectorOperators.ADD);
         for (; i < n; i++) {
             float sum = 0;
             for (int j = 0, row = i; j < w; j++, row += n) {
