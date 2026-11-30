@@ -35,7 +35,8 @@ import java.nio.ByteOrder;
  */
 class Panama22VectorUtilSupport extends PanamaVectorUtilSupport {
     private static final VectorSpecies<Float> DO_S256 = FloatVector.SPECIES_256, DO_S128 = FloatVector.SPECIES_128,
-            DO_SP = FloatVector.SPECIES_PREFERRED;
+            // At most 512 bits: a row comparison step loads four vectors, and rows are padded to 64 floats.
+            DO_SP = FloatVector.SPECIES_PREFERRED.vectorBitSize() > 512 ? FloatVector.SPECIES_512 : FloatVector.SPECIES_PREFERRED;
     // Every vector value states its exact class, so stores keep their intrinsic in every JVM.
     private static final Class<?> DO_C256 = DO_S256.vectorType(), DO_C128 = DO_S128.vectorType(), DO_CP = DO_SP.vectorType();
     private static final ByteOrder DO_LE = ByteOrder.LITTLE_ENDIAN;
