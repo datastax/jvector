@@ -396,7 +396,7 @@ public class TestRecordedSimilarity extends RandomizedTest {
         }
         // a searcher that doesn't search by the index's own function says so
         IndexSearcher other = () -> { };
-        assertThrows(UnsupportedOperationException.class, () -> other.search(q, 10, 10, Bits.ALL));
+        assertThrows(IllegalStateException.class, () -> other.search(q, 10, 10, Bits.ALL));
     }
 
     @Test

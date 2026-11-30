@@ -251,7 +251,8 @@ Differences to be aware of:
   proceeds with the function given, as before: once per loaded graph for `GraphSearcher.search(query, topK,
   rerankK, similarityFunction, acceptOrds)` and the on-disk views' `rerankerFor` and `approximateScoreFunctionFor`,
   and once per process for the static `GraphSearcher.search(query, topK, vectors, similarityFunction, graph,
-  acceptOrds)`. Some mismatches are deliberate, such as `COSINE` over a `DOT_PRODUCT` graph of unit vectors.
+  acceptOrds)`. A search through a `SearchScoreProvider` the caller builds isn't checked, since its score
+  functions don't report a similarity function. Some mismatches are deliberate, such as `COSINE` over a `DOT_PRODUCT` graph of unit vectors.
   Fused ASH indexes still reject a mismatch with `IllegalArgumentException`.
 
 - Adding nodes to an `OnHeapGraphIndex` after `cleanup()` now works correctly. Previously the graph stayed

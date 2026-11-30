@@ -239,7 +239,8 @@ public class GraphSearcher implements IndexSearcher {
                                int rerankK,
                                VectorSimilarityFunction similarityFunction,
                                Bits acceptOrds) {
-        return searchStoredVectors(queryVector, topK, rerankK, similarityFunction, 0.0f, acceptOrds);
+        // NEGATIVE_INFINITY, not 0.0f: DOT_PRODUCT scores of non-unit vectors can be negative
+        return searchStoredVectors(queryVector, topK, rerankK, similarityFunction, Float.NEGATIVE_INFINITY, acceptOrds);
     }
 
     /**
@@ -249,7 +250,7 @@ public class GraphSearcher implements IndexSearcher {
      * No function is passed, so a search can't use one the graph wasn't built for.
      * <p>
      * No score threshold applies: every candidate is kept whatever its score, as unclamped scores (such as a
-     * streaming ASH index's dot products) can be below zero. The explicit-function search keeps its zero threshold.
+     * streaming ASH index's dot products) can be below zero.
      * <p>
      * The function is read from the graph this searcher was created for; a searcher created from a view, or pointed
      * by {@link #setView} at another graph's view, searches by that first graph's function.

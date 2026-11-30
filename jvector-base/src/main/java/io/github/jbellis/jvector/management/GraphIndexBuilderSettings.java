@@ -97,8 +97,8 @@ public interface GraphIndexBuilderSettings {
      * Returns the compression type used during graph construction scoring.
      * Valid values are the names of {@link CompressionType} constants: {@code "NONE"}, {@code "PQ"}, {@code "BQ"},
      * {@code "ASH"}. ASH has no settings here: it uses the builder's defaults (as many projected dimensions as
-     * the vectors have, {@code AsymmetricHashing.DEFAULT_BITS_PER_DIMENSION} bits each), and supports only
-     * {@code VectorSimilarityFunction.DOT_PRODUCT}.
+     * the vectors have, {@code AsymmetricHashing.DEFAULT_BITS_PER_DIMENSION} bits each), trained for the build's
+     * similarity function.
      */
     String getBuildCompressionType();
 
