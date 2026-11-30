@@ -402,6 +402,18 @@ public interface VectorUtilSupport {
   }
 
   /**
+   * As {@link #tryClosestCentroids}, by the anisotropic loss of unit-length points: for point x and centroid c,
+   * {@code pcm * p * p + (|c|^2 - 2 c.x + |x|^2 - p * p)} with {@code p = c.x - |x|^2}. {@code pointNormsSquared[i]}
+   * holds |x|^2 for point i and {@code centroidNormsSquared[c]} holds |c|^2. Returns false without writing when
+   * unsupported.
+   */
+  default boolean tryClosestCentroidsAnisotropic(VectorFloat<?> block, int count, int dimension, VectorFloat<?> pointNormsSquared,
+                                                 VectorFloat<?> centroids, VectorFloat<?> centroidNormsSquared,
+                                                 int centroidCount, float parallelCostMultiplier, int[] nearest) {
+    return false;
+  }
+
+  /**
    * Optionally lowers {@code minima[minimaOffset + i]} to the squared L2 distance from point i of {@code block}
    * (stored as for {@link #tryClosestCentroids}) to the centroid at {@code centroidOffset}, for the k-means++
    * seeding, and returns the sum of those {@code count} minima. Implementations validate the regions.

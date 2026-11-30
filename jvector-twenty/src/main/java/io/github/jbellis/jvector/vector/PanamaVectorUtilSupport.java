@@ -1952,6 +1952,33 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     @Override
     public boolean tryClosestCentroids(VectorFloat<?> block, int count, int dimension,
                                        VectorFloat<?> centroids, int centroidCount, int[] nearest) {
+        if (!usableKMeansArrays(block, count, dimension, centroids, centroidCount, nearest)) {
+            return false;
+        }
+        closestCentroids(((FloatArray) block).array(), count, dimension, ((FloatArray) centroids).array(), centroidCount,
+                         null, null, 0, nearest);
+        return true;
+    }
+
+    @Override
+    public boolean tryClosestCentroidsAnisotropic(VectorFloat<?> block, int count, int dimension, VectorFloat<?> pointNormsSquared,
+                                                  VectorFloat<?> centroids, VectorFloat<?> centroidNormsSquared,
+                                                  int centroidCount, float parallelCostMultiplier, int[] nearest) {
+        boolean usable = usableKMeansArrays(block, count, dimension, centroids, centroidCount, nearest);
+        Objects.checkFromIndexSize(0, count, pointNormsSquared.length());
+        Objects.checkFromIndexSize(0, centroidCount, centroidNormsSquared.length());
+        if (!usable || !(pointNormsSquared instanceof FloatArray) || !(centroidNormsSquared instanceof FloatArray)) {
+            return false;
+        }
+        closestCentroids(((FloatArray) block).array(), count, dimension, ((FloatArray) centroids).array(), centroidCount,
+                         ((FloatArray) pointNormsSquared).array(), ((FloatArray) centroidNormsSquared).array(),
+                         parallelCostMultiplier, nearest);
+        return true;
+    }
+
+    /** Checks a nearest-centroid request; returns whether its vectors are arrays this provider can scan. */
+    private static boolean usableKMeansArrays(VectorFloat<?> block, int count, int dimension, VectorFloat<?> centroids,
+                                              int centroidCount, int[] nearest) {
         checkKMeansBlock(block, count, dimension);
         if (centroidCount <= 0) {
             throw new IllegalArgumentException("centroidCount must be positive");
@@ -1961,11 +1988,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         }
         Objects.checkFromIndexSize(0, count, nearest.length);
         // centroid indexes are carried as floats, exact up to 2^24
-        if (centroidCount > 1 << 24 || !(block instanceof FloatArray) || !(centroids instanceof FloatArray)) {
-            return false;
-        }
-        closestCentroids(((FloatArray) block).array(), count, dimension, ((FloatArray) centroids).array(), centroidCount, nearest);
-        return true;
+        return centroidCount <= 1 << 24 && block instanceof FloatArray && centroids instanceof FloatArray;
     }
 
     @Override
@@ -1989,17 +2012,24 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
     /**
      * The nearest centroid (row-major, c[i * w + j]) to each point of the block (p[j * n + i]), scanning centroids in
-     * order with a strict comparison so ties keep the first. The vector work runs one group of points per call
-     * ({@link #closestCentroidsGroup}), so the JIT profiles and compiles it from whole calls. As one long call per
-     * block, it was compiled mid-call with loop exits and the tail unseen, and each later trap sent every thread back
-     * to unintrinsified vector code for whole blocks. A trap here only reruns this scalar loop.
+     * order with a strict comparison so ties keep the first. With cn null the distance is the squared distance;
+     * otherwise it is the anisotropic loss ({@link #anisotropicLoss}) with point and centroid squared norms xn and cn.
+     * The vector work runs one group of points per call, so the JIT profiles and compiles it from whole calls. As one
+     * long call per block, it was compiled mid-call with loop exits and the tail unseen, and each later trap sent every
+     * thread back to unintrinsified vector code for whole blocks. A trap here only reruns this scalar loop.
      */
-    private static void closestCentroids(float[] p, int n, int w, float[] c, int k, int[] nearest) {
-        int step = 4 * KMEANS_FLOATS.length();
+    private static void closestCentroids(float[] p, int n, int w, float[] c, int k, float[] xn, float[] cn, float pcm,
+                                         int[] nearest) {
+        // groups of 4 lanes for squared distances, 2 for the anisotropic loss (see closestCentroidsAnisotropicGroup)
+        int step = (cn == null ? 4 : 2) * KMEANS_FLOATS.length();
         float[] indexes = new float[step];
         int i = 0;
         for (; i + step <= n; i += step) {
-            closestCentroidsGroup(p, n, w, c, k, i, indexes, nearest);
+            if (cn == null) {
+                closestCentroidsGroup(p, n, w, c, k, i, indexes, nearest);
+            } else {
+                closestCentroidsAnisotropicGroup(p, n, w, c, k, xn, cn, pcm, i, indexes, nearest);
+            }
         }
         for (; i < n; i++) {
             float best = Float.POSITIVE_INFINITY;
@@ -2007,16 +2037,33 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             for (int centroid = 0, at = 0; centroid < k; centroid++, at += w) {
                 float sum = 0;
                 for (int j = 0, row = i; j < w; j++, row += n) {
-                    float d = p[row] - c[at + j];
-                    sum = Math.fma(d, d, sum);
+                    if (cn == null) {
+                        float d = p[row] - c[at + j];
+                        sum = Math.fma(d, d, sum);
+                    } else {
+                        sum = Math.fma(p[row], c[at + j], sum);
+                    }
                 }
-                if (sum < best) {
-                    best = sum;
+                float distance = cn == null ? sum : anisotropicLoss(sum, xn[i], cn[centroid], pcm);
+                if (distance < best) {
+                    best = distance;
                     index = centroid;
                 }
             }
             nearest[i] = index;
         }
+    }
+
+    /**
+     * The anisotropic loss of a unit-length point x for a centroid c, from c.x and the squared norms: the parallel
+     * error (c.x - |x|^2)^2 weighted by pcm, plus the rest of the squared residual |c|^2 - 2 c.x + |x|^2. The vector
+     * kernel computes the same operations in the same order, so both give the same floats.
+     */
+    private static float anisotropicLoss(float dot, float xn, float cn, float pcm) {
+        float parallel = dot - xn;
+        float residual = cn - 2 * dot + xn;
+        float parallelError = parallel * parallel;
+        return pcm * parallelError + (residual - parallelError);
     }
 
     /**
@@ -2061,6 +2108,45 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         index2.intoArray(indexes, 2 * lanes);
         index3.intoArray(indexes, 3 * lanes);
         for (int t = 0; t < 4 * lanes; t++) {
+            nearest[i + t] = (int) indexes[t];
+        }
+    }
+
+    /**
+     * As {@link #closestCentroidsGroup}, for points [i, i + 2 * lanes) and the anisotropic loss: each lane accumulates
+     * c.x for its point, then applies {@link #anisotropicLoss} with the point's squared norm xn[i + lane] and the
+     * centroid's cn[centroid]. Two groups of lanes, not four: with four, C2 typed many of the loop's vectors only from
+     * the shared Vector API type profiles, which other species pollute, and the kernel then ran allocating fallback code.
+     */
+    private static void closestCentroidsAnisotropicGroup(float[] p, int n, int w, float[] c, int k, float[] xn, float[] cn,
+                                                         float pcm, int i, float[] indexes, int[] nearest) {
+        int lanes = KMEANS_FLOATS.length();
+        FloatVector norm0 = FloatVector.fromArray(KMEANS_FLOATS, xn, i);
+        FloatVector norm1 = FloatVector.fromArray(KMEANS_FLOATS, xn, i + lanes);
+        FloatVector best0 = FloatVector.broadcast(KMEANS_FLOATS, Float.POSITIVE_INFINITY), best1 = best0;
+        FloatVector index0 = FloatVector.zero(KMEANS_FLOATS), index1 = index0;
+        for (int centroid = 0, at = 0; centroid < k; centroid++, at += w) {
+            FloatVector dot0 = FloatVector.zero(KMEANS_FLOATS), dot1 = dot0;
+            for (int j = 0, row = i; j < w; j++, row += n) {
+                FloatVector cj = FloatVector.broadcast(KMEANS_FLOATS, c[at + j]);
+                dot0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).fma(cj, dot0);
+                dot1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).fma(cj, dot1);
+            }
+            float cNorm = cn[centroid];
+            FloatVector parallel0 = dot0.sub(norm0), parallel1 = dot1.sub(norm1);
+            FloatVector parallelError0 = parallel0.mul(parallel0), parallelError1 = parallel1.mul(parallel1);
+            FloatVector loss0 = parallelError0.mul(pcm).add(dot0.mul(-2).add(cNorm).add(norm0).sub(parallelError0));
+            FloatVector loss1 = parallelError1.mul(pcm).add(dot1.mul(-2).add(cNorm).add(norm1).sub(parallelError1));
+            VectorMask<Float> closer0 = loss0.lt(best0), closer1 = loss1.lt(best1);
+            best0 = best0.blend(loss0, closer0);
+            best1 = best1.blend(loss1, closer1);
+            FloatVector id = FloatVector.broadcast(KMEANS_FLOATS, centroid);
+            index0 = index0.blend(id, closer0);
+            index1 = index1.blend(id, closer1);
+        }
+        index0.intoArray(indexes, 0);
+        index1.intoArray(indexes, lanes);
+        for (int t = 0; t < 2 * lanes; t++) {
             nearest[i + t] = (int) indexes[t];
         }
     }

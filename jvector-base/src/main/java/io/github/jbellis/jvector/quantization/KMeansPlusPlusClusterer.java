@@ -29,7 +29,6 @@ import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.IntFunction;
 
-import static io.github.jbellis.jvector.util.MathUtil.square;
 import static io.github.jbellis.jvector.vector.VectorUtil.*;
 import static java.lang.Math.max;
 
@@ -63,6 +62,8 @@ public class KMeansPlusPlusClusterer {
     private final VectorFloat<?>[] blocks;
     private final int pointCount;
     private final int dimension;
+    // each block's squared point norms, for anisotropic assignment; null for unweighted clustering
+    private final VectorFloat<?>[] blockNormsSquared;
     // the cluster each point is assigned to
     private final int[] assignments;
     // the centroids of each cluster, as one big k*M-dimension vector
@@ -145,6 +146,7 @@ public class KMeansPlusPlusClusterer {
         this.centroids = centroids.copy();
         assertFinite(this.centroids);
         this.anisotropicThreshold = anisotropicThreshold;
+        this.blockNormsSquared = anisotropicThreshold == UNWEIGHTED ? null : normsSquared(blocks, pointCount, dimension);
 
         centroidDenoms = new int[k];
         // initialize with empty vectors
@@ -401,20 +403,47 @@ public class KMeansPlusPlusClusterer {
         return -1;
     }
 
-    /** Writes the closest centroid of each point of block b, which holds count points, into nearest. */
-    private void closestCentroids(int b, int count, int[] nearest) {
-        if (VectorUtil.tryClosestCentroids(blocks[b], count, dimension, centroids, k, nearest)) {
+    /** Each block's squared point norms. */
+    private static VectorFloat<?>[] normsSquared(VectorFloat<?>[] blocks, int pointCount, int dimension) {
+        var norms = new VectorFloat<?>[blocks.length];
+        for (int b = 0; b < blocks.length; b++) {
+            int count = Math.min(BLOCK, pointCount - b * BLOCK);
+            norms[b] = vectorTypeSupport.createFloatVector(count);
+            for (int i = 0; i < count; i++) {
+                float sum = 0;
+                for (int j = 0; j < dimension; j++) {
+                    float x = blocks[b].get(j * count + i);
+                    sum += x * x;
+                }
+                norms[b].set(i, sum);
+            }
+        }
+        return norms;
+    }
+
+    /**
+     * Writes the closest centroid of each point of block b, which holds count points, into nearest: by squared
+     * distance when centroidNormsSquared is null, otherwise by the anisotropic loss with that parallel cost multiplier.
+     */
+    private void closestCentroids(int b, int count, VectorFloat<?> centroidNormsSquared, float pcm, int[] nearest) {
+        boolean done = centroidNormsSquared == null
+                ? VectorUtil.tryClosestCentroids(blocks[b], count, dimension, centroids, k, nearest)
+                : VectorUtil.tryClosestCentroidsAnisotropic(blocks[b], count, dimension, blockNormsSquared[b], centroids,
+                                                            centroidNormsSquared, k, pcm, nearest);
+        if (done) {
             return;
         }
         for (int i = 0; i < count; i++) {
-            float minDistance = Float.MAX_VALUE;
+            float minDistance = Float.POSITIVE_INFINITY;
             int nearestCluster = 0;
             for (int c = 0; c < k; c++) {
-                float distance = 0;
+                float sum = 0;
                 for (int j = 0; j < dimension; j++) {
-                    float d = blocks[b].get(j * count + i) - centroids.get(c * dimension + j);
-                    distance += d * d;
+                    float x = blocks[b].get(j * count + i), y = centroids.get(c * dimension + j);
+                    sum += centroidNormsSquared == null ? (x - y) * (x - y) : x * y;
                 }
+                float distance = centroidNormsSquared == null ? sum
+                        : anisotropicLoss(sum, blockNormsSquared[b].get(i), centroidNormsSquared.get(c), pcm);
                 if (distance < minDistance) {
                     minDistance = distance;
                     nearestCluster = c;
@@ -422,6 +451,14 @@ public class KMeansPlusPlusClusterer {
             }
             nearest[i] = nearestCluster;
         }
+    }
+
+    /** The anisotropic loss from c.x and the squared norms, as {@link VectorUtil#tryClosestCentroidsAnisotropic} defines it. */
+    private static float anisotropicLoss(float dot, float xNormSquared, float cNormSquared, float pcm) {
+        float parallel = dot - xNormSquared;
+        float residual = cNormSquared - 2 * dot + xNormSquared;
+        float parallelError = parallel * parallel;
+        return pcm * parallelError + (residual - parallelError);
     }
 
     /**
@@ -446,7 +483,7 @@ public class KMeansPlusPlusClusterer {
         int[] nearest = new int[BLOCK];
         for (int b = 0; b < blocks.length; b++) {
             int from = b * BLOCK, count = Math.min(BLOCK, pointCount - from);
-            closestCentroids(b, count, nearest);
+            closestCentroids(b, count, null, 0, nearest);
             for (int t = 0; t < count; t++) {
                 var newAssignment = nearest[t];
                 centroidDenoms[newAssignment] = centroidDenoms[newAssignment] + 1;
@@ -471,7 +508,7 @@ public class KMeansPlusPlusClusterer {
 
         for (int b = 0; b < blocks.length; b++) {
             int from = b * BLOCK, count = Math.min(BLOCK, pointCount - from);
-            closestCentroids(b, count, nearest);
+            closestCentroids(b, count, null, 0, nearest);
             for (int t = 0; t < count; t++) {
                 int i = from + t;
                 var oldAssignment = assignments[i];
@@ -497,51 +534,25 @@ public class KMeansPlusPlusClusterer {
      * @return the number of points that changed clusters
      */
     private int updateAssignedPointsAnisotropic() {
-        float pcm = computeParallelCostMultiplier(anisotropicThreshold, points[0].length());
-
-        // precompute norms for each centroid
-        float[] cNormSquared = new float[k];
-        for (int i = 0; i < k; i++) {
-            cNormSquared[i] = dotProduct(centroids, i * points[0].length(),
-                                         centroids, i * points[0].length(),
-                                         points[0].length());
+        float pcm = computeParallelCostMultiplier(anisotropicThreshold, dimension);
+        var centroidNormsSquared = vectorTypeSupport.createFloatVector(k);
+        for (int c = 0; c < k; c++) {
+            centroidNormsSquared.set(c, dotProduct(centroids, c * dimension, centroids, c * dimension, dimension));
         }
 
         int changedCount = 0;
-        for (int i = 0; i < points.length; i++) {
-            var x = points[i];
-            var xNormSquared = dotProduct(x, x);
-
-            int index = assignments[i];
-            float minDist = Float.MAX_VALUE;
-            for (int j = 0; j < k; j++) {
-                float dist = weightedDistance(x, j, pcm, cNormSquared[j], xNormSquared);
-                if (dist < minDist) {
-                    minDist = dist;
-                    index = j;
+        int[] nearest = new int[BLOCK];
+        for (int b = 0; b < blocks.length; b++) {
+            int from = b * BLOCK, count = Math.min(BLOCK, pointCount - from);
+            closestCentroids(b, count, centroidNormsSquared, pcm, nearest);
+            for (int t = 0; t < count; t++) {
+                if (nearest[t] != assignments[from + t]) {
+                    changedCount++;
+                    assignments[from + t] = nearest[t];
                 }
             }
-
-            if (index != assignments[i]) {
-                changedCount++;
-                assignments[i] = index;
-            }
         }
-
         return changedCount;
-    }
-
-    /**
-     * Calculates the weighted distance between two data points.
-     */
-    private float weightedDistance(VectorFloat<?> x, int centroid, float parallelCostMultiplier, float cNormSquared, float xNormSquared) {
-        float cDotX = VectorUtil.dotProduct(centroids, centroid * x.length(), x, 0, x.length());
-        float parallelErrorSubtotal = cDotX - xNormSquared;
-        float residualSquaredNorm = cNormSquared - 2 * cDotX + xNormSquared;
-        float parallelError = square(parallelErrorSubtotal);
-        float perpendicularError = residualSquaredNorm - parallelError;
-
-        return parallelCostMultiplier * parallelError + perpendicularError;
     }
 
     @SuppressWarnings({"AssertWithSideEffects", "ConstantConditions"})

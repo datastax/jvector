@@ -25,7 +25,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * The Panama k-means block kernels (points stored one dimension per row) give the same results as a scalar loop in
- * the same arithmetic order, for every width, block size and centroid count, including ties and non-finite values.
+ * the same arithmetic order, for every width, block size and centroid count, including ties and non-finite values,
+ * by squared distance and by the anisotropic loss.
  */
 class PanamaKMeansBlockTest {
     private static final int[] DIMENSIONS = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 32, 65};
@@ -54,11 +55,31 @@ class PanamaKMeansBlockTest {
         return sum;
     }
 
+    private static float dot(float[] point, float[] centroids, int at, int dim) {
+        float sum = 0;
+        for (int j = 0; j < dim; j++) sum = Math.fma(point[j], centroids[at + j], sum);
+        return sum;
+    }
+
+    /** The anisotropic loss as VectorUtilSupport.tryClosestCentroidsAnisotropic defines it. */
+    private static float anisotropicLoss(float dot, float xn, float cn, float pcm) {
+        float parallel = dot - xn;
+        float residual = cn - 2 * dot + xn;
+        float parallelError = parallel * parallel;
+        return pcm * parallelError + (residual - parallelError);
+    }
+
     private static int nearest(float[] point, float[] centroids, int centroidCount, int dim) {
+        return nearest(point, centroids, centroidCount, dim, null, 0, 0);
+    }
+
+    /** The first nearest centroid: by squared distance when cn is null, else by the anisotropic loss. */
+    private static int nearest(float[] point, float[] centroids, int centroidCount, int dim, float[] cn, float xn, float pcm) {
         float best = Float.POSITIVE_INFINITY;
         int index = 0;
         for (int c = 0; c < centroidCount; c++) {
-            float d = distance(point, centroids, c * dim, dim);
+            float d = cn == null ? distance(point, centroids, c * dim, dim)
+                    : anisotropicLoss(dot(point, centroids, c * dim, dim), xn, cn[c], pcm);
             if (d < best) {
                 best = d;
                 index = c;
@@ -75,7 +96,15 @@ class PanamaKMeansBlockTest {
 
     @Test
     void closestCentroidsMatchScalarScan() {
-        Random random = new Random(1801);
+        scanMatches(new Random(1801), false);
+    }
+
+    @Test
+    void anisotropicClosestCentroidsMatchScalarScan() {
+        scanMatches(new Random(1803), true);
+    }
+
+    private void scanMatches(Random random, boolean anisotropic) {
         for (int dim : DIMENSIONS) {
             for (int count : COUNTS) {
                 for (int centroidCount : new int[]{1, 2, 17, 256}) {
@@ -84,13 +113,25 @@ class PanamaKMeansBlockTest {
                         for (int i = 0; i < count; i++) points[i] = values(random, dim, integral);
                         float[] block = block(points, dim), codebook = values(random, centroidCount * dim + 3, integral);
                         float[] originalBlock = block.clone(), originalCodebook = codebook.clone();
+                        // squared norms as inputs, with slack past the regions the kernel may read
+                        float[] xn = new float[count + 3], cn = new float[centroidCount + 3];
+                        for (int i = 0; i < count; i++) xn[i] = dot(points[i], points[i], 0, dim);
+                        for (int c = 0; c < centroidCount; c++) cn[c] = dot(codebook, codebook, c * dim, dim) + (integral ? 0 : 0.25f);
+                        float pcm = integral ? 3 : 4.75f;
                         int[] nearest = new int[count + 2];
                         Arrays.fill(nearest, -7);
                         String where = "dim=" + dim + " count=" + count + " centroids=" + centroidCount + " integral=" + integral;
-                        assertTrue(panama.tryClosestCentroids(vectors.createFloatVector(block), count, dim,
-                                                              vectors.createFloatVector(codebook), centroidCount, nearest), where);
+                        boolean done = anisotropic
+                                ? panama.tryClosestCentroidsAnisotropic(vectors.createFloatVector(block), count, dim, vectors.createFloatVector(xn),
+                                                                        vectors.createFloatVector(codebook), vectors.createFloatVector(cn),
+                                                                        centroidCount, pcm, nearest)
+                                : panama.tryClosestCentroids(vectors.createFloatVector(block), count, dim,
+                                                             vectors.createFloatVector(codebook), centroidCount, nearest);
+                        assertTrue(done, where);
                         for (int i = 0; i < count; i++) {
-                            assertEquals(nearest(points[i], codebook, centroidCount, dim), nearest[i], where + " point=" + i);
+                            int expected = anisotropic ? nearest(points[i], codebook, centroidCount, dim, cn, xn[i], pcm)
+                                    : nearest(points[i], codebook, centroidCount, dim);
+                            assertEquals(expected, nearest[i], where + " point=" + i);
                         }
                         assertEquals(-7, nearest[count], where);
                         assertEquals(-7, nearest[count + 1], where);
@@ -171,6 +212,12 @@ class PanamaKMeansBlockTest {
         assertThrows(IndexOutOfBoundsException.class, () -> panama.tryClosestCentroids(block, 16, 4, centroids, 9, nearest));
         assertThrows(IndexOutOfBoundsException.class, () -> panama.tryClosestCentroids(block, 16, 4, centroids, 8, new int[15]));
         assertThrows(IndexOutOfBoundsException.class, () -> panama.tryClosestCentroids(block, -1, 4, centroids, 8, nearest));
+        assertThrows(IndexOutOfBoundsException.class, () -> panama.tryClosestCentroidsAnisotropic(block, 16, 4, minima, centroids,
+                                                                                               vectors.createFloatVector(7), 8, 2, nearest));
+        assertThrows(IndexOutOfBoundsException.class, () -> panama.tryClosestCentroidsAnisotropic(block, 16, 4, vectors.createFloatVector(15),
+                                                                                               centroids, minima, 8, 2, nearest));
+        assertThrows(IllegalArgumentException.class, () -> panama.tryClosestCentroidsAnisotropic(block, 16, 4, minima, centroids, minima,
+                                                                                              0, 2, nearest));
         assertThrows(IndexOutOfBoundsException.class, () -> panama.tryUpdateMinima(block, 17, 4, centroids, 0, minima, 0));
         assertThrows(IndexOutOfBoundsException.class, () -> panama.tryUpdateMinima(block, 16, 4, centroids, 29, minima, 0));
         assertThrows(IndexOutOfBoundsException.class, () -> panama.tryUpdateMinima(block, 16, 4, centroids, 0, minima, 1));

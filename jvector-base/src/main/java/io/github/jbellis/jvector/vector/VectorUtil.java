@@ -193,6 +193,18 @@ public final class VectorUtil {
   }
 
   /**
+   * As {@link #tryClosestCentroids}, by the anisotropic loss of unit-length points (see
+   * {@link VectorUtilSupport#tryClosestCentroidsAnisotropic}). Returns {@code false} without writing when unsupported.
+   */
+  public static boolean tryClosestCentroidsAnisotropic(VectorFloat<?> block, int count, int dimension,
+                                                       VectorFloat<?> pointNormsSquared, VectorFloat<?> centroids,
+                                                       VectorFloat<?> centroidNormsSquared, int centroidCount,
+                                                       float parallelCostMultiplier, int[] nearest) {
+    return impl.tryClosestCentroidsAnisotropic(block, count, dimension, pointNormsSquared, centroids, centroidNormsSquared,
+                                               centroidCount, parallelCostMultiplier, nearest);
+  }
+
+  /**
    * Optionally lowers each point's k-means++ minimum to its squared L2 distance from one centroid, for points stored
    * as for {@link #tryClosestCentroids}, and returns the sum of the updated minima. Returns a negative value without
    * writing when unsupported.
