@@ -59,6 +59,11 @@
   ([#851](https://github.com/datastax/jvector/pull/851)). `setZero` now stores a code of the right length
   (it was 8× too long), and invalid ordinals throw `IllegalArgumentException`, as in `MutablePQVectors`.
   For subclasses, the protected `vectorCount` field is now an `AtomicInteger`.
+- `cleanup()` now reconnects nodes that pruning left unreachable from the entry node, in every layer
+  ([#863](https://github.com/datastax/jvector/pull/863)). At 1M vectors it adds about 0.2–0.6 s at the default
+  overflow, more when many nodes are stranded. To turn it off, set `-Djvector.reconnectOrphans=false`, or call
+  `GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)` before creating a builder. This setting is
+  experimental.
 
 # Upgrading from 3.0.x to 4.0.x
 
