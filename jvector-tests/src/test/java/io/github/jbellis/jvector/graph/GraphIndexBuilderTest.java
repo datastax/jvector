@@ -517,4 +517,106 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         }
         assertTrue("only " + refined + " of " + positions.length + " builds refined the node", refined >= 4);
     }
+
+    /**
+     * Pruning can drop the last in-edge of a node. cleanup() must leave every node reachable from the entry node
+     * in layer 0 while keeping the degree cap, for sequential and parallel builds, flat and hierarchical.
+     */
+    @Test
+    public void testCleanupLeavesEveryNodeReachable() throws IOException {
+        for (boolean addHierarchy : new boolean[] {false, true}) {
+            for (int seed = 0; seed < 6; seed++) {
+                var ravv = MockVectorValues.fromValues(createRandomFloatVectors(600, 32, new Random(seed)));
+                var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+                try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 16, 1.2f, 1.2f, addHierarchy)) {
+                    if (seed % 2 == 0) {
+                        for (int node = 0; node < ravv.size(); node++) {
+                            builder.addGraphNode(node, ravv.getVector(node));
+                        }
+                        builder.cleanup();
+                    } else {
+                        builder.build(ravv);
+                    }
+                    assertReachableWithinDegree(builder.getGraph(), "hierarchy=" + addHierarchy + ", seed=" + seed);
+                }
+            }
+        }
+    }
+
+    /** Well-separated clusters leave whole groups unreachable; each must be linked from the reachable side. */
+    @Test
+    public void testCleanupReconnectsDisconnectedClusters() throws IOException {
+        int clusters = 8;
+        for (boolean addHierarchy : new boolean[] {false, true}) {
+            for (int seed = 0; seed < 6; seed++) {
+                var random = new Random(seed);
+                float[][] centers = new float[clusters][2];
+                for (var center : centers) {
+                    center[0] = (float) (random.nextGaussian() * 5);
+                    center[1] = (float) (random.nextGaussian() * 5);
+                }
+                var vectors = new ArrayList<VectorFloat<?>>();
+                for (int i = 0; i < 1200; i++) {
+                    var center = centers[i % clusters];
+                    vectors.add(vts.createFloatVector(new float[] {
+                            center[0] + (float) (random.nextGaussian() * 0.2),
+                            center[1] + (float) (random.nextGaussian() * 0.2)}));
+                }
+                var ravv = new ListRandomAccessVectorValues(vectors, 2);
+                var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+                try (var builder = new GraphIndexBuilder(bsp, 2, 8, 30, 1.2f, 1.2f, addHierarchy)) {
+                    for (int node = 0; node < ravv.size(); node++) {
+                        builder.addGraphNode(node, ravv.getVector(node));
+                    }
+                    builder.cleanup();
+                    assertReachableWithinDegree(builder.getGraph(), "hierarchy=" + addHierarchy + ", seed=" + seed);
+                }
+            }
+        }
+    }
+
+    /** DOT_PRODUCT scores can be negative; a node dissimilar to all others must still be linked in. */
+    @Test
+    public void testCleanupReconnectsNodeWithOnlyNegativeSimilarities() throws IOException {
+        var random = new Random(1);
+        var vectors = new ArrayList<VectorFloat<?>>();
+        for (int i = 0; i < 200; i++) {
+            vectors.add(vts.createFloatVector(new float[] {10f + (float) random.nextGaussian(), (float) random.nextGaussian()}));
+        }
+        vectors.add(50, vts.createFloatVector(new float[] {-10f, 0f}));
+        var ravv = new ListRandomAccessVectorValues(vectors, 2);
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.DOT_PRODUCT);
+        try (var builder = new GraphIndexBuilder(bsp, 2, 8, 40, 1.2f, 1.2f, false)) {
+            for (int node = 0; node < ravv.size(); node++) {
+                builder.addGraphNode(node, ravv.getVector(node));
+            }
+            builder.cleanup();
+            assertReachableWithinDegree(builder.getGraph(), "dot product");
+        }
+    }
+
+    private static void assertReachableWithinDegree(ImmutableGraphIndex graph, String what) throws IOException {
+        try (var view = graph.getView()) {
+            var seen = new java.util.BitSet(view.getIdUpperBound());
+            var stack = new java.util.ArrayDeque<Integer>();
+            int entry = view.entryNode().node;
+            seen.set(entry);
+            stack.push(entry);
+            while (!stack.isEmpty()) {
+                var neighbors = view.getNeighborsIterator(0, stack.pop());
+                while (neighbors.hasNext()) {
+                    int neighbor = neighbors.nextInt();
+                    if (!seen.get(neighbor)) {
+                        seen.set(neighbor);
+                        stack.push(neighbor);
+                    }
+                }
+            }
+            assertEquals("reachable nodes (" + what + ")", graph.size(0), seen.cardinality());
+            for (var it = graph.getNodes(0); it.hasNext(); ) {
+                int node = it.nextInt();
+                assertTrue("degree of " + node + " (" + what + ")", view.getNeighborsIterator(0, node).size() <= graph.getDegree(0));
+            }
+        }
+    }
 }

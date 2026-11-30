@@ -915,7 +915,158 @@ public class GraphIndexBuilder implements Closeable, Accountable {
             });
         }).join();
 
+        // pruning can drop the last in-edge of a node, leaving it unreachable from the entry node
+        reconnectOrphans();
+
         graph.setAllMutationsCompleted();
+    }
+
+    /**
+     * Tree-Safe Orphan Reconnect: makes every node in layer 0 reachable from the entry node, and findable.
+     * <p>
+     * One walk from the entry node marks the reachable nodes and records the edge each was first reached through
+     * (its parent). Each node left unmarked is reinserted: a search for its vector, which can only visit marked nodes,
+     * finds the neighborhood later searches for it will reach, and the diverse members of that neighborhood each get
+     * an edge to it, as an insertion's backlinks would. The walk then resumes from it, which marks its whole unreached
+     * group. A full node makes room by dropping its worst edge that is not a parent edge, so every marked node keeps
+     * its path from the entry node and no repair can strand another node: one pass suffices.
+     */
+    private void reconnectOrphans() {
+        int upper = graph.getIdUpperBound();
+        int entry = graph.entryNode().node;
+        var visited = new AtomicFixedBitSet(upper);
+        int[] parent = new int[upper];
+        parent[entry] = -1; // a new array holds 0, a valid ordinal
+        visited.set(entry);
+        walk(entry, visited, parent);
+
+        int orphans = 0, reinserted = 0, unrepaired = 0;
+        for (int node = 0; node < upper; node++) {
+            if (visited.get(node) || !graph.contains(0, node)) {
+                continue; // reachable, or reached through an orphan reinserted earlier
+            }
+            orphans++;
+            if (reinsertTreeSafe(node, visited, parent)) {
+                reinserted++;
+                walk(node, visited, parent);
+            } else {
+                unrepaired++;
+            }
+        }
+        if (orphans > 0) {
+            logger.debug("Reinserted {} unreachable nodes in layer 0 ({} left unreachable)", reinserted, unrepaired);
+        }
+        if (unrepaired > 0) {
+            logger.warn("{} nodes are still unreachable from the entry node after reconnection", unrepaired);
+        }
+    }
+
+    /** Marks every node reachable from {@code start} through unmarked nodes, recording each one's parent. */
+    private void walk(int start, AtomicFixedBitSet visited, int[] parent) {
+        int[] frontier = {start};
+        while (frontier.length > 0) {
+            int[] current = frontier;
+            frontier = parallelExecutor.submit(() -> Arrays.stream(current).parallel().flatMap(node -> {
+                int[] found = null;
+                int count = 0;
+                for (var it = graph.getNeighborsIterator(0, node); it.hasNext(); ) {
+                    int neighbor = it.nextInt();
+                    if (!visited.get(neighbor) && !visited.getAndSet(neighbor)) {
+                        parent[neighbor] = node; // read only after this walk's join
+                        if (found == null) found = new int[it.size()];
+                        found[count++] = neighbor;
+                    }
+                }
+                return found == null ? IntStream.empty() : Arrays.stream(found, 0, count);
+            }).toArray()).join();
+        }
+    }
+
+    /**
+     * Gives the unmarked {@code node} edges from the diverse members of the neighborhood a search for it finds, each
+     * added tree-safely, and makes the closest one its parent.
+     *
+     * @return false if no edge could be added
+     */
+    private boolean reinsertTreeSafe(int node, AtomicFixedBitSet visited, int[] parent) {
+        NodeArray candidates;
+        try (var gs = searchers.get()) {
+            gs.setView(graph.getView());
+            var ssp = scoreProvider.searchProviderFor(node);
+            Bits marked = other -> other != node && visited.get(other);
+            // scores can be negative (DOT_PRODUCT on unnormalized vectors), so no threshold
+            var result = gs.search(ssp, beamWidth, beamWidth, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, marked);
+            candidates = new NodeArray(result.getNodes().length);
+            for (var ns : result.getNodes()) {
+                candidates.insertSorted(ns.node, ns.score);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        int maxDegree = graph.getDegree(0);
+        var selected = new FixedBitSet(Math.max(1, candidates.size()));
+        if (candidates.size() > 0) {
+            new VamanaDiversityProvider(scoreProvider, alpha).retainDiverse(candidates, maxDegree, 0, selected);
+        }
+        int first = -1;
+        for (int i = 0; i < candidates.size(); i++) {
+            if (selected.get(i) && linkTreeSafe(candidates.getNode(i), node, candidates.getScore(i), parent, first < 0) && first < 0) {
+                first = candidates.getNode(i);
+            }
+        }
+        // no diverse candidate could take an edge (small or fragmented graphs): any search result, then any marked
+        // node the orphan already links to
+        for (int i = 0; first < 0 && i < candidates.size(); i++) {
+            if (!selected.get(i) && linkTreeSafe(candidates.getNode(i), node, candidates.getScore(i), parent, true)) {
+                first = candidates.getNode(i);
+            }
+        }
+        if (first < 0) {
+            var sf = scoreProvider.searchProviderFor(node).scoreFunction();
+            for (var it = graph.getNeighborsIterator(0, node); first < 0 && it.hasNext(); ) {
+                int neighbor = it.nextInt();
+                if (visited.get(neighbor) && linkTreeSafe(neighbor, node, sf.similarityTo(neighbor), parent, true)) {
+                    first = neighbor;
+                }
+            }
+        }
+        if (first < 0) {
+            return false;
+        }
+        parent[node] = first;
+        visited.set(node);
+        return true;
+    }
+
+    /**
+     * Adds the edge {@code from -> node} into a free slot, else in place of {@code from}'s worst edge to a node it is
+     * not the parent of. Every neighbor of a marked node is marked, so its parent entry is set.
+     */
+    private boolean linkTreeSafe(int from, int node, float score, int[] parent, boolean mustLink) {
+        var it = graph.getNeighborsIterator(0, from);
+        if (it.size() < graph.getDegree(0)) {
+            return graph.replaceEdge(0, from, -1, node, score);
+        }
+        // evict the farthest non-tree neighbor that the orphan makes redundant under the alpha rule (as diversity
+        // pruning would); only when the orphan has no link yet, fall back to the farthest non-tree neighbor
+        var fromSf = scoreProvider.diversityScoreFunctionFor(from);
+        var nodeSf = scoreProvider.diversityScoreFunctionFor(node);
+        int evict = -1, fallback = -1;
+        while (it.hasNext()) {
+            int neighbor = it.nextInt();
+            if (parent[neighbor] == from) {
+                continue;
+            }
+            fallback = neighbor;
+            float s = fromSf.similarityTo(neighbor);
+            if (s < score && nodeSf.similarityTo(neighbor) > s * alpha) {
+                evict = neighbor;
+            }
+        }
+        if (evict < 0 && mustLink) {
+            evict = fallback;
+        }
+        return evict >= 0 && graph.replaceEdge(0, from, evict, node, score);
     }
 
     private void improveConnections(int node) {
