@@ -752,6 +752,83 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         }
     }
 
+    /**
+     * A group cut off on both sides in a flat graph (nothing outside links in, nothing inside links out): reconnection
+     * must link it in, and every group node an outside node now links to (where a search can enter the group) must
+     * have a way back out, or a search that enters the group can never leave it.
+     */
+    @Test
+    public void testReconnectedGroupHasWayOut() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(2000, 16, new Random(15)));
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, false)) {
+            for (int node = 0; node < ravv.size(); node++) {
+                builder.addGraphNode(node, ravv.getVector(node));
+            }
+            var graph = (OnHeapGraphIndex) builder.getGraph();
+            int entry = graph.entryNode().node;
+            int center = entry == 0 ? 1 : 0;
+            var group = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            group.set(center);
+            for (var it = graph.getNeighborsIterator(0, center); it.hasNext(); ) {
+                int neighbor = it.nextInt();
+                if (neighbor != entry) {
+                    group.set(neighbor);
+                }
+            }
+            var outside = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            for (int node = 0; node < ravv.size(); node++) {
+                if (!group.get(node)) {
+                    outside.set(node);
+                }
+            }
+            for (int node = 0; node < ravv.size(); node++) {
+                graph.layers[0].replaceDeletedNeighbors(node, group.get(node) ? outside : group, new NodeArray(0));
+            }
+            assertTrue("group unreachable before cleanup", unreachable(graph) >= group.cardinality());
+            builder.cleanup();
+            assertReachableWithinDegree(graph, "group cut off on both sides");
+            var entered = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            for (int node = 0; node < ravv.size(); node++) {
+                if (outside.get(node)) {
+                    for (var it = graph.getNeighborsIterator(0, node); it.hasNext(); ) {
+                        int next = it.nextInt();
+                        if (group.get(next)) {
+                            entered.set(next);
+                        }
+                    }
+                }
+            }
+            assertTrue("outside nodes link into the group", entered.cardinality() > 0);
+            for (int node = 0; node < ravv.size(); node++) {
+                if (entered.get(node)) {
+                    assertTrue("group node " + node + ", linked from outside, has a way out", reachesAny(graph, node, outside));
+                }
+            }
+        }
+    }
+
+    /** Whether a walk in layer 0 from {@code start} reaches any node of {@code targets}. */
+    private static boolean reachesAny(OnHeapGraphIndex graph, int start, io.github.jbellis.jvector.util.FixedBitSet targets) {
+        var seen = new java.util.BitSet();
+        var stack = new java.util.ArrayDeque<Integer>();
+        seen.set(start);
+        stack.push(start);
+        while (!stack.isEmpty()) {
+            for (var it = graph.getNeighborsIterator(0, stack.pop()); it.hasNext(); ) {
+                int next = it.nextInt();
+                if (targets.get(next)) {
+                    return true;
+                }
+                if (!seen.get(next)) {
+                    seen.set(next);
+                    stack.push(next);
+                }
+            }
+        }
+        return false;
+    }
+
     /** Cutting every in-edge to some upper-layer nodes in layer 1 leaves them unreachable there; cleanup() must reconnect them. */
     @Test
     public void testCleanupReconnectsUpperLayer() throws IOException {

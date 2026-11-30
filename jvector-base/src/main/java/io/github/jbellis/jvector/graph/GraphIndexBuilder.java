@@ -97,6 +97,10 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     private final ExplicitThreadLocal<GraphSearcher> searchers;
     /** Orphans whose repair searches run in parallel before their edges are added; small, so few miss each other. */
     private static final int REPAIR_BATCH = 256;
+    /** Batches of fewer orphans are prepared on the calling thread: handing them to the pool costs more than it saves. */
+    private static final int MIN_PARALLEL_BATCH = 16;
+    /** Nodes per task when a walk frontier is expanded in parallel; smaller frontiers are expanded on the calling thread. */
+    private static final int WALK_CHUNK = 256;
 
     private final Random rng;
 
@@ -943,15 +947,17 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     }
 
     /**
-     * Tree-Safe Orphan Reconnect: makes every node reachable from the entry node in every layer, and findable.
+     * Tree-Safe Orphan Reconnect: makes every node reachable from the entry node in every layer.
      * <p>
      * One walk from the entry node marks the reachable nodes and records the edge each was first reached through
      * (its parent). Each node left unmarked is reinserted: the marked nodes it already links to each get an edge to
      * it, then a search for its vector, which can only visit marked nodes, finds the neighborhood later searches for it
      * will reach, and the diverse members of that neighborhood each get an edge to it, as an insertion's backlinks
-     * would. The walk then resumes from it, which marks its whole unreached group. A full node makes room by dropping
-     * its worst edge that is not a parent edge, so every marked node keeps its path from the entry node and no repair
-     * can strand another node: one pass suffices.
+     * would. The node also gets edges back to the marked nodes that linked to it, as an insertion's own neighbors
+     * would, so a search that enters its group can also leave it. The walk then resumes from it, which marks its
+     * whole unreached group. A full marked node makes room by dropping its worst edge that is not a parent edge, so
+     * every marked node keeps its path from the entry node and no repair can strand another node: one pass suffices.
+     * The edges out of an unmarked node are not on any marked node's path, so they may change freely.
      */
     private void reconnectOrphans() {
         int upper = graph.getIdUpperBound();
@@ -1012,7 +1018,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                     selected[i] = selectDiverse(level, candidates[i], diversity);
                 }
             };
-            if (n < 16) {
+            if (n < MIN_PARALLEL_BATCH) {
                 for (int i = 0; i < n; i++) {
                     prepare.accept(i);
                 }
@@ -1054,7 +1060,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         while (size > 0) {
             // small frontiers (most resumed walks) are cheaper expanded here than handed to the pool;
             // wide levels are split into a few chunks per thread
-            int chunks = size < 256 ? 1 : Math.min(4 * parallelExecutor.getParallelism(), (size + 255) / 256);
+            int chunks = size < WALK_CHUNK ? 1 : Math.min(4 * parallelExecutor.getParallelism(), (size + WALK_CHUNK - 1) / WALK_CHUNK);
             int[][] found = new int[chunks][];
             int[] current = frontier;
             int n = size;
@@ -1117,10 +1123,16 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         var nodeSf = scoreProvider.diversityScoreFunctionFor(node);
         // The orphan's own out-neighbors were found with the vector it was inserted with, so they suit it even when a
         // search for its stored (possibly compressed) vector lands elsewhere. Until one takes an edge, each may evict.
+        // A marked out-neighbor is also already a way back out of the orphan's group.
         int first = -1;
+        boolean hasExit = false;
         for (var it = graph.getNeighborsIterator(level, node); it.hasNext(); ) {
             int neighbor = it.nextInt();
-            if (visited.get(neighbor) && linkTreeSafe(level, neighbor, node, nodeSf.similarityTo(neighbor), nodeSf, parent, first < 0)) {
+            if (!visited.get(neighbor)) {
+                continue;
+            }
+            hasExit = true;
+            if (linkTreeSafe(level, neighbor, node, nodeSf.similarityTo(neighbor), nodeSf, visited, parent, first < 0)) {
                 linked.set(neighbor);
                 if (first < 0) {
                     first = neighbor;
@@ -1129,7 +1141,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         }
         // The search's neighborhood gets its own forced link, so the orphan is also reachable from the region a search
         // for it reaches, independent of its own neighbors.
-        int fromSearch = linkCandidates(level, node, candidates, selected, nodeSf, parent, linked);
+        var takers = new NodeArray(4);
+        int fromSearch = linkCandidates(level, node, candidates, selected, nodeSf, visited, parent, linked, takers);
         if (first < 0) {
             first = fromSearch;
         }
@@ -1142,10 +1155,19 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 saturated.set(candidates.getNode(i));
             }
             candidates = searchMarked(level, node, visited, saturated);
-            first = linkCandidates(level, node, candidates, selectDiverse(level, candidates, diversity), nodeSf, parent, linked);
+            first = linkCandidates(level, node, candidates, selectDiverse(level, candidates, diversity), nodeSf, visited,
+                                   parent, linked, takers);
         }
         if (first < 0) {
             return false;
+        }
+        // Edges back to the region that now links to it, so a search that reaches the orphan's group can leave it;
+        // without one, a group whose only ties to the rest point inward can hold a search that enters it. The first
+        // may evict, unless the orphan already links to a marked node.
+        for (int i = 0; i < takers.size(); i++) {
+            if (addExit(level, node, takers.getNode(i), takers.getScore(i), nodeSf, !hasExit)) {
+                hasExit = true;
+            }
         }
         parent[node] = first;
         visited.set(node);
@@ -1173,17 +1195,19 @@ public class GraphIndexBuilder implements Closeable, Accountable {
 
     /**
      * Links {@code node} tree-safely from the {@code selected} candidates, then, if none took an edge, from any other
-     * one, adding each that takes an edge to {@code linked}. The first link may evict a non-tree edge whether or not
+     * one, adding each that takes an edge to {@code linked} and {@code takers}. The first link may evict a non-tree edge whether or not
      * the orphan already has one.
      *
      * @return the first candidate that took an edge, or -1
      */
     private int linkCandidates(int level, int node, NodeArray candidates, FixedBitSet selected, ScoreFunction nodeSf,
-                               int[] parent, FixedBitSet linked) {
+                               AtomicFixedBitSet visited, int[] parent, FixedBitSet linked, NodeArray takers) {
         int first = -1;
         for (int i = 0; i < candidates.size(); i++) {
-            if (selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, first < 0)) {
+            if (selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, visited,
+                                                parent, first < 0)) {
                 linked.set(candidates.getNode(i));
+                takers.insertSorted(candidates.getNode(i), candidates.getScore(i));
                 if (first < 0) {
                     first = candidates.getNode(i);
                 }
@@ -1191,8 +1215,10 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         }
         // no diverse candidate could take an edge (small or fragmented graphs): any other search result
         for (int i = 0; first < 0 && i < candidates.size(); i++) {
-            if (!selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, true)) {
+            if (!selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, visited,
+                                                 parent, true)) {
                 linked.set(candidates.getNode(i));
+                takers.insertSorted(candidates.getNode(i), candidates.getScore(i));
                 first = candidates.getNode(i);
             }
         }
@@ -1230,7 +1256,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      * of the farthest non-tree neighbor that {@code node} makes redundant under the alpha rule, as diversity pruning
      * would. Only when {@code mustLink} (the node has no link yet) does it fall back to the farthest non-tree neighbor.
      */
-    private boolean linkTreeSafe(int level, int from, int node, float score, ScoreFunction nodeSf, int[] parent, boolean mustLink) {
+    private boolean linkTreeSafe(int level, int from, int node, float score, ScoreFunction nodeSf, AtomicFixedBitSet visited,
+                                 int[] parent, boolean mustLink) {
         var it = graph.getNeighborsIterator(level, from);
         if (it.size() < graph.getDegree(level)) {
             return graph.replaceEdge(level, from, -1, node, score);
@@ -1242,8 +1269,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         float evictScore = Float.POSITIVE_INFINITY, fallbackScore = Float.POSITIVE_INFINITY;
         while (it.hasNext()) {
             int neighbor = it.nextInt();
-            if (parent[neighbor] == from) {
-                continue;
+            if (visited.get(neighbor) && parent[neighbor] == from) {
+                continue; // a walk-tree edge (parent[] is stale for unmarked nodes)
             }
             float s = fromSf.similarityTo(neighbor);
             if (s < fallbackScore) {
@@ -1260,6 +1287,51 @@ public class GraphIndexBuilder implements Closeable, Accountable {
             evict = fallback;
         }
         return evict >= 0 && graph.replaceEdge(level, from, evict, node, score);
+    }
+
+    /**
+     * Adds {@code node -> to} in {@code level} for the unmarked {@code node}: into a free slot, else in place of the
+     * farthest neighbor that {@code to} makes redundant under the alpha rule, or, when {@code mustLink}, the farthest
+     * neighbor. No marked node's path runs through an unmarked node's edges, so any of them may give way; a node it
+     * drops that is still unmarked is reinserted later in the same pass.
+     */
+    private boolean addExit(int level, int node, int to, float score, ScoreFunction nodeSf, boolean mustLink) {
+        var it = graph.getNeighborsIterator(level, node);
+        boolean full = it.size() >= graph.getDegree(level);
+        float toScore = nodeSf.similarityTo(to);
+        ScoreFunction toSf = null;
+        int evict = -1, fallback = -1;
+        float evictScore = Float.POSITIVE_INFINITY, fallbackScore = Float.POSITIVE_INFINITY;
+        while (it.hasNext()) {
+            int neighbor = it.nextInt();
+            if (neighbor == to) {
+                return false;
+            }
+            if (!full) {
+                continue;
+            }
+            float s = nodeSf.similarityTo(neighbor);
+            if (s < fallbackScore) {
+                fallback = neighbor;
+                fallbackScore = s;
+            }
+            if (s < toScore && s < evictScore) {
+                if (toSf == null) {
+                    toSf = scoreProvider.diversityScoreFunctionFor(to);
+                }
+                if (toSf.similarityTo(neighbor) > VamanaDiversityProvider.diversityThreshold(s, alpha)) {
+                    evict = neighbor;
+                    evictScore = s;
+                }
+            }
+        }
+        if (!full) {
+            return graph.replaceEdge(level, node, -1, to, score);
+        }
+        if (evict < 0 && mustLink) {
+            evict = fallback;
+        }
+        return evict >= 0 && graph.replaceEdge(level, node, evict, to, score);
     }
 
     private void improveConnections(int node) {
