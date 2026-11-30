@@ -944,17 +944,20 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     private void reconnectOrphans() {
         int upper = graph.getIdUpperBound();
         var visited = new AtomicFixedBitSet(upper);
+        var saturated = new FixedBitSet(upper); // nodes whose lists hold only tree edges, per layer
         int[] parent = new int[upper]; // reused per layer: read only for nodes claimed in the same layer
         var diversity = new VamanaDiversityProvider(scoreProvider, alpha);
         // top down, so each repair search descends through layers already repaired
         for (int level = graph.getMaxLevel(); level >= 0; level--) {
-            reconnectOrphans(level, visited, parent, diversity);
+            reconnectOrphans(level, visited, saturated, parent, diversity);
             visited.clear();
+            saturated.clear();
         }
     }
 
     /** Makes every node of {@code level} reachable from the entry node in that layer. */
-    private void reconnectOrphans(int level, AtomicFixedBitSet visited, int[] parent, VamanaDiversityProvider diversity) {
+    private void reconnectOrphans(int level, AtomicFixedBitSet visited, FixedBitSet saturated, int[] parent,
+                                  VamanaDiversityProvider diversity) {
         int entry = graph.entryNode().node;
         parent[entry] = -1; // the array may hold another node's id, a valid ordinal
         visited.set(entry);
@@ -967,7 +970,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 continue; // reachable, or reached through an orphan reinserted earlier
             }
             orphans++;
-            if (reinsertTreeSafe(level, node, visited, parent, diversity)) {
+            if (reinsertTreeSafe(level, node, visited, saturated, parent, diversity)) {
                 reinserted++;
                 walk(level, node, visited, parent);
             } else {
@@ -1044,11 +1047,11 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      *
      * @return false if no edge could be added
      */
-    private boolean reinsertTreeSafe(int level, int node, AtomicFixedBitSet visited, int[] parent,
+    private boolean reinsertTreeSafe(int level, int node, AtomicFixedBitSet visited, FixedBitSet saturated, int[] parent,
                                      VamanaDiversityProvider diversity) {
         // one diversity score function per orphan, shared by every eviction check
         var nodeSf = scoreProvider.diversityScoreFunctionFor(node);
-        var candidates = searchMarked(level, node, visited, null);
+        var candidates = searchMarked(level, node, visited, saturated);
         int first = linkCandidates(level, node, candidates, nodeSf, parent, diversity);
         if (first < 0) {
             // then any marked node the orphan already links to
@@ -1059,18 +1062,15 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 }
             }
         }
-        // Every node found holds only tree edges, as hubs can once many orphans hang from them (unnormalized
-        // DOT_PRODUCT makes the largest vectors everyone's nearest): search again past the nodes tried, until one
-        // takes an edge or no marked node is left. Each round excludes at least one more node, so it ends.
-        FixedBitSet tried = null;
+        // Until the orphan has a link, a candidate refuses only if its list holds nothing but tree edges, as hubs can
+        // once many orphans hang from them (unnormalized DOT_PRODUCT makes the largest vectors everyone's nearest).
+        // Tree edges are never removed, so it stays full for the rest of this layer: mark it saturated, and search
+        // again past every saturated node. Each round marks at least one more node, so it ends.
         while (first < 0 && candidates.size() > 0) {
-            if (tried == null) {
-                tried = new FixedBitSet(graph.getIdUpperBound());
-            }
             for (int i = 0; i < candidates.size(); i++) {
-                tried.set(candidates.getNode(i));
+                saturated.set(candidates.getNode(i));
             }
-            candidates = searchMarked(level, node, visited, tried);
+            candidates = searchMarked(level, node, visited, saturated);
             first = linkCandidates(level, node, candidates, nodeSf, parent, diversity);
         }
         if (first < 0) {
