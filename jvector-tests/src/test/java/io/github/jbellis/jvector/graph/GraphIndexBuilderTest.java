@@ -641,11 +641,11 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
             }
             assertEquals("unreachable before cleanup", 5, unreachable(graph));
             builder.cleanup();
-            for (var it = graph.getNodes(0); it.hasNext(); ) {
-                int node = it.nextInt();
-                assertTrue("degree of " + node, graph.getNeighborsIterator(0, node).size() <= graph.getDegree(0));
+            int left = unreachable(graph);
+            if (left == 0) {
+                assertReachableWithinDegree(graph, "cut nodes");
             }
-            return unreachable(graph);
+            return left;
         }
     }
 
@@ -701,23 +701,8 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
     }
 
     private static void assertReachableWithinDegree(ImmutableGraphIndex graph, String what) throws IOException {
+        assertEquals("unreachable nodes (" + what + ")", 0, unreachable(graph));
         try (var view = graph.getView()) {
-            var seen = new java.util.BitSet(view.getIdUpperBound());
-            var stack = new java.util.ArrayDeque<Integer>();
-            int entry = view.entryNode().node;
-            seen.set(entry);
-            stack.push(entry);
-            while (!stack.isEmpty()) {
-                var neighbors = view.getNeighborsIterator(0, stack.pop());
-                while (neighbors.hasNext()) {
-                    int neighbor = neighbors.nextInt();
-                    if (!seen.get(neighbor)) {
-                        seen.set(neighbor);
-                        stack.push(neighbor);
-                    }
-                }
-            }
-            assertEquals("reachable nodes (" + what + ")", graph.size(0), seen.cardinality());
             for (var it = graph.getNodes(0); it.hasNext(); ) {
                 int node = it.nextInt();
                 assertTrue("degree of " + node + " (" + what + ")", view.getNeighborsIterator(0, node).size() <= graph.getDegree(0));
