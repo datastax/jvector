@@ -142,7 +142,8 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         VectorFloat<?> globalCentroid = globallyCenter ? KMeansPlusPlusClusterer.centroidOf(vectors) : null;
 
         // derive the codebooks
-        var codebooks = createCodebooks(vectors, subvectorSizesAndOffsets, clusterCount, anisotropicThreshold, simdExecutor, globalCentroid);
+        var codebooks = createCodebooks(vectors, subvectorSizesAndOffsets, clusterCount, anisotropicThreshold,
+                                        simdExecutor, globalCentroid);
         return new ProductQuantization(codebooks, clusterCount, subvectorSizesAndOffsets, globalCentroid, anisotropicThreshold);
     }
 
@@ -203,14 +204,19 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         if (lloydsRounds < 0) {
             throw new IllegalArgumentException("lloydsRounds must be non-negative");
         }
+        if (ravv.dimension() != originalDimension) {
+            throw new IllegalArgumentException(String.format(
+                    "Cannot refine a PQ of dimension %d with vectors of dimension %d",
+                    originalDimension, ravv.dimension()));
+        }
 
         var subvectorSizesAndOffsets = getSubvectorSizesAndOffsets(ravv.dimension(), M);
         var vectors = extractTrainingVectors(ravv, parallelExecutor);
 
         Callable<VectorFloat<?>[]> callable = () -> IntStream.range(0, M).parallel().mapToObj(m -> {
-            var clusterer = KMeansPlusPlusClusterer.ofBlocks(subvectorBlocks(vectors, m, subvectorSizesAndOffsets, globalCentroid),
-                                                             vectors.size(), subvectorSizesAndOffsets[m][0], codebooks[m],
-                                                             anisotropicThreshold);
+            var blocks = subvectorBlocks(vectors, m, subvectorSizesAndOffsets, globalCentroid);
+            var clusterer = KMeansPlusPlusClusterer.ofBlocks(blocks, vectors.size(), subvectorSizesAndOffsets[m][0],
+                                                             codebooks[m], anisotropicThreshold);
             return clusterer.cluster(anisotropicThreshold == UNWEIGHTED ? lloydsRounds : 0,
                                      anisotropicThreshold == UNWEIGHTED ? 0 : lloydsRounds);
         }).toArray(VectorFloat<?>[]::new);
@@ -759,25 +765,27 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         return globalCentroid;
     }
 
-    static VectorFloat<?>[] createCodebooks(List<VectorFloat<?>> vectors, int[][] subvectorSizeAndOffset, int clusters, float anisotropicThreshold, ForkJoinPool simdExecutor, VectorFloat<?> globalCentroid) {
+    static VectorFloat<?>[] createCodebooks(List<VectorFloat<?>> vectors, int[][] subvectorSizeAndOffset, int clusters,
+                                            float anisotropicThreshold, ForkJoinPool simdExecutor,
+                                            VectorFloat<?> globalCentroid) {
         int M = subvectorSizeAndOffset.length;
         Callable<VectorFloat<?>[]> callable = () -> IntStream.range(0, M).parallel().mapToObj(m -> {
-            var clusterer = KMeansPlusPlusClusterer.ofBlocks(subvectorBlocks(vectors, m, subvectorSizeAndOffset, globalCentroid),
-                                                             vectors.size(), subvectorSizeAndOffset[m][0], clusters,
-                                                             anisotropicThreshold);
+            var blocks = subvectorBlocks(vectors, m, subvectorSizeAndOffset, globalCentroid);
+            var clusterer = KMeansPlusPlusClusterer.ofBlocks(blocks, vectors.size(), subvectorSizeAndOffset[m][0],
+                                                             clusters, anisotropicThreshold);
             return clusterer.cluster(K_MEANS_ITERATIONS, anisotropicThreshold == UNWEIGHTED ? 0 : K_MEANS_ITERATIONS);
         }).toArray(VectorFloat<?>[]::new);
         return simdExecutor.submit(callable).join();
     }
 
     /**
-     * Subspace m of the vectors in k-means blocks, less the global centroid's coordinates when it is non-null, without a
-     * vector per subvector.
+     * Subspace m of the vectors in k-means blocks, less the global centroid's coordinates when it is non-null, without
+     * a vector per subvector.
      */
     private static VectorFloat<?>[] subvectorBlocks(List<VectorFloat<?>> vectors, int m, int[][] subvectorSizeAndOffset,
                                                     VectorFloat<?> globalCentroid) {
-        return KMeansPlusPlusClusterer.blocks(vectors::get, vectors.size(), subvectorSizeAndOffset[m][1], subvectorSizeAndOffset[m][0],
-                                              globalCentroid);
+        return KMeansPlusPlusClusterer.blocks(vectors::get, vectors.size(), subvectorSizeAndOffset[m][1],
+                                              subvectorSizeAndOffset[m][0], globalCentroid);
     }
 
     int closestCentroidIndex(VectorFloat<?> subvector, int m, VectorFloat<?> codebook) {
