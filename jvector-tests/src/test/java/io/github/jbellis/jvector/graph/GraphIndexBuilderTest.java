@@ -808,6 +808,115 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         }
     }
 
+    /**
+     * A build score provider may hand a thread one diversity score function and repoint it on the thread's next call
+     * (PQ build scores do). Reconnection must never hold two at once: the same graph, cut the same way, must come out
+     * of cleanup() identical whether its diversity functions are reused or not.
+     */
+    @Test
+    public void testReconnectionWithReusedDiversityFunctions() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(2000, 16, new Random(16)));
+        var exact = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        for (boolean addHierarchy : new boolean[] {false, true}) {
+            OnHeapGraphIndex expected = cutClusterAndCleanup(ravv, exact, addHierarchy);
+            OnHeapGraphIndex actual = cutClusterAndCleanup(ravv, new ReusingDiversityFunctions(exact), addHierarchy);
+            assertTrue("repair ran (hierarchy=" + addHierarchy + ")", unreachableInAnyLayer(expected) == 0);
+            assertGraphEquals(expected, actual);
+        }
+    }
+
+    /**
+     * Sequential build, then a group around a non-entry node cut off on both sides in layer 0, then cleanup(). One
+     * thread does all of it, so the same inputs always give the same graph (cleanup's refinement is otherwise parallel).
+     */
+    private static OnHeapGraphIndex cutClusterAndCleanup(RandomAccessVectorValues ravv, BuildScoreProvider bsp, boolean addHierarchy)
+            throws IOException {
+        var oneThread = new ForkJoinPool(1);
+        var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, addHierarchy, true, oneThread, oneThread);
+        for (int node = 0; node < ravv.size(); node++) {
+            builder.addGraphNode(node, ravv.getVector(node));
+        }
+        var graph = (OnHeapGraphIndex) builder.getGraph();
+        int entry = graph.entryNode().node;
+        int center = entry == 0 ? 1 : 0;
+        var group = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+        group.set(center);
+        for (var it = graph.getNeighborsIterator(0, center); it.hasNext(); ) {
+            int neighbor = it.nextInt();
+            if (neighbor != entry) {
+                group.set(neighbor);
+            }
+        }
+        var outside = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+        for (int node = 0; node < ravv.size(); node++) {
+            if (!group.get(node)) {
+                outside.set(node);
+            }
+        }
+        for (int node = 0; node < ravv.size(); node++) {
+            graph.layers[0].replaceDeletedNeighbors(node, group.get(node) ? outside : group, new NodeArray(0));
+        }
+        builder.cleanup();
+        oneThread.shutdown();
+        return graph;
+    }
+
+    /** Delegates to another provider, but gives each thread one diversity score function that each call repoints. */
+    private static final class ReusingDiversityFunctions implements BuildScoreProvider {
+        private final BuildScoreProvider delegate;
+        private final ThreadLocal<Repointed> function = ThreadLocal.withInitial(Repointed::new);
+
+        ReusingDiversityFunctions(BuildScoreProvider delegate) {
+            this.delegate = delegate;
+        }
+
+        private final class Repointed implements ScoreFunction.ExactScoreFunction {
+            int node;
+
+            @Override
+            public float similarityTo(int other) {
+                return delegate.diversityScoreFunctionFor(node).similarityTo(other);
+            }
+        }
+
+        @Override
+        public ScoreFunction diversityScoreFunctionFor(int node1) {
+            var f = function.get();
+            f.node = node1;
+            return f;
+        }
+
+        @Override
+        public boolean isExact() {
+            return delegate.isExact();
+        }
+
+        @Override
+        public VectorFloat<?> approximateCentroid() {
+            return delegate.approximateCentroid();
+        }
+
+        @Override
+        public SearchScoreProvider searchProviderFor(VectorFloat<?> vector) {
+            return delegate.searchProviderFor(vector);
+        }
+
+        @Override
+        public SearchScoreProvider searchProviderFor(int node1) {
+            return delegate.searchProviderFor(node1);
+        }
+
+        @Override
+        public SearchScoreProvider diversityProviderFor(int node1) {
+            return delegate.diversityProviderFor(node1);
+        }
+
+        @Override
+        public void beginDiversityPrune() {
+            delegate.beginDiversityPrune();
+        }
+    }
+
     /** Whether a walk in layer 0 from {@code start} reaches any node of {@code targets}. */
     private static boolean reachesAny(OnHeapGraphIndex graph, int start, io.github.jbellis.jvector.util.FixedBitSet targets) {
         var seen = new java.util.BitSet();
