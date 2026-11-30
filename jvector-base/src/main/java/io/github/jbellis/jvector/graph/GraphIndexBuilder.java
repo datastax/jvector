@@ -95,6 +95,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     private final ForkJoinPool parallelExecutor;
 
     private final ExplicitThreadLocal<GraphSearcher> searchers;
+    /** Orphans whose repair searches run in parallel before their edges are added; small, so few miss each other. */
+    private static final int REPAIR_BATCH = 256;
 
     private final Random rng;
 
@@ -932,53 +934,103 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     }
 
     /**
-     * Tree-Safe Orphan Reconnect: makes every node in layer 0 reachable from the entry node, and findable.
+     * Tree-Safe Orphan Reconnect: makes every node reachable from the entry node in every layer, and findable.
      * <p>
      * One walk from the entry node marks the reachable nodes and records the edge each was first reached through
-     * (its parent). Each node left unmarked is reinserted: a search for its vector, which can only visit marked nodes,
-     * finds the neighborhood later searches for it will reach, and the diverse members of that neighborhood each get
-     * an edge to it, as an insertion's backlinks would. The walk then resumes from it, which marks its whole unreached
-     * group. A full node makes room by dropping its worst edge that is not a parent edge, so every marked node keeps
-     * its path from the entry node and no repair can strand another node: one pass suffices.
+     * (its parent). Each node left unmarked is reinserted: the marked nodes it already links to each get an edge to
+     * it, then a search for its vector, which can only visit marked nodes, finds the neighborhood later searches for it
+     * will reach, and the diverse members of that neighborhood each get an edge to it, as an insertion's backlinks
+     * would. The walk then resumes from it, which marks its whole unreached group. A full node makes room by dropping
+     * its worst edge that is not a parent edge, so every marked node keeps its path from the entry node and no repair
+     * can strand another node: one pass suffices.
      */
     private void reconnectOrphans() {
         int upper = graph.getIdUpperBound();
         var visited = new AtomicFixedBitSet(upper);
         var saturated = new FixedBitSet(upper); // nodes whose lists hold only tree edges, per layer
+        var linked = new FixedBitSet(upper); // nodes that took an edge so far in a batch
         int[] parent = new int[upper]; // reused per layer: read only for nodes claimed in the same layer
         var diversity = new VamanaDiversityProvider(scoreProvider, alpha);
         // top down, so each repair search descends through layers already repaired
         for (int level = graph.getMaxLevel(); level >= 0; level--) {
-            reconnectOrphans(level, visited, saturated, parent, diversity);
+            reconnectOrphans(level, visited, saturated, linked, parent, diversity);
             visited.clear();
             saturated.clear();
         }
     }
 
     /** Makes every node of {@code level} reachable from the entry node in that layer. */
-    private void reconnectOrphans(int level, AtomicFixedBitSet visited, FixedBitSet saturated, int[] parent,
-                                  VamanaDiversityProvider diversity) {
+    private void reconnectOrphans(int level, AtomicFixedBitSet visited, FixedBitSet saturated, FixedBitSet linked,
+                                  int[] parent, VamanaDiversityProvider diversity) {
         int entry = graph.entryNode().node;
         parent[entry] = -1; // the array may hold another node's id, a valid ordinal
         visited.set(entry);
         walk(level, entry, visited, parent);
 
-        int orphans = 0, reinserted = 0, unrepaired = 0;
+        int[] orphans = new int[16];
+        int count = 0;
         for (var nodes = graph.getNodes(level); nodes.hasNext(); ) {
             int node = nodes.nextInt();
-            if (visited.get(node)) {
-                continue; // reachable, or reached through an orphan reinserted earlier
-            }
-            orphans++;
-            if (reinsertTreeSafe(level, node, visited, saturated, parent, diversity)) {
-                reinserted++;
-                walk(level, node, visited, parent);
-            } else {
-                unrepaired++;
+            if (!visited.get(node)) {
+                if (count == orphans.length) {
+                    orphans = Arrays.copyOf(orphans, 2 * count);
+                }
+                orphans[count++] = node;
             }
         }
-        if (orphans > 0) {
-            logger.debug("Reinserted {} unreachable nodes in layer {} ({} left unreachable)", reinserted, level, unrepaired);
+
+        // The searches and diversity selections only read the graph, so each batch runs them in parallel against the
+        // nodes marked before it; the edges are then added one orphan at a time, as tree safety requires. A candidate
+        // stays marked and keeps its tree edges, and each edge is checked against the candidate's list when added.
+        // Only a node that took an edge in the batch can lead a search to nodes marked since, or lose an edge: an
+        // orphan whose results include one searches again, so nearby orphans find each other (and do not all bridge
+        // from the same nodes) as they would one at a time.
+        int reinserted = 0, unrepaired = 0, searchedAgain = 0;
+        var candidates = new NodeArray[REPAIR_BATCH];
+        var selected = new FixedBitSet[REPAIR_BATCH];
+        for (int start = 0; start < count; start += REPAIR_BATCH) {
+            int[] batch = orphans;
+            int from = start, n = Math.min(REPAIR_BATCH, count - start);
+            IntConsumer prepare = i -> {
+                int node = batch[from + i];
+                if (visited.get(node)) {
+                    candidates[i] = null; // reached through an orphan reinserted earlier
+                } else {
+                    candidates[i] = searchMarked(level, node, visited, saturated);
+                    selected[i] = selectDiverse(level, candidates[i], diversity);
+                }
+            };
+            if (n < 16) {
+                for (int i = 0; i < n; i++) {
+                    prepare.accept(i);
+                }
+            } else {
+                parallelExecutor.submit(() -> IntStream.range(0, n).parallel().forEach(prepare)).join();
+            }
+            linked.clear();
+            for (int i = 0; i < n; i++) {
+                int node = batch[from + i];
+                if (candidates[i] == null || visited.get(node)) {
+                    continue; // reached through an orphan reinserted earlier in this batch
+                }
+                var found = candidates[i];
+                var diverse = selected[i];
+                if (anyMember(found, linked)) {
+                    found = searchMarked(level, node, visited, saturated);
+                    diverse = selectDiverse(level, found, diversity);
+                    searchedAgain++;
+                }
+                if (reinsertTreeSafe(level, node, found, diverse, visited, saturated, linked, parent, diversity)) {
+                    reinserted++;
+                    walk(level, node, visited, parent);
+                } else {
+                    unrepaired++;
+                }
+            }
+        }
+        if (count > 0) {
+            logger.debug("Reinserted {} unreachable nodes in layer {} ({} searched again, {} left unreachable)",
+                         reinserted, level, searchedAgain, unrepaired);
         }
         if (unrepaired > 0) {
             logger.warn("{} nodes in layer {} are still unreachable from the entry node after reconnection", unrepaired, level);
@@ -1042,25 +1094,34 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     }
 
     /**
-     * Gives the unmarked {@code node} edges in {@code level} from the diverse members of the neighborhood a search
-     * for it finds, each added tree-safely, and makes the closest one its parent.
+     * Gives the unmarked {@code node} edges in {@code level}, each added tree-safely: first from the marked nodes it
+     * already links to, then from the diverse members ({@code selected}) of the neighborhood a search for it found
+     * ({@code candidates}). The first node that takes an edge becomes its parent.
      *
      * @return false if no edge could be added
      */
-    private boolean reinsertTreeSafe(int level, int node, AtomicFixedBitSet visited, FixedBitSet saturated, int[] parent,
+    private boolean reinsertTreeSafe(int level, int node, NodeArray candidates, FixedBitSet selected,
+                                     AtomicFixedBitSet visited, FixedBitSet saturated, FixedBitSet linked, int[] parent,
                                      VamanaDiversityProvider diversity) {
         // one diversity score function per orphan, shared by every eviction check
         var nodeSf = scoreProvider.diversityScoreFunctionFor(node);
-        var candidates = searchMarked(level, node, visited, saturated);
-        int first = linkCandidates(level, node, candidates, nodeSf, parent, diversity);
-        if (first < 0) {
-            // then any marked node the orphan already links to
-            for (var it = graph.getNeighborsIterator(level, node); first < 0 && it.hasNext(); ) {
-                int neighbor = it.nextInt();
-                if (visited.get(neighbor) && linkTreeSafe(level, neighbor, node, nodeSf.similarityTo(neighbor), nodeSf, parent, true)) {
+        // The orphan's own out-neighbors were found with the vector it was inserted with, so they suit it even when a
+        // search for its stored (possibly compressed) vector lands elsewhere. Until one takes an edge, each may evict.
+        int first = -1;
+        for (var it = graph.getNeighborsIterator(level, node); it.hasNext(); ) {
+            int neighbor = it.nextInt();
+            if (visited.get(neighbor) && linkTreeSafe(level, neighbor, node, nodeSf.similarityTo(neighbor), nodeSf, parent, first < 0)) {
+                linked.set(neighbor);
+                if (first < 0) {
                     first = neighbor;
                 }
             }
+        }
+        // The search's neighborhood gets its own forced link, so the orphan is also reachable from the region a search
+        // for it reaches, independent of its own neighbors.
+        int fromSearch = linkCandidates(level, node, candidates, selected, nodeSf, parent, linked);
+        if (first < 0) {
+            first = fromSearch;
         }
         // Until the orphan has a link, a candidate refuses only if its list holds nothing but tree edges, as hubs can
         // once many orphans hang from them (unnormalized DOT_PRODUCT makes the largest vectors everyone's nearest).
@@ -1071,7 +1132,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 saturated.set(candidates.getNode(i));
             }
             candidates = searchMarked(level, node, visited, saturated);
-            first = linkCandidates(level, node, candidates, nodeSf, parent, diversity);
+            first = linkCandidates(level, node, candidates, selectDiverse(level, candidates, diversity), nodeSf, parent, linked);
         }
         if (first < 0) {
             return false;
@@ -1081,28 +1142,47 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         return true;
     }
 
+    /** Whether any of {@code nodes} is in {@code set}. */
+    private static boolean anyMember(NodeArray nodes, FixedBitSet set) {
+        for (int i = 0; i < nodes.size(); i++) {
+            if (set.get(nodes.getNode(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The diverse members of {@code candidates}, as an insertion would select its neighbors. */
+    private FixedBitSet selectDiverse(int level, NodeArray candidates, VamanaDiversityProvider diversity) {
+        var selected = new FixedBitSet(Math.max(1, candidates.size()));
+        if (candidates.size() > 0) {
+            diversity.retainDiverse(candidates, graph.getDegree(level), 0, selected);
+        }
+        return selected;
+    }
+
     /**
-     * Links {@code node} tree-safely from the diverse candidates, then, if none took an edge, from any other one.
+     * Links {@code node} tree-safely from the {@code selected} candidates, then, if none took an edge, from any other
+     * one, adding each that takes an edge to {@code linked}. The first link may evict a non-tree edge whether or not
+     * the orphan already has one.
      *
      * @return the first candidate that took an edge, or -1
      */
-    private int linkCandidates(int level, int node, NodeArray candidates, ScoreFunction nodeSf, int[] parent,
-                               VamanaDiversityProvider diversity) {
-        if (candidates.size() == 0) {
-            return -1;
-        }
+    private int linkCandidates(int level, int node, NodeArray candidates, FixedBitSet selected, ScoreFunction nodeSf,
+                               int[] parent, FixedBitSet linked) {
         int first = -1;
-        var selected = new FixedBitSet(candidates.size());
-        diversity.retainDiverse(candidates, graph.getDegree(level), 0, selected);
         for (int i = 0; i < candidates.size(); i++) {
-            if (selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, first < 0)
-                    && first < 0) {
-                first = candidates.getNode(i);
+            if (selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, first < 0)) {
+                linked.set(candidates.getNode(i));
+                if (first < 0) {
+                    first = candidates.getNode(i);
+                }
             }
         }
         // no diverse candidate could take an edge (small or fragmented graphs): any other search result
         for (int i = 0; first < 0 && i < candidates.size(); i++) {
             if (!selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, true)) {
+                linked.set(candidates.getNode(i));
                 first = candidates.getNode(i);
             }
         }
