@@ -354,7 +354,7 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
     public void testPQNeighborUniquenessAcrossLayers() throws IOException {
         var ravv = MockVectorValues.fromValues(createRandomFloatVectors(2000, 32, getRandom()));
         var pq = ProductQuantization.compute(ravv, 8, 256, true);
-        var bsp = BuildScoreProvider.pqBuildScoreProvider(VectorSimilarityFunction.EUCLIDEAN, (PQVectors) pq.encodeAll(ravv));
+        var bsp = BuildScoreProvider.pqBuildScoreProvider(VectorSimilarityFunction.EUCLIDEAN, (PQVectors) pq.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool()));
         for (int degree : new int[] {8, 16, 32}) {
             try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), degree, 100, 1.2f, 1.2f, true)) {
                 for (int node = 0; node < ravv.size(); node++) {
@@ -611,16 +611,36 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         boolean previous = config.isReconnectOrphans();
         config.setReconnectOrphans(false);
         try {
-            assertEquals("left unreachable", 5, cutAndCleanup());
+            assertTrue("left unreachable", cutAndCleanup() >= 5);
         } finally {
             config.setReconnectOrphans(previous);
         }
     }
 
-    /** Builds a graph, cuts every in-edge to 5 nodes (node 0 among them), runs cleanup(), returns unreachable nodes. */
+    /** The same reconnection must work whatever scores the graph is built on: full precision, PQ or ASH. */
+    @Test
+    public void testCleanupReconnectsWithQuantizedBuildScores() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(1000, 32, new Random(7)));
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        var pq = io.github.jbellis.jvector.quantization.ProductQuantization.compute(ravv, 8, 256, false);
+        var ash = io.github.jbellis.jvector.quantization.AsymmetricHashing.initialize(
+                ravv, vsf, io.github.jbellis.jvector.quantization.AsymmetricHashing.ITQ, 104, 1, 2);
+        var providers = new java.util.LinkedHashMap<String, BuildScoreProvider>();
+        providers.put("full precision", BuildScoreProvider.randomAccessScoreProvider(ravv, vsf));
+        providers.put("PQ", BuildScoreProvider.pqBuildScoreProvider(vsf, pq.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
+        providers.put("ASH", BuildScoreProvider.ashBuildScoreProvider(ash.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
+        for (var e : providers.entrySet()) {
+            assertEquals("reconnected (" + e.getKey() + ")", 0, cutAndCleanup(ravv, e.getValue()));
+        }
+    }
+
     private static int cutAndCleanup() throws IOException {
         var ravv = MockVectorValues.fromValues(createRandomFloatVectors(500, 16, new Random(3)));
-        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        return cutAndCleanup(ravv, BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN));
+    }
+
+    /** Builds a graph, cuts every in-edge to 5 nodes (node 0 among them), runs cleanup(), returns unreachable nodes. */
+    private static int cutAndCleanup(RandomAccessVectorValues ravv, BuildScoreProvider bsp) throws IOException {
         try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, false)) {
             for (int node = ravv.size() - 1; node >= 0; node--) { // last id first, so the entry node is not 0
                 builder.addGraphNode(node, ravv.getVector(node));
@@ -639,7 +659,7 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
                     graph.layers[0].replaceDeletedNeighbors(node, cut, new NodeArray(0));
                 }
             }
-            assertEquals("unreachable before cleanup", 5, unreachable(graph));
+            assertTrue("cut nodes unreachable before cleanup", unreachable(graph) >= 5); // can strand more
             builder.cleanup();
             int left = unreachable(graph);
             if (left == 0) {
