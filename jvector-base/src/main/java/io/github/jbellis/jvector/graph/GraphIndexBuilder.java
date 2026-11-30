@@ -949,8 +949,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         var diversity = new VamanaDiversityProvider(scoreProvider, alpha);
         int orphans = 0, reinserted = 0, unrepaired = 0;
         for (int node = visited.nextClearBit(0); node < upper; node = visited.nextClearBit(node + 1)) {
-            if (visited.get(node) || !graph.contains(0, node)) {
-                continue; // reached through an orphan reinserted earlier, or not a live node
+            if (!graph.contains(0, node)) {
+                continue; // not a live node
             }
             orphans++;
             if (reinsertTreeSafe(node, visited, parent, diversity)) {
