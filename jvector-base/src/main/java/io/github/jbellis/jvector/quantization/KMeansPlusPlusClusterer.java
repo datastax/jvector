@@ -111,18 +111,20 @@ public class KMeansPlusPlusClusterer {
     }
 
     /**
-     * Unweighted k-means over {@code pointCount} points of the given dimension held only in blocks (see
-     * {@link #blocks}), with k-means++ seeding. Callers whose points are parts of other vectors, like PQ subspaces,
+     * K-means over {@code pointCount} points of the given dimension held only in blocks (see {@link #blocks}), with
+     * k-means++ seeding, unweighted or anisotropic as {@code anisotropicThreshold} says. Callers whose points are parts of other vectors, like PQ subspaces,
      * then need not copy each point into a vector of its own.
      */
-    static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, int k) {
+    static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, int k,
+                                            float anisotropicThreshold) {
         return new KMeansPlusPlusClusterer(blocks, pointCount, dimension,
-                                           chooseInitialCentroids(blocks, pointCount, dimension, k), UNWEIGHTED);
+                                           chooseInitialCentroids(blocks, pointCount, dimension, k), anisotropicThreshold);
     }
 
-    /** As {@link #ofBlocks(VectorFloat[], int, int, int)}, starting from the given centroids (which are copied). */
-    static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, VectorFloat<?> centroids) {
-        return new KMeansPlusPlusClusterer(blocks, pointCount, dimension, centroids, UNWEIGHTED);
+    /** As {@link #ofBlocks(VectorFloat[], int, int, int, float)}, starting from the given centroids (which are copied). */
+    static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, VectorFloat<?> centroids,
+                                            float anisotropicThreshold) {
+        return new KMeansPlusPlusClusterer(blocks, pointCount, dimension, centroids, anisotropicThreshold);
     }
 
     private KMeansPlusPlusClusterer(VectorFloat<?>[] blocks, int pointCount, int dimension, VectorFloat<?> centroids,

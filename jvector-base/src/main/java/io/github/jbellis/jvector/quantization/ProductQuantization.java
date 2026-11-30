@@ -208,10 +208,9 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         var vectors = extractTrainingVectors(ravv, parallelExecutor);
 
         Callable<VectorFloat<?>[]> callable = () -> IntStream.range(0, M).parallel().mapToObj(m -> {
-            var clusterer = anisotropicThreshold == UNWEIGHTED
-                    ? KMeansPlusPlusClusterer.ofBlocks(subvectorBlocks(vectors, m, subvectorSizesAndOffsets, globalCentroid), vectors.size(),
-                                                       subvectorSizesAndOffsets[m][0], codebooks[m])
-                    : new KMeansPlusPlusClusterer(extractSubvectors(vectors, m, subvectorSizesAndOffsets, globalCentroid), codebooks[m], anisotropicThreshold);
+            var clusterer = KMeansPlusPlusClusterer.ofBlocks(subvectorBlocks(vectors, m, subvectorSizesAndOffsets, globalCentroid),
+                                                             vectors.size(), subvectorSizesAndOffsets[m][0], codebooks[m],
+                                                             anisotropicThreshold);
             return clusterer.cluster(anisotropicThreshold == UNWEIGHTED ? lloydsRounds : 0,
                                      anisotropicThreshold == UNWEIGHTED ? 0 : lloydsRounds);
         }).toArray(VectorFloat<?>[]::new);
@@ -763,10 +762,9 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     static VectorFloat<?>[] createCodebooks(List<VectorFloat<?>> vectors, int[][] subvectorSizeAndOffset, int clusters, float anisotropicThreshold, ForkJoinPool simdExecutor, VectorFloat<?> globalCentroid) {
         int M = subvectorSizeAndOffset.length;
         Callable<VectorFloat<?>[]> callable = () -> IntStream.range(0, M).parallel().mapToObj(m -> {
-            var clusterer = anisotropicThreshold == UNWEIGHTED
-                    ? KMeansPlusPlusClusterer.ofBlocks(subvectorBlocks(vectors, m, subvectorSizeAndOffset, globalCentroid), vectors.size(),
-                                                       subvectorSizeAndOffset[m][0], clusters)
-                    : new KMeansPlusPlusClusterer(extractSubvectors(vectors, m, subvectorSizeAndOffset, globalCentroid), clusters, anisotropicThreshold);
+            var clusterer = KMeansPlusPlusClusterer.ofBlocks(subvectorBlocks(vectors, m, subvectorSizeAndOffset, globalCentroid),
+                                                             vectors.size(), subvectorSizeAndOffset[m][0], clusters,
+                                                             anisotropicThreshold);
             return clusterer.cluster(K_MEANS_ITERATIONS, anisotropicThreshold == UNWEIGHTED ? 0 : K_MEANS_ITERATIONS);
         }).toArray(VectorFloat<?>[]::new);
         return simdExecutor.submit(callable).join();
@@ -774,7 +772,7 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
 
     /**
      * Subspace m of the vectors in k-means blocks, less the global centroid's coordinates when it is non-null, without a
-     * vector per subvector (unweighted clustering needs none).
+     * vector per subvector.
      */
     private static VectorFloat<?>[] subvectorBlocks(List<VectorFloat<?>> vectors, int m, int[][] subvectorSizeAndOffset,
                                                     VectorFloat<?> globalCentroid) {
@@ -782,23 +780,6 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
                                               globalCentroid);
     }
 
-    /**
-     * Extract VectorFloat subvectors corresponding to the m'th subspace.
-     * This is NOT done in parallel (since the callers are themselves running in parallel).
-     */
-    private static VectorFloat<?>[] extractSubvectors(List<VectorFloat<?>> vectors, int m, int[][] subvectorSizeAndOffset, VectorFloat<?> globalCentroid) {
-        // Center the subvector rather than the whole vector, so that a centered copy of the training set is never
-        // materialized. The input vectors may be the caller's own objects, so they must not be modified either.
-        // VectorUtil.sub copies the slice and subtracts the centroid slice in a single pass, which is cheaper than
-        // copying the slice and then subtracting the centroid from it in a second pass.
-        int subvectorSize = subvectorSizeAndOffset[m][0];
-        int subvectorOffset = subvectorSizeAndOffset[m][1];
-        return vectors.stream()
-                .map(vector -> globalCentroid == null
-                        ? getSubVector(vector, m, subvectorSizeAndOffset)
-                        : VectorUtil.sub(vector, subvectorOffset, globalCentroid, subvectorOffset, subvectorSize))
-                .toArray(VectorFloat<?>[]::new);
-    }
 
     int closestCentroidIndex(VectorFloat<?> subvector, int m, VectorFloat<?> codebook) {
         int index = 0;
