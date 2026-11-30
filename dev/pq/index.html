@@ -1765,7 +1765,9 @@ see <a href="../compaction/">Compaction</a>.</p>
 <ul>
 <li><strong>Construction:</strong> <code>BuildScoreProvider.pqBuildScoreProvider(similarity, codes)</code> scores codes
   instead of full vectors; see <a href="../graph-construction/">Graph construction</a>. Diversity scoring
-  compares code pairs straight from the codebooks, in one pass per comparison.</li>
+  decodes each vector once per prune and compares the decoded vectors, when every subspace has
+  the same width (or pads to one) of 3 to 8 or 12 floats; otherwise it compares code pairs
+  straight from the codebooks.</li>
 <li><strong>Search with codes in memory:</strong> <code>codes.precomputedScoreFunctionFor(query, similarity)</code> gives
   the traversal scores; rerank with full or NVQ vectors from the index.
   <a href="../tutorials/3-larger-than-memory-tutorial/">Tutorial 3</a> walks through the whole flow.</li>
