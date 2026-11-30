@@ -123,7 +123,8 @@ public interface BuildScoreProvider {
 
     /**
      * Called on the pruning thread at the start of each diversity prune, before its {@link #diversityScoreFunctionFor}
-     * calls. Providers that keep per-prune state reset it here, and a provider that wraps another must pass it on.
+     * calls. Providers that keep per-prune state reset it here, and a provider that wraps another must pass it on: a
+     * wrapper that doesn't can make PQ diversity scoring reuse vectors decoded before a node's codes changed.
      */
     default void beginDiversityPrune() {
     }
