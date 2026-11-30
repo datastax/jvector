@@ -946,13 +946,14 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         visited.set(entry);
         walk(entry, visited, parent);
 
+        var diversity = new VamanaDiversityProvider(scoreProvider, alpha);
         int orphans = 0, reinserted = 0, unrepaired = 0;
-        for (int node = 0; node < upper; node++) {
+        for (int node = visited.nextClearBit(0); node < upper; node = visited.nextClearBit(node + 1)) {
             if (visited.get(node) || !graph.contains(0, node)) {
-                continue; // reachable, or reached through an orphan reinserted earlier
+                continue; // reached through an orphan reinserted earlier, or not a live node
             }
             orphans++;
-            if (reinsertTreeSafe(node, visited, parent)) {
+            if (reinsertTreeSafe(node, visited, parent, diversity)) {
                 reinserted++;
                 walk(node, visited, parent);
             } else {
@@ -972,6 +973,23 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         int[] frontier = {start};
         while (frontier.length > 0) {
             int[] current = frontier;
+            if (current.length < 256) {
+                // small frontiers (most resumed walks) are cheaper walked here than handed to the pool
+                int[] next = new int[current.length * graph.getDegree(0)];
+                int count = 0;
+                for (int node : current) {
+                    for (var it = graph.getNeighborsIterator(0, node); it.hasNext(); ) {
+                        int neighbor = it.nextInt();
+                        if (!visited.get(neighbor)) {
+                            visited.set(neighbor);
+                            parent[neighbor] = node;
+                            next[count++] = neighbor;
+                        }
+                    }
+                }
+                frontier = Arrays.copyOf(next, count);
+                continue;
+            }
             frontier = parallelExecutor.submit(() -> Arrays.stream(current).parallel().flatMap(node -> {
                 int[] found = null;
                 int count = 0;
@@ -994,7 +1012,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      *
      * @return false if no edge could be added
      */
-    private boolean reinsertTreeSafe(int node, AtomicFixedBitSet visited, int[] parent) {
+    private boolean reinsertTreeSafe(int node, AtomicFixedBitSet visited, int[] parent, VamanaDiversityProvider diversity) {
         NodeArray candidates;
         try (var gs = searchers.get()) {
             gs.setView(graph.getView());
@@ -1004,34 +1022,35 @@ public class GraphIndexBuilder implements Closeable, Accountable {
             var result = gs.search(ssp, beamWidth, beamWidth, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, marked);
             candidates = new NodeArray(result.getNodes().length);
             for (var ns : result.getNodes()) {
-                candidates.insertSorted(ns.node, ns.score);
+                candidates.addInOrder(ns.node, ns.score); // results come best first
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        int maxDegree = graph.getDegree(0);
-        var selected = new FixedBitSet(Math.max(1, candidates.size()));
-        if (candidates.size() > 0) {
-            new VamanaDiversityProvider(scoreProvider, alpha).retainDiverse(candidates, maxDegree, 0, selected);
-        }
+        // one diversity score function per orphan, shared by every eviction check
+        var nodeSf = scoreProvider.diversityScoreFunctionFor(node);
         int first = -1;
-        for (int i = 0; i < candidates.size(); i++) {
-            if (selected.get(i) && linkTreeSafe(candidates.getNode(i), node, candidates.getScore(i), parent, first < 0) && first < 0) {
-                first = candidates.getNode(i);
+        if (candidates.size() > 0) {
+            var selected = new FixedBitSet(candidates.size());
+            diversity.retainDiverse(candidates, graph.getDegree(0), 0, selected);
+            for (int i = 0; i < candidates.size(); i++) {
+                if (selected.get(i) && linkTreeSafe(candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, first < 0)
+                        && first < 0) {
+                    first = candidates.getNode(i);
+                }
             }
-        }
-        // no diverse candidate could take an edge (small or fragmented graphs): any search result, then any marked
-        // node the orphan already links to
-        for (int i = 0; first < 0 && i < candidates.size(); i++) {
-            if (!selected.get(i) && linkTreeSafe(candidates.getNode(i), node, candidates.getScore(i), parent, true)) {
-                first = candidates.getNode(i);
+            // no diverse candidate could take an edge (small or fragmented graphs): any other search result
+            for (int i = 0; first < 0 && i < candidates.size(); i++) {
+                if (!selected.get(i) && linkTreeSafe(candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, true)) {
+                    first = candidates.getNode(i);
+                }
             }
         }
         if (first < 0) {
-            var sf = scoreProvider.searchProviderFor(node).scoreFunction();
+            // then any marked node the orphan already links to
             for (var it = graph.getNeighborsIterator(0, node); first < 0 && it.hasNext(); ) {
                 int neighbor = it.nextInt();
-                if (visited.get(neighbor) && linkTreeSafe(neighbor, node, sf.similarityTo(neighbor), parent, true)) {
+                if (visited.get(neighbor) && linkTreeSafe(neighbor, node, nodeSf.similarityTo(neighbor), nodeSf, parent, true)) {
                     first = neighbor;
                 }
             }
@@ -1045,28 +1064,34 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     }
 
     /**
-     * Adds the edge {@code from -> node} into a free slot, else in place of {@code from}'s worst edge to a node it is
-     * not the parent of. Every neighbor of a marked node is marked, so its parent entry is set.
+     * Adds {@code from -> node} without removing a walk-tree edge: into a free slot, else in place of the farthest
+     * non-tree neighbor that {@code node} makes redundant under the alpha rule, as diversity pruning would. Only when
+     * {@code mustLink} (the node has no link yet) does it fall back to the farthest non-tree neighbor.
      */
-    private boolean linkTreeSafe(int from, int node, float score, int[] parent, boolean mustLink) {
+    private boolean linkTreeSafe(int from, int node, float score, ScoreFunction nodeSf, int[] parent, boolean mustLink) {
         var it = graph.getNeighborsIterator(0, from);
         if (it.size() < graph.getDegree(0)) {
             return graph.replaceEdge(0, from, -1, node, score);
         }
-        // evict the farthest non-tree neighbor that the orphan makes redundant under the alpha rule (as diversity
-        // pruning would); only when the orphan has no link yet, fall back to the farthest non-tree neighbor
+        // compare in one score space: the diversity scores from "from", as pruning does
         var fromSf = scoreProvider.diversityScoreFunctionFor(from);
-        var nodeSf = scoreProvider.diversityScoreFunctionFor(node);
+        float toNode = fromSf.similarityTo(node);
         int evict = -1, fallback = -1;
+        float evictScore = Float.POSITIVE_INFINITY, fallbackScore = Float.POSITIVE_INFINITY;
         while (it.hasNext()) {
             int neighbor = it.nextInt();
             if (parent[neighbor] == from) {
                 continue;
             }
-            fallback = neighbor;
             float s = fromSf.similarityTo(neighbor);
-            if (s < score && nodeSf.similarityTo(neighbor) > s * alpha) {
+            if (s < fallbackScore) {
+                fallback = neighbor;
+                fallbackScore = s;
+            }
+            if (s < toNode && s < evictScore
+                    && nodeSf.similarityTo(neighbor) > VamanaDiversityProvider.diversityThreshold(s, alpha)) {
                 evict = neighbor;
+                evictScore = s;
             }
         }
         if (evict < 0 && mustLink) {

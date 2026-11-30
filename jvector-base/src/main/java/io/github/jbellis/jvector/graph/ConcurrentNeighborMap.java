@@ -81,6 +81,9 @@ public class ConcurrentNeighborMap {
     boolean replaceEdge(int fromId, int evictId, int toId, float score) {
         while (true) {
             var old = neighbors.get(fromId);
+            if (old == null) {
+                return false;
+            }
             var next = old.replaceEdge(evictId, toId, score, this);
             if (next == null) {
                 return false;
@@ -293,15 +296,12 @@ public class ConcurrentNeighborMap {
             if (node == nodeId || contains(node)) {
                 return null;
             }
-            var next = copy(Math.max(size() + 1, map.maxDegree));
-            int firstChanged;
+            int idx = -1;
             if (evict < 0) {
                 if (size() >= map.maxDegree) {
                     return null;
                 }
-                firstChanged = size();
             } else {
-                int idx = -1;
                 for (int i = 0; i < size(); i++) {
                     if (getNode(i) == evict) {
                         idx = i;
@@ -311,6 +311,13 @@ public class ConcurrentNeighborMap {
                 if (idx < 0) {
                     return null;
                 }
+            }
+            // the list never grows past its current size when swapping, or past maxDegree when filling a slot
+            var next = copy(Math.max(size(), map.maxDegree));
+            int firstChanged;
+            if (idx < 0) {
+                firstChanged = size();
+            } else {
                 next.removeIndex(idx);
                 firstChanged = idx;
             }

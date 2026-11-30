@@ -218,4 +218,27 @@ public class TestNeighbors extends RandomizedTest {
       }
     }
   }
+
+  @Test
+  public void testReplaceEdge() {
+    var cnm = new ConcurrentNeighborMap(null, 3, 3); // replaceEdge never prunes, so no diversity provider
+    cnm.addNode(0);
+    for (int n = 1; n <= 4; n++) cnm.addNode(n);
+    assertTrue(cnm.replaceEdge(0, -1, 1, 0.9f)); // free slot
+    assertTrue(cnm.replaceEdge(0, -1, 2, 0.5f));
+    assertTrue(cnm.replaceEdge(0, -1, 3, 0.7f));
+    assertEquals(3, cnm.get(0).size());
+    validateSortedByScore(cnm.get(0));
+    assertTrue("full, no evict", !cnm.replaceEdge(0, -1, 4, 0.8f));
+    assertTrue("evict not a neighbor", !cnm.replaceEdge(0, 4, 4, 0.8f));
+    assertTrue("self edge", !cnm.replaceEdge(0, 2, 0, 1.0f));
+    assertTrue("already present", !cnm.replaceEdge(0, 2, 1, 0.9f));
+    assertTrue("missing source", !cnm.replaceEdge(9, -1, 1, 0.9f));
+    assertTrue(cnm.replaceEdge(0, 2, 4, 0.8f)); // swap
+    var after = cnm.get(0);
+    assertEquals(3, after.size());
+    validateSortedByScore(after);
+    assertTrue(after.contains(4) && !after.contains(2));
+    assertTrue("no room beyond the degree cap", after.getArrayLength() <= 3);
+  }
 }

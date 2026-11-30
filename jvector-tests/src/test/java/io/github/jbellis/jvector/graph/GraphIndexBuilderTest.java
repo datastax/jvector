@@ -595,6 +595,89 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         }
     }
 
+    /**
+     * Cuts every in-edge from outside to a small set of nodes (node 0 among them, which is not the entry node), so
+     * the set is certainly unreachable before cleanup(), then checks cleanup() reconnects all of it.
+     */
+    @Test
+    public void testCleanupReconnectsNodesWithNoInEdges() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(500, 16, new Random(3)));
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, false)) {
+            for (int node = ravv.size() - 1; node >= 0; node--) { // last id first, so the entry node is not 0
+                builder.addGraphNode(node, ravv.getVector(node));
+            }
+            var graph = (OnHeapGraphIndex) builder.getGraph();
+            int entry = graph.entryNode().node;
+            var cut = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            for (int node = 0; cut.cardinality() < 5; node++) {
+                if (node != entry) {
+                    cut.set(node);
+                }
+            }
+            assertTrue("node 0 is cut", cut.get(0));
+            for (int node = 0; node < ravv.size(); node++) {
+                if (!cut.get(node)) {
+                    graph.layers[0].replaceDeletedNeighbors(node, cut, new NodeArray(0));
+                }
+            }
+            assertEquals("unreachable before cleanup", 5, unreachable(graph));
+            builder.cleanup();
+            assertReachableWithinDegree(graph, "cut nodes");
+        }
+    }
+
+    /** Deleting nodes and running cleanup() again, round after round, must keep every live node reachable. */
+    @Test
+    public void testCleanupKeepsNodesReachableThroughDeletes() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(800, 16, new Random(4)));
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        var random = new Random(5);
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 6, 20, 1.2f, 1.2f, false)) {
+            builder.build(ravv);
+            for (int round = 0; round < 3; round++) {
+                for (int node = 0; node < ravv.size(); node++) {
+                    if (builder.getGraph().containsNode(node) && random.nextInt(5) == 0) {
+                        builder.markNodeDeleted(node);
+                    }
+                }
+                builder.cleanup();
+                assertReachableWithinDegree(builder.getGraph(), "after delete round " + round);
+            }
+        }
+    }
+
+    /** A one-node graph has nothing to reconnect. */
+    @Test
+    public void testCleanupSingleNode() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(1, 8, new Random(6)));
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 16, 1.2f, 1.2f, false)) {
+            builder.addGraphNode(0, ravv.getVector(0));
+            builder.cleanup();
+            assertReachableWithinDegree(builder.getGraph(), "one node");
+        }
+    }
+
+    private static int unreachable(ImmutableGraphIndex graph) throws IOException {
+        try (var view = graph.getView()) {
+            var seen = new java.util.BitSet(view.getIdUpperBound());
+            var stack = new java.util.ArrayDeque<Integer>();
+            seen.set(view.entryNode().node);
+            stack.push(view.entryNode().node);
+            while (!stack.isEmpty()) {
+                for (var it = view.getNeighborsIterator(0, stack.pop()); it.hasNext(); ) {
+                    int neighbor = it.nextInt();
+                    if (!seen.get(neighbor)) {
+                        seen.set(neighbor);
+                        stack.push(neighbor);
+                    }
+                }
+            }
+            return graph.size(0) - seen.cardinality();
+        }
+    }
+
     private static void assertReachableWithinDegree(ImmutableGraphIndex graph, String what) throws IOException {
         try (var view = graph.getView()) {
             var seen = new java.util.BitSet(view.getIdUpperBound());
