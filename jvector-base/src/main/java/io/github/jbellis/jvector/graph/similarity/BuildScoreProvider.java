@@ -38,6 +38,14 @@ import java.util.function.Supplier;
  * Encapsulates comparing node distances for GraphIndexBuilder.
  */
 public interface BuildScoreProvider {
+    /**
+     * Drops caches kept only to speed up building, such as PQ centroid-pair tables. The builder calls this when a
+     * build phase ends ({@link io.github.jbellis.jvector.graph.GraphIndexBuilder#cleanup()} and close); later scoring
+     * recreates what it needs.
+     */
+    default void releaseBuildCaches() {
+    }
+
     VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
 
     /**
@@ -221,6 +229,11 @@ public interface BuildScoreProvider {
                 // like searchProviderFor, this skips reranking; diversity scores code pairs straight
                 // from the PQ codebooks
                 return pqv.diversityFunctionFor(node1, vsf);
+            }
+
+            @Override
+            public void releaseBuildCaches() {
+                pqv.releaseBuildCaches();
             }
 
             @Override
