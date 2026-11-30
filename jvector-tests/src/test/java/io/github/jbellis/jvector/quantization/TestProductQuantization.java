@@ -167,6 +167,49 @@ public class TestProductQuantization extends RandomizedTest {
     }
 
     @Test
+    // k-means blocks built with a center must hold exactly the values of the same blocks built from vectors centered
+    // beforehand, for subspaces of unequal width and for a point count that leaves a partial last block.
+    public void testCenteredBlocksMatchPreCenteredVectors() {
+        int dimension = 23;
+        int count = 3000;
+        var vectors = createRandomVectors(count, dimension);
+        var center = randomVector(getRandom(), dimension);
+        int[][] subvectorSizesAndOffsets = getSubvectorSizesAndOffsets(dimension, 6);
+        for (int[] sizeAndOffset : subvectorSizesAndOffsets) {
+            var centered = KMeansPlusPlusClusterer.blocks(vectors::get, count, sizeAndOffset[1], sizeAndOffset[0], center);
+            var expected = KMeansPlusPlusClusterer.blocks(i -> VectorUtil.sub(vectors.get(i), center), count,
+                                                          sizeAndOffset[1], sizeAndOffset[0], null);
+            assertEquals(expected.length, centered.length);
+            for (int b = 0; b < expected.length; b++) {
+                assertEquals("block " + b + " of subspace at " + sizeAndOffset[1], expected[b], centered[b]);
+            }
+        }
+    }
+
+    @Test
+    // Centered anisotropic training must not modify the caller's vectors, and must keep the threshold and the centroid
+    // through refine.
+    public void testCenteredAnisotropicTrainingLeavesVectorsUntouched() {
+        int dimension = 16;
+        var vectors = createRandomVectors(2000, dimension);
+        vectors.forEach(VectorUtil::l2normalize);
+        List<VectorFloat<?>> before = vectors.stream().<VectorFloat<?>>map(VectorFloat::copy).collect(Collectors.toList());
+        var ravv = new ListRandomAccessVectorValues(vectors, dimension);
+        float threshold = 0.2f;
+
+        var pq = ProductQuantization.compute(ravv, 4, 32, true, threshold);
+        var refined = pq.refine(ravv);
+
+        for (var quantization : List.of(pq, refined)) {
+            assertEquals(threshold, quantization.getAnisotropicThreshold(), 0f);
+            assertEquals(pq.getGlobalCentroid(), quantization.getGlobalCentroid());
+        }
+        for (int i = 0; i < vectors.size(); i++) {
+            assertEquals("training modified vector " + i, before.get(i), vectors.get(i));
+        }
+    }
+
+    @Test
     public void testRefineKeepsAnisotropicThreshold() {
         int dim = 16;
         var vectors = createRandomVectors(2000, dim);

@@ -112,8 +112,8 @@ public class KMeansPlusPlusClusterer {
 
     /**
      * K-means over {@code pointCount} points of the given dimension held only in blocks (see {@link #blocks}), with
-     * k-means++ seeding, unweighted or anisotropic as {@code anisotropicThreshold} says. Callers whose points are parts of other vectors, like PQ subspaces,
-     * then need not copy each point into a vector of its own.
+     * k-means++ seeding, unweighted or anisotropic as {@code anisotropicThreshold} says. Callers whose points are parts
+     * of other vectors, like PQ subspaces, then need not copy each point into a vector of its own.
      */
     static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, int k,
                                             float anisotropicThreshold) {
@@ -328,11 +328,18 @@ public class KMeansPlusPlusClusterer {
      */
     static VectorFloat<?>[] blocks(IntFunction<VectorFloat<?>> point, int pointCount, int offset, int dimension,
                                    VectorFloat<?> center) {
+        float[] centerSlice = null;
+        if (center != null) {
+            centerSlice = new float[dimension];
+            for (int j = 0; j < dimension; j++) {
+                centerSlice[j] = center.get(offset + j);
+            }
+        }
         var blocks = new VectorFloat<?>[(pointCount + BLOCK - 1) / BLOCK];
         for (int b = 0; b < blocks.length; b++) {
             int from = b * BLOCK, count = Math.min(BLOCK, pointCount - from);
             var block = vectorTypeSupport.createFloatVector(count * dimension);
-            fillBlock(point, from, count, offset, dimension, center, block);
+            fillBlock(point, from, count, offset, dimension, centerSlice, block);
             blocks[b] = block;
         }
         return blocks;
@@ -341,19 +348,28 @@ public class KMeansPlusPlusClusterer {
     /**
      * Copies one block for {@link #blocks}. A method of its own, called once per block, so the JIT compiles it from
      * whole calls; as a loop inside blocks, it was compiled on stack mid-call with the block loop's exit unseen, and
-     * every thread deoptimized when it left that loop.
+     * every thread deoptimized when it left that loop. A non-null centerSlice is subtracted from each point; the
+     * centered and plain copies are separate loops so neither tests for a center per value.
      */
     private static void fillBlock(IntFunction<VectorFloat<?>> point, int from, int count, int offset, int dimension,
-                                  VectorFloat<?> center, VectorFloat<?> block) {
-        for (int i = 0; i < count; i++) {
-            var vector = point.apply(from + i);
-            for (int j = 0; j < dimension; j++) {
-                float x = vector.get(offset + j);
-                if (center != null) {
-                    x -= center.get(offset + j);
+                                  float[] centerSlice, VectorFloat<?> block) {
+        if (centerSlice == null) {
+            for (int i = 0; i < count; i++) {
+                var vector = point.apply(from + i);
+                for (int j = 0; j < dimension; j++) {
+                    float x = vector.get(offset + j);
+                    assert Float.isFinite(x) : "point " + (from + i) + " contains non-finite value";
+                    block.set(j * count + i, x);
                 }
-                assert Float.isFinite(x) : "point " + (from + i) + " contains non-finite value";
-                block.set(j * count + i, x);
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                var vector = point.apply(from + i);
+                for (int j = 0; j < dimension; j++) {
+                    float x = vector.get(offset + j) - centerSlice[j];
+                    assert Float.isFinite(x) : "point " + (from + i) + " contains non-finite value";
+                    block.set(j * count + i, x);
+                }
             }
         }
     }
