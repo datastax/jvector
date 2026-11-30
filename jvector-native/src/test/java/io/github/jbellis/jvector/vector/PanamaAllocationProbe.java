@@ -63,6 +63,8 @@ public final class PanamaAllocationProbe {
         for (String vsf : new String[]{"dot", "euclidean", "cosine"}) {
             for (int size : PQ_SUBSPACE_SIZES) names.add("pq-" + vsf + "-" + size);
             for (int size : PQ_SUBSPACE_SIZES) names.add("pqpair-" + vsf + "-" + size);
+            // Widths that score diversity from decoded rows (4 and 8 are above).
+            for (int size : new int[]{6, 12}) names.add("pqpair-" + vsf + "-" + size);
         }
         for (String f : new String[]{"dot", "euclidean", "cosine"}) {
             for (int dim : EXACT_DIMS) names.add("exact-" + f + "-" + dim);
@@ -126,7 +128,8 @@ public final class PanamaAllocationProbe {
     private static final Op OP = CASE.op;
 
     public static void main(String[] args) {
-        if (IMPL.getClass() != PanamaVectorUtilSupport.class) {
+        // The Panama provider uses the JDK 22 support when this module is present.
+        if (IMPL.getClass() != PanamaVectorUtilSupport.class && IMPL.getClass() != Panama22VectorUtilSupport.class) {
             throw new IllegalStateException("Panama provider required, got " + IMPL.getClass().getName());
         }
         var threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();

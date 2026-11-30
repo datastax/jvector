@@ -502,6 +502,66 @@ public interface VectorUtilSupport {
   }
 
   /**
+   * Whether {@link #pqDecode} and {@link #pqDecodeAndCompare} handle PQ codebooks whose subspaces are all
+   * {@code width} floats, laid out back to back: subspace m's centroid c starts at
+   * {@code clusterCount * width * m + width * c}.
+   */
+  default boolean pqDecodeSupported(int width) {
+    return false;
+  }
+
+  /**
+   * Scratch for {@link #pqDecode}: room for {@code floats} floats, in whatever form this provider decodes into
+   * fastest (the native provider uses aligned off-heap memory). Requires {@link #pqDecodeSupported}.
+   */
+  default Object pqDecodeScratch(int floats) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
+  /**
+   * Writes the vector a PQ code encodes (relative to the model's global centroid, if any) into {@code scratch} from
+   * float {@code offset}, and returns its squared norm. The codebooks are laid out as {@link #pqDecodeSupported}
+   * describes.
+   */
+  default float pqDecode(VectorFloat<?> codebooks, int clusterCount, int width, int subspaces,
+                         ByteSequence<?> code, int codeOffset, Object scratch, int offset) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
+  /**
+   * As {@link #pqDecode}, also comparing the decoded vector with the one already in {@code scratch} at
+   * {@code otherOffset}. Returns their dot product; {@code result[0]} receives the decoded vector's squared norm and
+   * {@code result[1]} the squared distance between the two. One pass serves every similarity: it is bound by the
+   * codebook reads, so the extra arithmetic costs little.
+   */
+  default float pqDecodeAndCompare(VectorFloat<?> codebooks, int clusterCount, int width, int subspaces,
+                                   ByteSequence<?> code, int codeOffset, Object scratch, int offset,
+                                   int otherOffset, float[] result) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
+  /**
+   * The dot product of two decoded vectors in {@link #pqDecodeScratch} scratch; {@code length} is a multiple of 64
+   * floats (rows are padded with zeros to one).
+   */
+  default float pqScratchDot(Object scratch, int offset1, int offset2, int length) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
+  /** Sets {@code length} floats of {@link #pqDecodeScratch} scratch, from {@code offset}, to zero. */
+  default void pqScratchClear(Object scratch, int offset, int length) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
+  /**
+   * The squared distance between two decoded vectors in {@link #pqDecodeScratch} scratch; {@code length} is a
+   * multiple of 64 floats (rows are padded with zeros to one).
+   */
+  default float pqScratchSquareDistance(Object scratch, int offset1, int offset2, int length) {
+    throw new UnsupportedOperationException("PQ decoding is not supported by " + getClass().getSimpleName());
+  }
+
+  /**
    * Scores the vectors two PQ codes encode against each other, reading centroids straight from codebooks
    * laid out back to back (subspace m's centroids start at {@code clusterCount * subspaceOffsets[m]}).
    * Returns the dot product when {@code dot} is true, else the squared distance. {@code dimBase[j]} is
