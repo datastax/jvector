@@ -390,6 +390,40 @@ public interface VectorUtilSupport {
     return false;
   }
 
+  /**
+   * Optionally writes, for each of {@code count} points stored one dimension per row in {@code block}
+   * (coordinate j of point i at {@code j * count + i}), the index of its closest contiguous centroid by squared L2
+   * distance into {@code nearest[i]}. Equal distances keep the first centroid. Implementations validate the regions.
+   * Returns false without writing when unsupported.
+   */
+  default boolean tryClosestCentroids(VectorFloat<?> block, int count, int dimension,
+                                      VectorFloat<?> centroids, int centroidCount, int[] nearest) {
+    return false;
+  }
+
+  /**
+   * As {@link #tryClosestCentroids}, by the anisotropic loss of unit-length points: for point x and centroid c,
+   * {@code pcm * p * p + (|c|^2 - 2 c.x + |x|^2 - p * p)} with {@code p = c.x - |x|^2}. {@code pointNormsSquared[i]}
+   * holds |x|^2 for point i and {@code centroidNormsSquared[c]} holds |c|^2. Returns false without writing when
+   * unsupported.
+   */
+  default boolean tryClosestCentroidsAnisotropic(VectorFloat<?> block, int count, int dimension, VectorFloat<?> pointNormsSquared,
+                                                 VectorFloat<?> centroids, VectorFloat<?> centroidNormsSquared,
+                                                 int centroidCount, float parallelCostMultiplier, int[] nearest) {
+    return false;
+  }
+
+  /**
+   * Optionally lowers {@code minima[minimaOffset + i]} to the squared L2 distance from point i of {@code block}
+   * (stored as for {@link #tryClosestCentroids}) to the centroid at {@code centroidOffset}, for the k-means++
+   * seeding, and returns the sum of those {@code count} minima. Implementations validate the regions.
+   * Returns a negative value without writing when unsupported.
+   */
+  default float tryUpdateMinima(VectorFloat<?> block, int count, int dimension,
+                                VectorFloat<?> centroids, int centroidOffset, VectorFloat<?> minima, int minimaOffset) {
+    return -1;
+  }
+
   /** returns the sum of the given vectors. */
   VectorFloat<?> sum(List<VectorFloat<?>> vectors);
 
@@ -450,6 +484,22 @@ public interface VectorUtilSupport {
    * @return the sum of the points
    */
   float assembleAndSum(VectorFloat<?> data, int baseIndex, ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength);
+
+  /**
+   * The centroid slot width, in floats, for the codebook layout {@link #pqCodePairSimilarity} reads, given the
+   * narrowest and widest subspace; 0 keeps each subspace's own width. A nonzero stride is at least {@code maxWidth}.
+   */
+  default int pqCodePairStride(int minWidth, int maxWidth) {
+    return 0;
+  }
+
+  /**
+   * Whether a centroid-pair table ({@link #assembleAndSumPQ}) scores PQ code pairs faster than
+   * {@link #pqCodePairSimilarity} when the narrowest subspace is {@code minWidth} floats.
+   */
+  default boolean pqCodePairUsesTable(int minWidth) {
+    return false;
+  }
 
   /**
    * Scores the vectors two PQ codes encode against each other, reading centroids straight from codebooks
@@ -533,6 +583,44 @@ public interface VectorUtilSupport {
   int hammingDistance(long[] v1, long[] v2);
 
   void calculatePartialSums(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> query, int offset, VectorSimilarityFunction vsf, VectorFloat<?> partialSums);
+
+  /**
+   * Whether {@link #calculatePartialSumsTransposed} builds query tables faster than calling
+   * {@link #calculatePartialSums} once per subspace.
+   */
+  default boolean supportsTransposedPartialSums() {
+    return false;
+  }
+
+  /**
+   * The whole query table from transposed codebooks: for subspace {@code m}, with {@code subspaceSizes[m]} dimensions
+   * starting at {@code subspaceOffsets[m]}, and centroid {@code c}, {@code partialSums[m * clusterCount + c]} is the
+   * dot product (DOT_PRODUCT) or squared distance (EUCLIDEAN) of the centroid and the query's slice. In
+   * {@code transposed}, subspace {@code m} starts at {@code clusterCount * subspaceOffsets[m]}, and dimension
+   * {@code t} of its centroid {@code c} is at {@code t * clusterCount + c} from there. The query is centered first:
+   * dimension {@code i} is {@code query[i] - center[i]} (pass zeros for an uncentered query).
+   */
+  default void calculatePartialSumsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
+                                              int clusterCount, VectorFloat<?> query, VectorFloat<?> center,
+                                              VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
+    boolean dot;
+    switch (vsf) {
+      case DOT_PRODUCT: dot = true; break;
+      case EUCLIDEAN: dot = false; break;
+      default: throw new UnsupportedOperationException("Unsupported similarity function " + vsf);
+    }
+    for (int m = 0; m < subspaceSizes.length; m++) {
+      int size = subspaceSizes[m], offset = subspaceOffsets[m], base = clusterCount * offset;
+      for (int c = 0; c < clusterCount; c++) {
+        float sum = 0;
+        for (int t = 0; t < size; t++) {
+          float x = transposed.get(base + t * clusterCount + c), y = query.get(offset + t) - center.get(offset + t);
+          sum += dot ? x * y : (x - y) * (x - y);
+        }
+        partialSums.set(m * clusterCount + c, sum);
+      }
+    }
+  }
 
   default void calculatePartialSelfMagnitudes(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> partialMagnitudes) {
     int codebookBase = codebookIndex * clusterCount;
