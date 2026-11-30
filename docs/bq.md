@@ -29,7 +29,7 @@ var buildScores = BuildScoreProvider.bqBuildScoreProvider(codes);
 var asf = codes.scoreFunctionFor(query, similarity);
 var reranker = vectors.rerankerFor(query, similarity);
 var result = searcher.search(new DefaultSearchScoreProvider(asf, reranker), topK, rerankK,
-                             0.0f, 0.0f, Bits.ALL);
+                             Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
 ```
 
 BQ codes are kept in memory beside the graph; there is no fused BQ layout. The

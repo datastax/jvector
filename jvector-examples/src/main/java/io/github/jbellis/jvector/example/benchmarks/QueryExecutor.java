@@ -39,8 +39,10 @@ public class QueryExecutor {
         var searcher = cs.getSearcher();
         searcher.usePruning(usePruning);
         var provider = queries.scoreProviderFor(queries.get(ordinal), searcher.getView());
-        var expected = searcher.search(provider, topK, rerankK, 0.0f, 0.0f, Bits.ALL);
-        var actual = searcher.search(provider, topK, rerankK, 0.0f, 0.0f, Bits.ALL);
+        var expected = searcher.search(provider, topK, rerankK,
+                                       Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+        var actual = searcher.search(provider, topK, rerankK,
+                                     Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
         if (!java.util.Arrays.equals(expected.getNodes(), actual.getNodes())
                 || expected.getVisitedCount() != actual.getVisitedCount())
             throw new IllegalStateException("Concurrent prepared query mismatch at " + ordinal);
@@ -51,7 +53,8 @@ public class QueryExecutor {
             boolean usePruning, io.github.jbellis.jvector.graph.similarity.PreparedQuery prepared) {
         var searcher = cs.getSearcher();
         searcher.usePruning(usePruning);
-        return searcher.search(cs.scoreProviderFor(prepared, searcher.getView()), topK, rerankK, 0.0f, 0.0f, Bits.ALL);
+        return searcher.search(cs.scoreProviderFor(prepared, searcher.getView()), topK, rerankK,
+                               Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
     }
 
     /**
@@ -79,7 +82,7 @@ public class QueryExecutor {
         var searcher = cs.getSearcher();
         searcher.usePruning(usePruning);
         var sf = cs.scoreProviderFor(queryVector, searcher.getView());
-        return searcher.search(sf, topK, rerankK, 0.0f, 0.0f, Bits.ALL);
+        return searcher.search(sf, topK, rerankK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
     }
 
     /** Executes {@code query}, of the system's vector type, scored by {@code queries}. */
@@ -88,7 +91,7 @@ public class QueryExecutor {
         var searcher = cs.getSearcher();
         searcher.usePruning(usePruning);
         var sf = queries.scoreProviderFor(query, searcher.getView());
-        return searcher.search(sf, topK, rerankK, 0.0f, 0.0f, Bits.ALL);
+        return searcher.search(sf, topK, rerankK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
     }
 }
 

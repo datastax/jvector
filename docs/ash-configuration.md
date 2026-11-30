@@ -71,7 +71,8 @@ VectorSimilarityFunction similarity = codes.similarityFunction(); // EUCLIDEAN
 var approximate = codes.scoreFunctionFor(query, similarity);
 var reranker = vectors.rerankerFor(query, similarity);
 try (var searcher = new GraphSearcher(graph)) {
-    var result = searcher.search(new DefaultSearchScoreProvider(approximate, reranker), 10, 50, 0f, 0f, Bits.ALL);
+    var result = searcher.search(new DefaultSearchScoreProvider(approximate, reranker), 10, 50,
+                                 Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
 }
 ```
 

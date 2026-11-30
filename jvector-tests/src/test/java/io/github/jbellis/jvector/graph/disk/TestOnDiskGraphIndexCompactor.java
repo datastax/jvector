@@ -62,6 +62,7 @@ import static io.github.jbellis.jvector.TestUtil.createRandomVectors;
 import static io.github.jbellis.jvector.quantization.KMeansPlusPlusClusterer.UNWEIGHTED;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertFalse;
 
@@ -187,9 +188,15 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
      * Returns the path to the written graph file.
      */
     private Path buildSimpleSourceGraph(List<VectorFloat<?>> vecs, int dim, VectorSimilarityFunction vsf, String name) throws IOException {
+        return buildSimpleSourceGraph(vecs, dim, vsf, name, false);
+    }
+
+    private Path buildSimpleSourceGraph(List<VectorFloat<?>> vecs, int dim, VectorSimilarityFunction vsf, String name,
+                                        boolean addHierarchy) throws IOException {
         RandomAccessVectorValues ravv = new ListRandomAccessVectorValues(vecs, dim);
         var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, vsf);
-        var builder = new GraphIndexBuilder(bsp, dim, 4, 20, 1.2f, 1.2f, false, true, simdExecutor, parallelExecutor);
+        var builder = new GraphIndexBuilder(bsp, dim, 4, 20, 1.2f, 1.2f, addHierarchy, true,
+                                            simdExecutor, parallelExecutor);
         for (int i = 0; i < vecs.size(); i++) {
             builder.addGraphNode(i, vecs.get(i));
         }
@@ -1000,6 +1007,90 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
                 }
             }
         }
+    }
+
+    /**
+     * Compaction retrains the sources' PQ with their anisotropic threshold, so an anisotropic sidecar stays
+     * anisotropic, and its codes match the retrained model.
+     */
+    @Test
+    public void testCompactKeepsAnisotropicThreshold() throws Exception {
+        int dim = 16;
+        int n = 64;
+        int M = 8;
+        int clusters = 16;
+        float threshold = 0.2f;
+        VectorSimilarityFunction vsf = VectorSimilarityFunction.DOT_PRODUCT;
+
+        List<VectorFloat<?>> vecs0 = createRandomVectors(n, dim);
+        List<VectorFloat<?>> vecs1 = createRandomVectors(n, dim);
+        normalizeAll(vecs0);
+        normalizeAll(vecs1);
+        var ravv0 = new ListRandomAccessVectorValues(vecs0, dim);
+        var ravv1 = new ListRandomAccessVectorValues(vecs1, dim);
+        ProductQuantization pq = ProductQuantization.compute(ravv0, M, clusters, false, threshold, simdExecutor, parallelExecutor);
+        PQVectors pqv0 = (PQVectors) pq.encodeAll(ravv0, simdExecutor);
+        PQVectors pqv1 = (PQVectors) pq.encodeAll(ravv1, simdExecutor);
+        FixedBitSet live0 = new FixedBitSet(n); live0.set(0, n);
+        FixedBitSet live1 = new FixedBitSet(n); live1.set(0, n);
+        Path compressedOut = testDirectory.resolve("aniso_pq_out");
+
+        try (var rs0 = ReaderSupplierFactory.open(buildSimpleSourceGraph(vecs0, dim, vsf, "aniso_src_0"));
+             var rs1 = ReaderSupplierFactory.open(buildSimpleSourceGraph(vecs1, dim, vsf, "aniso_src_1"))) {
+            var compactor = new OnDiskGraphIndexCompactor(
+                    List.of(OnDiskGraphIndex.load(rs0), OnDiskGraphIndex.load(rs1)),
+                    List.<io.github.jbellis.jvector.quantization.CompressedVectors>of(pqv0, pqv1),
+                    List.of(live0, live1),
+                    vsf, null);
+            compactor.compact(testDirectory.resolve("aniso_graph_out"), compressedOut);
+
+            try (var rsCompressed = ReaderSupplierFactory.open(compressedOut); var reader = rsCompressed.get()) {
+                PQVectors merged = PQVectors.load(reader);
+                ProductQuantization mergedPQ = merged.getCompressor();
+                assertEquals("merged PQ anisotropic threshold", threshold, mergedPQ.getAnisotropicThreshold(), 0f);
+                var code = vectorTypeSupport.createByteSequence(M);
+                for (int i = 0; i < n; i++) {
+                    mergedPQ.encodeTo(vecs0.get(i), code);
+                    var stored = merged.get(compactor.ordinalMappers().get(0).oldToNew(i));
+                    for (int b = 0; b < M; b++) {
+                        assertEquals("ord " + i + " code byte " + b, code.get(b), stored.get(b));
+                    }
+                }
+            }
+        }
+    }
+
+    /** Below version 3 an anisotropic sidecar cannot be written, so compaction rejects it before writing anything. */
+    @Test
+    public void testCompactRejectsAnisotropicSidecarBelowVersion3() throws Exception {
+        int dim = 16;
+        int n = 64;
+        VectorSimilarityFunction vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        List<VectorFloat<?>> vecs0 = createRandomVectors(n, dim);
+        List<VectorFloat<?>> vecs1 = createRandomVectors(n, dim);
+        normalizeAll(vecs0);
+        normalizeAll(vecs1);
+        var ravv0 = new ListRandomAccessVectorValues(vecs0, dim);
+        ProductQuantization pq = ProductQuantization.compute(ravv0, 8, 16, false, 0.2f, simdExecutor, parallelExecutor);
+        PQVectors pqv0 = (PQVectors) pq.encodeAll(ravv0, simdExecutor);
+        PQVectors pqv1 = (PQVectors) pq.encodeAll(new ListRandomAccessVectorValues(vecs1, dim), simdExecutor);
+        FixedBitSet live0 = new FixedBitSet(n); live0.set(0, n);
+        FixedBitSet live1 = new FixedBitSet(n); live1.set(0, n);
+        Path graphOut = testDirectory.resolve("aniso_v2_graph_out");
+        Path compressedOut = testDirectory.resolve("aniso_v2_pq_out");
+
+        try (var rs0 = ReaderSupplierFactory.open(buildSimpleSourceGraph(vecs0, dim, vsf, "aniso_v2_src_0"));
+             var rs1 = ReaderSupplierFactory.open(buildSimpleSourceGraph(vecs1, dim, vsf, "aniso_v2_src_1"))) {
+            var compactor = new OnDiskGraphIndexCompactor(
+                    List.of(OnDiskGraphIndex.load(rs0), OnDiskGraphIndex.load(rs1)),
+                    List.<io.github.jbellis.jvector.quantization.CompressedVectors>of(pqv0, pqv1),
+                    List.of(live0, live1),
+                    vsf, null).withVersion(2);
+            var e = assertThrows(IllegalArgumentException.class, () -> compactor.compact(graphOut, compressedOut));
+            assertTrue(e.getMessage(), e.getMessage().contains("version 3 or above"));
+        }
+        assertFalse("no graph written", Files.exists(graphOut));
+        assertFalse("no sidecar written", Files.exists(compressedOut));
     }
 
     /** {@code ProductQuantization.MAGIC}: the first int of a PQ serialized at version 3 or above. */
@@ -2275,5 +2366,110 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
         @Override public void read(float[] floats, int offset, int count) throws IOException { fault.check(); r.read(floats, offset, count); }
         @Override public void close() throws IOException { r.close(); }
         @Override public long length() throws IOException { return r.length(); }
+    }
+
+    /**
+     * With DOT_PRODUCT and non-unit vectors, scores are (1 + dot) / 2 and can be negative. A node that scores
+     * negative against every node of the other source is still linked to its best match there when compacted.
+     */
+    @Test
+    public void testCompactLinksNodeWithOnlyNegativeSimilarities() throws Exception {
+        checkCompactLinksNodeWithOnlyNegativeSimilarities(false);
+    }
+
+    /**
+     * As above with hierarchical sources. Their level-0 candidates come from the cell join rather than a search; at
+     * level 1 the odd node and its best match both exist, so the upper-layer search must link them too.
+     */
+    @Test
+    public void testCompactLinksNodeWithOnlyNegativeSimilaritiesHierarchical() throws Exception {
+        checkCompactLinksNodeWithOnlyNegativeSimilarities(true);
+    }
+
+    private void checkCompactLinksNodeWithOnlyNegativeSimilarities(boolean addHierarchy) throws Exception {
+        int dim = 2;
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        // the larger source lies on an arc of radius 10 from angle 1 radian down to 0; the smaller holds the odd vector
+        // (-10, 0), whose dot product with each vector of the larger source is -100 cos(angle), so between -54 and
+        // -100, best for the arc's end at angle 1. At level 0 a node searches the larger sources, and only that
+        // search scores the odd node against them. The smaller source also holds 12 vectors near length 20 opposite
+        // that best match, so it has an upper layer when built with one; they score far below the odd node's best
+        // match against it, so they cannot prune that edge. The odd node and its best match are both added second:
+        // the builders draw levels from a fixed seed, and its second draw puts a node at level 1.
+        List<VectorFloat<?>> large = new ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            double angle = 1 - i / 49.0;
+            large.add(vectorTypeSupport.createFloatVector(new float[] {(float) (10 * Math.cos(angle)),
+                                                                       (float) (10 * Math.sin(angle))}));
+        }
+        Collections.swap(large, 0, 1);
+        VectorFloat<?> bestVec = large.get(1);
+        VectorFloat<?> oddVec = vectorTypeSupport.createFloatVector(new float[] {-10f, 0f});
+        List<VectorFloat<?>> small = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            double angle = Math.PI + 1 + (i - 5.5) * 0.01;
+            small.add(vectorTypeSupport.createFloatVector(new float[] {(float) (20 * Math.cos(angle)),
+                                                                       (float) (20 * Math.sin(angle))}));
+        }
+        small.add(1, oddVec);
+
+        String suffix = addHierarchy ? "_hier" : "";
+        Path largePath = buildSimpleSourceGraph(large, dim, vsf, "negative_large" + suffix, addHierarchy);
+        Path smallPath = buildSimpleSourceGraph(small, dim, vsf, "negative_small" + suffix, addHierarchy);
+        try (ReaderSupplier largeRs = ReaderSupplierFactory.open(largePath);
+             ReaderSupplier smallRs = ReaderSupplierFactory.open(smallPath)) {
+            List<OnDiskGraphIndex> graphs = new ArrayList<>(List.of(OnDiskGraphIndex.load(largeRs),
+                                                                    OnDiskGraphIndex.load(smallRs)));
+            try {
+                for (var g : graphs) assertEquals(addHierarchy, g.isHierarchical());
+                List<FixedBitSet> live = new ArrayList<>();
+                for (var vecs : List.of(large, small)) {
+                    var bits = new FixedBitSet(vecs.size());
+                    bits.set(0, vecs.size());
+                    live.add(bits);
+                }
+                var outputPath = testDirectory.resolve("negative_compacted" + suffix);
+                new OnDiskGraphIndexCompactor(graphs, live, vsf, null).compact(outputPath);
+
+                try (ReaderSupplier rs = ReaderSupplierFactory.open(outputPath);
+                     var merged = OnDiskGraphIndex.load(rs);
+                     var view = merged.getView()) {
+                    // find both nodes by their vectors: the merge may renumber them
+                    int odd = -1, best = -1;
+                    var v = vectorTypeSupport.createFloatVector(dim);
+                    for (int n = 0; n < merged.size(0); n++) {
+                        view.getVectorInto(n, v, 0);
+                        if (v.equals(oddVec)) odd = n;
+                        if (v.equals(bestVec)) best = n;
+                    }
+                    assertTrue("the odd node is missing from the output", odd >= 0);
+                    assertTrue("its best match is missing from the output", best >= 0);
+                    assertTrue("the odd node has no edge to its best match", hasEdge(view, 0, odd, best));
+                    if (addHierarchy) {
+                        assertTrue("the odd node is not at level 1", atLevel(merged, 1, odd));
+                        assertTrue("its best match is not at level 1", atLevel(merged, 1, best));
+                        assertTrue("the odd node has no level-1 edge to its best match", hasEdge(view, 1, odd, best));
+                    }
+                }
+            } finally {
+                for (var g : graphs) g.close();
+            }
+        }
+    }
+    private static boolean hasEdge(OnDiskGraphIndex.View view, int level, int from, int to) {
+        var it = view.getNeighborsIterator(level, from);
+        while (it.hasNext()) {
+            if (it.nextInt() == to) return true;
+        }
+        return false;
+    }
+
+    private static boolean atLevel(OnDiskGraphIndex graph, int level, int node) {
+        if (level > graph.getMaxLevel()) return false;
+        var it = graph.getNodes(level);
+        while (it.hasNext()) {
+            if (it.nextInt() == node) return true;
+        }
+        return false;
     }
 }

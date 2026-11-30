@@ -309,7 +309,7 @@ public class ShardExp {
             for (int k = 0; k < K; k++) {
                 var view = (ImmutableGraphIndex.ScoringView) ss[k].getView();
                 var ssp = new DefaultSearchScoreProvider(view.approximateScoreFunctionFor(qv, VSF), view.rerankerFor(qv, VSF));
-                var r = ss[k].search(ssp, topK, topK, 0f, 0f, Bits.ALL);
+                var r = ss[k].search(ssp, topK, topK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
                 for (var ns : r.getNodes()) cand.add(new long[]{Float.floatToIntBits(ns.score), rowOf[k][ns.node]});
             }
             cand.sort((a, b) -> Float.compare(Float.intBitsToFloat((int) b[0]), Float.intBitsToFloat((int) a[0])));

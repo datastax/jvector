@@ -113,7 +113,7 @@ public class PQRetrainer {
         long t1 = System.nanoTime();
         ProductQuantization result = basePQ.refine(ravv,
                                                    ProductQuantization.K_MEANS_ITERATIONS,
-                                                   -1.0f, // UNWEIGHTED / isotropic
+                                                   basePQ.getAnisotropicThreshold(),
                                                    PhysicalCoreExecutor.pool(),
                                                    ForkJoinPool.commonPool());
         log.info("PQ refinement complete in {}ms", (System.nanoTime() - t1) / 1_000_000L);

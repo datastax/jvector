@@ -737,6 +737,10 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     /**
      * Main compaction entry point. Merges all source indexes into a single output index at the
      * specified path, handling PQ retraining if needed, and writing header, all layers, and footer.
+     * <p>
+     * A retrained fused PQ starts from the first source's model and keeps its settings (subspaces, clusters,
+     * centering and anisotropic threshold); the other sources' PQ settings are not compared, and every node is
+     * re-encoded from its vector under the merged model.
      */
     @Experimental
     public void compact(Path outputPath) throws FileNotFoundException {
@@ -768,8 +772,12 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      * {@code graphPath} and the merged compressed vectors to {@code compressedPath}.
      * <p>
      * The compressor is retrained on a balanced sample of merged source vectors, then every live
-     * node is re-encoded against the new codebook. Requires that {@code sourceCompressed} was
-     * supplied to the constructor.
+     * node is re-encoded against the new codebook. It starts from the first source's compressor and keeps its
+     * settings; for PQ these are the subspaces, clusters, centering and anisotropic threshold, and the other
+     * sources' settings are not compared. Requires that {@code sourceCompressed} was supplied to the constructor.
+     *
+     * @throws IllegalArgumentException before any work if the merged compressor cannot be written at the output
+     *         version, such as a PQ with an anisotropic threshold below version 3
      */
     @Experimental
     public void compact(Path graphPath, Path compressedPath) throws FileNotFoundException {
@@ -1911,8 +1919,12 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         if (level == 0) {
             // rerankK = searchTopK: a wider beam's extra candidates are largely pruned by
             // diversity selection, so the doubled approximate-phase cost buys almost no recall.
+            // The threshold and rerank floor are NEGATIVE_INFINITY, not 0.0f, here and in the upper-layer
+            // searches below: DOT_PRODUCT scores of non-unit vectors can be negative, and a 0.0f floor would
+            // drop every candidate of a node that is dissimilar to everything else.
             SearchResult results = scratch.gs[sourceIdx].search(
-                    ssp, params.searchTopK, params.searchTopK, 0f, 0f, indexAlive
+                    ssp, params.searchTopK, params.searchTopK,
+                    Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, indexAlive
             );
             for (var r : results.getNodes()) {
                 scratch.candSrc[candSize] = sourceIdx;
@@ -1932,12 +1944,12 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             // `level` starts from the best-known region rather than the global entry node.
             // This mirrors how GraphSearcher.searchInternal navigates the hierarchy.
             for (int l = entry.level; l > level; l--) {
-                scratch.gs[sourceIdx].searchOneLayer(ssp, 1, 0f, l, Bits.ALL);
+                scratch.gs[sourceIdx].searchOneLayer(ssp, 1, Float.NEGATIVE_INFINITY, l, Bits.ALL);
                 scratch.gs[sourceIdx].setEntryPointsFromPreviousLayer();
             }
 
             scratch.gs[sourceIdx].searchOneLayer(
-                    ssp, params.searchTopK, 0f, level, indexAlive
+                    ssp, params.searchTopK, Float.NEGATIVE_INFINITY, level, indexAlive
             );
 
             int prev_candSize = candSize;

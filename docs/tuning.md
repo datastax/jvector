@@ -31,13 +31,16 @@ candidates using the codes, then rescores them with the reranking vectors and ke
 int topK = 10;
 float overquery = 5.0f;                          // try 1, 2, 5, 10
 int rerankK = (int) (topK * overquery);
-SearchResult sr = searcher.search(scoreProvider, topK, rerankK, 0.0f, 0.0f, Bits.ALL);
+// no threshold and no rerank floor
+SearchResult sr = searcher.search(scoreProvider, topK, rerankK,
+                                  Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
 ```
 
 | Setting | API | BenchYAML | Effect |
 | --- | --- | --- | --- |
 | Overquery (rerank depth) | `rerankK` = `topK` × overquery | `topKOverquery` | The main recall knob. More candidates raise recall and lower throughput. |
-| Threshold | `threshold` | — | Stops once more results above a similarity are unlikely; useful for "all matches above X" queries. Use `Float.NEGATIVE_INFINITY` with unnormalized `DOT_PRODUCT`. |
+| Threshold | `threshold` | — | Minimum similarity to return; `Float.NEGATIVE_INFINITY` means none. Don't use 0 for that: it drops results for `DOT_PRODUCT` on vectors that are not unit length and for compressed scores below 0. A threshold above 0 also stops the search once more results above it are unlikely, for "all matches above X" queries. `resume()` keeps it. |
+| Rerank floor | `rerankFloor` | — | Candidates whose approximate score is at least this are reranked; `Float.NEGATIVE_INFINITY` reranks all `rerankK`. |
 | Filter | `acceptOrds` (`Bits`) | — | Restricts results to accepted nodes. Very selective filters make searches visit more of the graph. |
 | Search pruning | `GraphSearcher` option | `useSearchPruning` | Prunes traversal for supported scorers and similarities. |
 | Queued execution (ASH) | `QueryPreparer`, `BatchingExecutor` | `queryExecution: queued` | Prepares waiting ASH queries together and bounds the work admitted; see [Integrating ASH queries](ash-query-integration.md). |
