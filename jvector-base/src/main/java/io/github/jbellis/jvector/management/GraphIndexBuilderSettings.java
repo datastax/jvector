@@ -164,4 +164,21 @@ public interface GraphIndexBuilderSettings {
      * @param threshold use {@code -1.0} to disable anisotropic weighting (default)
      */
     void setPqAnisotropicThreshold(float threshold);
+
+    /**
+     * Returns how PQ graph builds score pairs of PQ codes for diversity: {@code auto} (the default) uses a
+     * centroid-pair table where the provider finds it faster (subspaces of 16 floats or more) and scores from the
+     * codebooks otherwise; {@code table} always uses a table; {@code direct} never builds one. A table holds
+     * M * k * (k + 1) / 2 floats per similarity function for the duration of a build. The starting value comes from
+     * the {@code jvector.pq.pairScoring} system property.
+     */
+    String getPqPairScoring();
+
+    /**
+     * Sets how PQ code pairs are scored ({@code auto}, {@code table} or {@code direct}, case-insensitive) for PQ
+     * models created or loaded afterwards; models already in use keep their choice.
+     *
+     * @param mode the scoring mode
+     */
+    void setPqPairScoring(String mode);
 }

@@ -20,6 +20,7 @@ import io.github.jbellis.jvector.annotations.VisibleForTesting;
 import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
+import io.github.jbellis.jvector.management.GraphIndexBuilderConfig;
 import io.github.jbellis.jvector.graph.VectorAccess;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.util.Accountable;
@@ -251,7 +252,7 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         this.partialSquaredMagnitudes = new AtomicReference<>(null);
         this.minSubspaceWidth = Arrays.stream(subvectorSizesAndOffsets).mapToInt(m -> m[0]).min().orElse(0);
         this.maxSubspaceWidth = Arrays.stream(subvectorSizesAndOffsets).mapToInt(m -> m[0]).max().orElse(0);
-        this.scoresPairsByTable = VectorUtil.pqCodePairUsesTable(minSubspaceWidth);
+        this.scoresPairsByTable = usesPairTable(GraphIndexBuilderConfig.getInstance().getPqPairScoring(), minSubspaceWidth);
 
         centroidNormsSquared = new float[M][clusterCount];
         for (int i = 0; i < M; i++) {
@@ -607,6 +608,15 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
      * Whether code pairs score faster from a centroid-pair table ({@link #createCodebookPartialSums}) than from the
      * codebooks ({@link VectorUtil#pqCodePairUsesTable}).
      */
+    /** Whether code pairs are scored by table under the given mode (see {@link GraphIndexBuilderConfig#getPqPairScoring()}). */
+    static boolean usesPairTable(String mode, int minSubspaceWidth) {
+        switch (mode) {
+            case "table": return true;
+            case "direct": return false;
+            default: return VectorUtil.pqCodePairUsesTable(minSubspaceWidth);
+        }
+    }
+
     boolean scoresPairsByTable() {
         return scoresPairsByTable;
     }
