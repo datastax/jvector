@@ -2070,43 +2070,45 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
      * Nearest centroids for points [i, i + 4 * lanes) of the block, into nearest. Four groups of lanes keep four
      * independent dependency chains in flight. The best index is kept as a float (exact below 2^24 centroids) and
      * blended with the distance comparison's own mask: an int index needs that mask cast to int lanes, which C2 left
-     * boxed. indexes is scratch of 4 * lanes floats.
+     * boxed. indexes is scratch of 4 * lanes floats. Loop-carried and stored vectors are cast to the exact class,
+     * as elsewhere in this class: typed only from the shared Vector API profiles, which other species pollute, they
+     * ran allocating fallback code in some JVMs.
      */
     private static void closestCentroidsGroup(float[] p, int n, int w, float[] c, int k, int i, float[] indexes,
                                               int[] nearest) {
         int lanes = KMEANS_FLOATS.length();
-        FloatVector best0 = FloatVector.broadcast(KMEANS_FLOATS, Float.POSITIVE_INFINITY), best1 = best0, best2 = best0,
-                best3 = best0;
-        FloatVector index0 = FloatVector.zero(KMEANS_FLOATS), index1 = index0, index2 = index0, index3 = index0;
+        FloatVector best0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.broadcast(KMEANS_FLOATS, Float.POSITIVE_INFINITY)), best1 = best0, best2 = best0,
+                best3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best0);
+        FloatVector index0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), index1 = index0, index2 = index0, index3 = index0;
         for (int centroid = 0, at = 0; centroid < k; centroid++, at += w) {
-            FloatVector sum0 = FloatVector.zero(KMEANS_FLOATS), sum1 = sum0, sum2 = sum0, sum3 = sum0;
+            FloatVector sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), sum1 = sum0, sum2 = sum0, sum3 = sum0;
             for (int j = 0, row = i; j < w; j++, row += n) {
                 float cj = c[at + j];
                 FloatVector d0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).sub(cj);
                 FloatVector d1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).sub(cj);
                 FloatVector d2 = FloatVector.fromArray(KMEANS_FLOATS, p, row + 2 * lanes).sub(cj);
                 FloatVector d3 = FloatVector.fromArray(KMEANS_FLOATS, p, row + 3 * lanes).sub(cj);
-                sum0 = d0.fma(d0, sum0);
-                sum1 = d1.fma(d1, sum1);
-                sum2 = d2.fma(d2, sum2);
-                sum3 = d3.fma(d3, sum3);
+                sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d0.fma(d0, sum0));
+                sum1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d1.fma(d1, sum1));
+                sum2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d2.fma(d2, sum2));
+                sum3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d3.fma(d3, sum3));
             }
             VectorMask<Float> closer0 = sum0.lt(best0), closer1 = sum1.lt(best1), closer2 = sum2.lt(best2),
                     closer3 = sum3.lt(best3);
-            best0 = best0.blend(sum0, closer0);
-            best1 = best1.blend(sum1, closer1);
-            best2 = best2.blend(sum2, closer2);
-            best3 = best3.blend(sum3, closer3);
+            best0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best0.blend(sum0, closer0));
+            best1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best1.blend(sum1, closer1));
+            best2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best2.blend(sum2, closer2));
+            best3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best3.blend(sum3, closer3));
             FloatVector id = FloatVector.broadcast(KMEANS_FLOATS, centroid);
-            index0 = index0.blend(id, closer0);
-            index1 = index1.blend(id, closer1);
-            index2 = index2.blend(id, closer2);
-            index3 = index3.blend(id, closer3);
+            index0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index0.blend(id, closer0));
+            index1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index1.blend(id, closer1));
+            index2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index2.blend(id, closer2));
+            index3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index3.blend(id, closer3));
         }
-        index0.intoArray(indexes, 0);
-        index1.intoArray(indexes, lanes);
-        index2.intoArray(indexes, 2 * lanes);
-        index3.intoArray(indexes, 3 * lanes);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index0)).intoArray(indexes, 0);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index1)).intoArray(indexes, lanes);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index2)).intoArray(indexes, 2 * lanes);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index3)).intoArray(indexes, 3 * lanes);
         for (int t = 0; t < 4 * lanes; t++) {
             nearest[i + t] = (int) indexes[t];
         }
@@ -2115,22 +2117,21 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     /**
      * As {@link #closestCentroidsGroup}, for points [i, i + 2 * lanes) and the anisotropic loss: each lane accumulates
      * c.x for its point, then applies {@link #anisotropicLoss} with the point's squared norm xn[i + lane] and the
-     * centroid's cn[centroid]. Two groups of lanes, not four: with four, C2 typed many of the loop's vectors only from
-     * the shared Vector API type profiles, which other species pollute, and the kernel then ran allocating fallback code.
+     * centroid's cn[centroid]. Loop-carried and stored vectors are cast to the exact class, as in closestCentroidsGroup.
      */
     private static void closestCentroidsAnisotropicGroup(float[] p, int n, int w, float[] c, int k, float[] xn, float[] cn,
                                                          float pcm, int i, float[] indexes, int[] nearest) {
         int lanes = KMEANS_FLOATS.length();
         FloatVector norm0 = FloatVector.fromArray(KMEANS_FLOATS, xn, i);
         FloatVector norm1 = FloatVector.fromArray(KMEANS_FLOATS, xn, i + lanes);
-        FloatVector best0 = FloatVector.broadcast(KMEANS_FLOATS, Float.POSITIVE_INFINITY), best1 = best0;
-        FloatVector index0 = FloatVector.zero(KMEANS_FLOATS), index1 = index0;
+        FloatVector best0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.broadcast(KMEANS_FLOATS, Float.POSITIVE_INFINITY)), best1 = best0;
+        FloatVector index0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), index1 = index0;
         for (int centroid = 0, at = 0; centroid < k; centroid++, at += w) {
-            FloatVector dot0 = FloatVector.zero(KMEANS_FLOATS), dot1 = dot0;
+            FloatVector dot0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), dot1 = dot0;
             for (int j = 0, row = i; j < w; j++, row += n) {
                 FloatVector cj = FloatVector.broadcast(KMEANS_FLOATS, c[at + j]);
-                dot0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).fma(cj, dot0);
-                dot1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).fma(cj, dot1);
+                dot0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(KMEANS_FLOATS, p, row).fma(cj, dot0));
+                dot1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).fma(cj, dot1));
             }
             float cNorm = cn[centroid];
             FloatVector parallel0 = dot0.sub(norm0), parallel1 = dot1.sub(norm1);
@@ -2138,14 +2139,14 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             FloatVector loss0 = parallelError0.mul(pcm).add(dot0.mul(-2).add(cNorm).add(norm0).sub(parallelError0));
             FloatVector loss1 = parallelError1.mul(pcm).add(dot1.mul(-2).add(cNorm).add(norm1).sub(parallelError1));
             VectorMask<Float> closer0 = loss0.lt(best0), closer1 = loss1.lt(best1);
-            best0 = best0.blend(loss0, closer0);
-            best1 = best1.blend(loss1, closer1);
+            best0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best0.blend(loss0, closer0));
+            best1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best1.blend(loss1, closer1));
             FloatVector id = FloatVector.broadcast(KMEANS_FLOATS, centroid);
-            index0 = index0.blend(id, closer0);
-            index1 = index1.blend(id, closer1);
+            index0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index0.blend(id, closer0));
+            index1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index1.blend(id, closer1));
         }
-        index0.intoArray(indexes, 0);
-        index1.intoArray(indexes, lanes);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index0)).intoArray(indexes, 0);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index1)).intoArray(indexes, lanes);
         for (int t = 0; t < 2 * lanes; t++) {
             nearest[i + t] = (int) indexes[t];
         }
