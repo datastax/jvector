@@ -48,7 +48,13 @@ class PanamaNoBoxingTest {
     private static final Class<?>[] PANAMA_CLASSES = {PanamaVectorUtilSupport.class, PanamaASHKernels.class,
             PanamaASHProjection.class, PanamaASHProjection.Int8.class, PanamaASHProjection.Fp16.class};
 
-    /** Kernels too large to inline, so always compiled on their own (for overloads, the largest). */
+    private static final String VF = "Lio/github/jbellis/jvector/vector/types/VectorFloat;";
+    private static final String BS = "Lio/github/jbellis/jvector/vector/types/ByteSequence;";
+
+    /**
+     * Kernels too large to inline, so always compiled on their own: a name (for overloads, the largest) or a name
+     * and descriptor (that overload).
+     */
     private static final String[] BULK_KERNELS = {
             "transposedDotSums", "transposedSquareSums", "dotProduct4", "squareDistance4", "cosine4", "dotProductPreferred",
             "dotProductMulti", "tryClosestCentroid", "tryUpdateKMeansDistances", "lutScore", "ashMaskedAdd8",
@@ -58,6 +64,10 @@ class PanamaNoBoxingTest {
             "pairDot8", "pairDistance8", "pairDot4", "pairDistance4", "pairDot2", "pairDistance2",
             "pairPadded512", "pairPadded256", "pairPadded128", "pairPadded64", "pairTable512", "pairTable256",
             "closestCentroidsGroup", "closestCentroidsAnisotropicGroup", "updateMinima",
+            "ashOffsetBinaryInt8Dot", "ashOffsetBinaryDot1", "ashOffsetBinaryDot1Wide", "ashPreparedDot4", "ashSignMagnitudeDot1",
+            "nvqDotProduct8bit", "nvqSquareL2Distance8bit", "nvqQuantize8bit",
+            "dotProduct(" + VF + "I" + VF + "II)F", "squareDistance(" + VF + "I" + VF + "II)F",
+            "dotProduct(" + BS + BS + ")F", "squareDistance(" + BS + BS + ")F", "cosine(" + BS + BS + ")F",
     };
 
     @Test
@@ -79,7 +89,10 @@ class PanamaNoBoxingTest {
     void bulkKernelsAreCompiledOnTheirOwn() throws IOException {
         Map<String, Integer> sizes = new HashMap<>();
         for (Class<?> c : PANAMA_CLASSES) {
-            for (Method m : methods(c)) sizes.merge(m.name, m.codeLength, Math::max);
+            for (Method m : methods(c)) {
+                sizes.merge(m.name, m.codeLength, Math::max);
+                sizes.merge(m.name + m.descriptor, m.codeLength, Math::max);
+            }
         }
         List<String> violations = new ArrayList<>();
         for (String name : BULK_KERNELS) {
