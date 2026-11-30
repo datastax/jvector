@@ -2154,27 +2154,28 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
     /**
      * Lowers minima[mo + i] to the squared distance from point i of the block (p[j * n + i]) to the centroid at
-     * c[co], and returns the sum of the block's updated minima. Two groups of points per step, as above.
+     * c[co], and returns the sum of the block's updated minima. Two groups of points per step, with loop-carried and
+     * stored vectors cast to the exact class, as above.
      */
     private static float updateMinima(float[] p, int n, int w, float[] c, int co, float[] minima, int mo) {
         int lanes = KMEANS_FLOATS.length();
-        FloatVector total0 = FloatVector.zero(KMEANS_FLOATS), total1 = FloatVector.zero(KMEANS_FLOATS);
+        FloatVector total0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), total1 = total0;
         int i = 0;
         for (; i + 2 * lanes <= n; i += 2 * lanes) {
-            FloatVector sum0 = FloatVector.zero(KMEANS_FLOATS), sum1 = FloatVector.zero(KMEANS_FLOATS);
+            FloatVector sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), sum1 = sum0;
             for (int j = 0, row = i; j < w; j++, row += n) {
                 float cj = c[co + j];
                 FloatVector d0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).lanewise(VectorOperators.SUB, cj);
                 FloatVector d1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).lanewise(VectorOperators.SUB, cj);
-                sum0 = d0.lanewise(VectorOperators.FMA, d0, sum0);
-                sum1 = d1.lanewise(VectorOperators.FMA, d1, sum1);
+                sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d0.lanewise(VectorOperators.FMA, d0, sum0));
+                sum1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d1.lanewise(VectorOperators.FMA, d1, sum1));
             }
-            FloatVector min0 = FloatVector.fromArray(KMEANS_FLOATS, minima, mo + i).lanewise(VectorOperators.MIN, sum0);
-            FloatVector min1 = FloatVector.fromArray(KMEANS_FLOATS, minima, mo + i + lanes).lanewise(VectorOperators.MIN, sum1);
+            FloatVector min0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(KMEANS_FLOATS, minima, mo + i).lanewise(VectorOperators.MIN, sum0));
+            FloatVector min1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(KMEANS_FLOATS, minima, mo + i + lanes).lanewise(VectorOperators.MIN, sum1));
             min0.intoArray(minima, mo + i);
             min1.intoArray(minima, mo + i + lanes);
-            total0 = total0.lanewise(VectorOperators.ADD, min0);
-            total1 = total1.lanewise(VectorOperators.ADD, min1);
+            total0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(total0.lanewise(VectorOperators.ADD, min0));
+            total1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(total1.lanewise(VectorOperators.ADD, min1));
         }
         float total = total0.lanewise(VectorOperators.ADD, total1).reduceLanes(VectorOperators.ADD);
         for (; i < n; i++) {

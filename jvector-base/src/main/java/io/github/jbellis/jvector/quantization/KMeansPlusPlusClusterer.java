@@ -54,9 +54,7 @@ public class KMeansPlusPlusClusterer {
     // number of centroids to compute
     private final int k;
 
-    // the points to train on; null when given only as blocks, which unweighted clustering needs alone
-    private final VectorFloat<?>[] points;
-    // the same points in blocks of up to BLOCK, each stored one dimension per row (see blocks)
+    // the points to train on, in blocks of up to BLOCK, each stored one dimension per row (see blocks)
     private final VectorFloat<?>[] blocks;
     private final int pointCount;
     private final int dimension;
@@ -92,7 +90,7 @@ public class KMeansPlusPlusClusterer {
     }
 
     private KMeansPlusPlusClusterer(VectorFloat<?>[] points, VectorFloat<?>[] blocks, int k, float anisotropicThreshold) {
-        this(points, blocks, points.length, dimensionOf(points),
+        this(blocks, points.length, dimensionOf(points),
              chooseInitialCentroids(blocks, points.length, dimensionOf(points), k), anisotropicThreshold);
     }
 
@@ -109,7 +107,7 @@ public class KMeansPlusPlusClusterer {
      *        anisotropicThreshold is only valid when the supplied points are normalized to unit length.
      */
     public KMeansPlusPlusClusterer(VectorFloat<?>[] points, VectorFloat<?> centroids, float anisotropicThreshold) {
-        this(points, byDimension(points), points.length, points[0].length(), centroids, anisotropicThreshold);
+        this(byDimension(points), points.length, points[0].length(), centroids, anisotropicThreshold);
     }
 
     /**
@@ -118,17 +116,17 @@ public class KMeansPlusPlusClusterer {
      * then need not copy each point into a vector of its own.
      */
     static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, int k) {
-        return new KMeansPlusPlusClusterer(null, blocks, pointCount, dimension,
+        return new KMeansPlusPlusClusterer(blocks, pointCount, dimension,
                                            chooseInitialCentroids(blocks, pointCount, dimension, k), UNWEIGHTED);
     }
 
     /** As {@link #ofBlocks(VectorFloat[], int, int, int)}, starting from the given centroids (which are copied). */
     static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, VectorFloat<?> centroids) {
-        return new KMeansPlusPlusClusterer(null, blocks, pointCount, dimension, centroids, UNWEIGHTED);
+        return new KMeansPlusPlusClusterer(blocks, pointCount, dimension, centroids, UNWEIGHTED);
     }
 
-    private KMeansPlusPlusClusterer(VectorFloat<?>[] points, VectorFloat<?>[] blocks, int pointCount, int dimension,
-                                    VectorFloat<?> centroids, float anisotropicThreshold) {
+    private KMeansPlusPlusClusterer(VectorFloat<?>[] blocks, int pointCount, int dimension, VectorFloat<?> centroids,
+                                    float anisotropicThreshold) {
         if (Float.isNaN(anisotropicThreshold) || anisotropicThreshold < -1.0 || anisotropicThreshold >= 1.0) {
             // We use the weight function I(t >= T) from section 3.2 of the AVQ paper, which only considers
             // quantization loss when the dot product is above a threshold T.  For unit vectors, the dot product
@@ -136,10 +134,6 @@ public class KMeansPlusPlusClusterer {
             throw new IllegalArgumentException("Valid range for anisotropic threshold T is -1.0 <= t < 1.0");
         }
 
-        if (points == null && anisotropicThreshold != UNWEIGHTED) {
-            throw new IllegalArgumentException("Anisotropic clustering needs the points as vectors");
-        }
-        this.points = points;
         this.blocks = blocks;
         this.pointCount = pointCount;
         this.dimension = dimension;
@@ -596,7 +590,7 @@ public class KMeansPlusPlusClusterer {
 
     // Uses the algorithm given in appendix 7.5 of "Accelerating Large-Scale Inference with Anisotropic Vector Quantization"
     private void updateCentroidsAnisotropic() {
-        int dimensions = points[0].length();
+        int dimensions = dimension;
         float pcm = computeParallelCostMultiplier(anisotropicThreshold, dimensions);
         // in most places we simplify
         //   loss = pcm' * parallel + ocm' * orthogonal
@@ -623,6 +617,7 @@ public class KMeansPlusPlusClusterer {
             clusterOrder[next[assignments[i]]++] = i;
         }
 
+        var point = vectorTypeSupport.createFloatVector(dimensions);
         for (int i = 0; i < k; i++) {
             int size = clusterStarts[i + 1] - clusterStarts[i];
             if (size == 0) {
@@ -635,7 +630,8 @@ public class KMeansPlusPlusClusterer {
             var mean = vectorTypeSupport.createFloatVector(dimensions);
             var outerProdSums = new Matrix(dimensions, dimensions);
             for (int at = clusterStarts[i]; at < clusterStarts[i + 1]; at++) {
-                var point = points[clusterOrder[at]];
+                // the point copied out of its block, so the operations below are the same as on the point itself
+                copyPoint(blocks, pointCount, dimension, clusterOrder[at], point, 0);
                 // update mean
                 addInPlace(mean, point);
                 // update outer product sum with x x^T / |x|^2, in place: the same float operations per entry as

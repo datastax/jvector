@@ -110,7 +110,7 @@ public class GraphIndexBuilderConfig implements GraphIndexBuilderSettings, Manag
     private volatile boolean pqCenterData = false;
     private volatile float pqAnisotropicThreshold = -1.0f;
     // How PQ code pairs are scored in builds; starts from the jvector.pq.pairScoring system property
-    private volatile String pqPairScoring = canonicalPairScoring(System.getProperty(PQ_PAIR_SCORING_PROPERTY, "auto"));
+    private volatile String pqPairScoring = pairScoringProperty();
 
     // ── Constructor ──────────────────────────────────────────────────────────
 
@@ -257,6 +257,17 @@ public class GraphIndexBuilderConfig implements GraphIndexBuilderSettings, Manag
         this.pqPairScoring = canonical;
         if (!previous.equals(canonical)) {
             logger.info("JMX: pqPairScoring changed {} → {}", previous, canonical);
+        }
+    }
+
+    // An invalid property value must not stop this class from loading, since loading and searching PQ indexes read it
+    private static String pairScoringProperty() {
+        String mode = System.getProperty(PQ_PAIR_SCORING_PROPERTY, "auto");
+        try {
+            return canonicalPairScoring(mode);
+        } catch (IllegalArgumentException e) {
+            logger.warn("{}; using auto", e.getMessage());
+            return "auto";
         }
     }
 

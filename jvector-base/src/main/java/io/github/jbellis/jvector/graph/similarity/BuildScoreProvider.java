@@ -41,7 +41,8 @@ public interface BuildScoreProvider {
     /**
      * Drops caches kept only to speed up building, such as PQ centroid-pair tables. The builder calls this when a
      * build phase ends ({@link io.github.jbellis.jvector.graph.GraphIndexBuilder#cleanup()} and close); later scoring
-     * recreates what it needs.
+     * recreates what it needs. Builds running at the same time may share a model, whose caches one build's release
+     * makes the others recreate (slower, scores unchanged), but not one set of compressed vectors.
      */
     default void releaseBuildCaches() {
     }

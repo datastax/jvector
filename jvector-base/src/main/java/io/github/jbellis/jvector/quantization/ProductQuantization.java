@@ -612,10 +612,6 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         }
     }
 
-    /**
-     * Whether code pairs score faster from a centroid-pair table ({@link #createCodebookPartialSums}) than from the
-     * codebooks ({@link VectorUtil#pqCodePairUsesTable}).
-     */
     /** Whether code pairs are scored by table under the given mode (see {@link GraphIndexBuilderConfig#getPqPairScoring()}). */
     static boolean usesPairTable(String mode, int minSubspaceWidth) {
         switch (mode) {
@@ -625,6 +621,10 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         }
     }
 
+    /**
+     * Whether code pairs are scored from a centroid-pair table ({@link #createCodebookPartialSums}) rather than from the
+     * codebooks: chosen when this model is created (see {@link #usesPairTable}).
+     */
     boolean scoresPairsByTable() {
         return scoresPairsByTable;
     }
@@ -633,7 +633,7 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
      * The codebooks with each subspace's centroids transposed, for building query tables: subspace {@code m} starts at
      * {@code clusterCount * offset(m)}, and dimension {@code t} of its centroid {@code c} is at
      * {@code t * clusterCount + c} from there, so one vector load covers the same dimension of consecutive centroids.
-     * Derived from the codebooks when first needed; not stored.
+     * Created from the codebooks when first needed and kept with the model, since searches use it.
      */
     VectorFloat<?> transposedCodebooks() {
         VectorFloat<?> transposed = transposedCodebooks.get();
