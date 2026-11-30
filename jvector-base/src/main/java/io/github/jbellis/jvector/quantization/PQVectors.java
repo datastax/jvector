@@ -83,14 +83,16 @@ public abstract class PQVectors implements CompressedVectors {
     }
 
     /**
-     * Drops the build-time caches (the centroid-pair tables, and the model's padded codebook copy), which only
-     * diversity scoring during a build reads, so vectors kept for search after a build do not hold them. They are
-     * created again if diversity is scored later. Call only when no diversity scoring runs concurrently.
+     * Drops the build-time caches (the centroid-pair tables, the decode-once diversity scorers and the model's padded
+     * codebook copy), which only diversity scoring during a build reads, so vectors kept for search after a build do
+     * not hold them. They are created again if diversity is scored later. Call only when no diversity scoring runs
+     * concurrently.
      */
     public void releaseBuildCaches() {
         synchronized (pairTables) {
             for (int i = 0; i < pairTables.length(); i++) pairTables.set(i, null);
         }
+        for (int i = 0; i < diversityDecoders.length(); i++) diversityDecoders.set(i, null);
         pq.releaseBuildCaches();
     }
 
