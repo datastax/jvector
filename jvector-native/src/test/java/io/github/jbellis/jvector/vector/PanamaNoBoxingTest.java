@@ -293,9 +293,11 @@ class PanamaNoBoxingTest {
         String classPath = System.getProperty("java.class.path");
         List<String> failures = new ArrayList<>();
         for (String name : PanamaAllocationProbe.caseNames()) {
+            // k-means kernels also run after every other case (probe.mixed), since they boxed only once other register
+            // sizes had passed through the JDK's shared vector methods
             var command = List.of(java, "--add-modules", "jdk.incubator.vector", "--enable-native-access=ALL-UNNAMED",
-                    "-Djvector.vectorization_provider=panama", "-Dprobe.case=" + name, "-Xmx2g",
-                    "-cp", classPath, PanamaAllocationProbe.class.getName());
+                    "-Djvector.vectorization_provider=panama", "-Dprobe.case=" + name, "-Dprobe.mixed=" + name.startsWith("kmeans-"),
+                    "-Xmx2g", "-cp", classPath, PanamaAllocationProbe.class.getName());
             Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
             StringBuilder output = new StringBuilder();
             String result = null;

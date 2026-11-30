@@ -104,12 +104,17 @@ public final class PanamaAllocationProbe {
                                       "nvqquantize", "nvqloss", "nvquniformloss"}) {
             names.add("util-" + op + "-768");
         }
+        for (String op : new String[]{"nearest", "anisotropic", "minima"}) {
+            for (int width : KMEANS_WIDTHS) names.add("kmeans-" + op + "-" + width);
+        }
         return names;
     }
 
     // PQ subspace sizes: 96 dimensions in 96, 48, 32, 24, 6, 4 or 3 subspaces; 8 floats as 768 dimensions in 96.
     static final int[] PQ_SUBSPACE_SIZES = {1, 2, 3, 4, 8, 16, 24, 32};
     static final int[] EXACT_DIMS = {2, 8, 24, 25, 40, 100, 768};
+    // k-means subspace widths: 3 and 4 (odd and even PQ subspaces), 8, and one wider than a 128-bit register
+    static final int[] KMEANS_WIDTHS = {3, 4, 8, 16};
 
     private static final VectorTypeSupport VTS = VectorizationProvider.getInstance().getVectorTypeSupport();
     private static final VectorUtilSupport IMPL = VectorizationProvider.getInstance().getVectorUtilSupport();
@@ -227,6 +232,7 @@ public final class PanamaAllocationProbe {
             case "int8": return int8Case(parts[1], n, random);
             case "hamming": return hammingCase(n, random);
             case "util": return utilCase(parts[1], n, random);
+            case "kmeans": return kmeansCase(parts[1], n, random);
             default: throw new IllegalArgumentException(name);
         }
     }
@@ -346,6 +352,47 @@ public final class PanamaAllocationProbe {
     }
 
     /** Element-wise utilities used in training and encoding. */
+    /**
+     * One k-means block kernel call over 130 points of the given width (two groups of lanes and a scalar tail) and
+     * 256 centroids, as each training round and bulk encode makes per block.
+     */
+    private static Case kmeansCase(String op, int width, Random random) {
+        int count = 130, centroids = 256;
+        var block = randomVector(random, count * width);
+        var codebook = randomVector(random, centroids * width);
+        var pointNorms = VTS.createFloatVector(count);
+        var centroidNorms = VTS.createFloatVector(centroids);
+        for (int i = 0; i < count; i++) pointNorms.set(i, random.nextFloat());
+        for (int c = 0; c < centroids; c++) centroidNorms.set(c, random.nextFloat());
+        var minima = VTS.createFloatVector(count);
+        int[] nearest = new int[count];
+        Op o;
+        switch (op) {
+            case "nearest":
+                o = i -> {
+                    if (!IMPL.tryClosestCentroids(block, count, width, codebook, centroids, nearest)) throw new AssertionError();
+                    return nearest[i % count];
+                };
+                break;
+            case "anisotropic":
+                o = i -> {
+                    if (!IMPL.tryClosestCentroidsAnisotropic(block, count, width, pointNorms, codebook, centroidNorms, centroids,
+                                                             4.5f, nearest)) throw new AssertionError();
+                    return nearest[i % count];
+                };
+                break;
+            case "minima":
+                o = i -> {
+                    if ((i & 255) == 0) for (int t = 0; t < count; t++) minima.set(t, Float.MAX_VALUE);
+                    return IMPL.tryUpdateMinima(block, count, width, codebook, (i & 255) * width, minima, 0);
+                };
+                break;
+            default: throw new IllegalArgumentException(op);
+        }
+        // The nearest-centroid driver's scratch of four groups of lanes (header and up to 64 floats), with room to spare.
+        return new Case(o, 512);
+    }
+
     private static Case utilCase(String op, int dim, Random random) {
         var a = randomVector(random, dim);
         var b = randomVector(random, dim);
