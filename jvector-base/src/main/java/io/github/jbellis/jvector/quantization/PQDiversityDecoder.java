@@ -54,6 +54,8 @@ final class PQDiversityDecoder {
     private final PQVectors vectors;
     // Which similarity, as flags: dot product when neither is set.
     private final boolean euclidean, cosine;
+    // The model's padded codebook copy when this decoder was made. If an overlapping build on the same model releases
+    // that copy, this decoder keeps it until its own build ends, while the model may make a new one.
     private final VectorFloat<?> codebooks;
     private final int clusterCount, width, subspaces, rowLength;
 
