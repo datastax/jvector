@@ -46,10 +46,6 @@ import java.util.Objects;
 final class PanamaASHProjection implements VectorUtilSupport.AshProjection {
     private static final VectorSpecies<Float> F = FloatVector.SPECIES_PREFERRED;
     private static final VectorSpecies<Integer> I = VectorSpecies.of(int.class, F.vectorShape());
-    // One byte (INT8 weights) or short (FP16 weights) per int lane, widened in registers
-    private static final VectorSpecies<Byte> B = F.length() <= 8 ? ByteVector.SPECIES_64 : ByteVector.SPECIES_128;
-    private static final VectorSpecies<Short> S = F.length() <= 4 ? ShortVector.SPECIES_64
-            : F.length() == 8 ? ShortVector.SPECIES_128 : ShortVector.SPECIES_256;
 
     // Bytes and shorts widened to int lanes without convertShape, whose shared type profile can leave the result's
     // exact type unknown to C2: element i of a full-width vector is spread to int lane i, then masked or sign-extended.
@@ -326,7 +322,9 @@ final class PanamaASHProjection implements VectorUtilSupport.AshProjection {
         private static final float INV254 = 1.0f / 254.0f;
         static final int TILE = 8;
 
-        private final byte[] weights; // rows * padded, row-major, zero padded, plus slack for the last load
+        // rows * padded, row-major, zero padded, plus FB.length() bytes so the last row's full-width masked loads stay in
+        // bounds (a masked load that reaches past the array takes the JDK's slower checked path)
+        private final byte[] weights;
         private final float[] scales;
         private final int rows, columns, padded;
 
@@ -335,7 +333,7 @@ final class PanamaASHProjection implements VectorUtilSupport.AshProjection {
             columns = matrix[0].length;
             if (columns > MAX_COLUMNS) throw new IllegalArgumentException("INT8 accumulator dimension exceeds 65535");
             padded = (columns + I.length() - 1) / I.length() * I.length();
-            weights = new byte[Math.addExact(Math.multiplyExact(rows, padded), B.length())];
+            weights = new byte[Math.addExact(Math.multiplyExact(rows, padded), FB.length())];
             scales = new float[rows];
             for (int r = 0; r < rows; r++) {
                 float[] values = matrix[r];
@@ -476,13 +474,13 @@ final class PanamaASHProjection implements VectorUtilSupport.AshProjection {
      * nearest even), products accumulated in FP32. A query value outside the FP16 range is rejected.
      */
     static final class Fp16 implements VectorUtilSupport.AshProjection {
-        private final short[] weights; // rows * columns, row-major
+        private final short[] weights; // rows * columns, row-major, plus FS.length() shorts of slack, as for Int8
         private final int rows, columns;
 
         Fp16(float[][] matrix) {
             rows = matrix.length;
             columns = matrix[0].length;
-            weights = new short[Math.multiplyExact(rows, columns)];
+            weights = new short[Math.addExact(Math.multiplyExact(rows, columns), FS.length())];
             for (int r = 0; r < rows; r++) {
                 for (int c = 0; c < columns; c++) {
                     float v = matrix[r][c];
