@@ -76,6 +76,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     private final float alpha;
     private final boolean addHierarchy;
     private final boolean refineFinalGraph;
+    // read once, so a management change cannot alter a build in progress
+    private final boolean reconnectOrphans = GraphIndexBuilderConfig.getInstance().isReconnectOrphans();
 
     @VisibleForTesting
     final MutableGraphIndex graph;
@@ -922,7 +924,9 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         }).join();
 
         // pruning can drop the last in-edge of a node, leaving it unreachable from the entry node
-        reconnectOrphans();
+        if (reconnectOrphans) {
+            reconnectOrphans();
+        }
 
         graph.setAllMutationsCompleted();
     }

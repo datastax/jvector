@@ -601,6 +601,24 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
      */
     @Test
     public void testCleanupReconnectsNodesWithNoInEdges() throws IOException {
+        assertEquals("reconnected", 0, cutAndCleanup());
+    }
+
+    /** With reconnection turned off, cleanup() leaves the cut nodes unreachable, as before reconnection existed. */
+    @Test
+    public void testCleanupWithReconnectionOff() throws IOException {
+        var config = io.github.jbellis.jvector.management.GraphIndexBuilderConfig.getInstance();
+        boolean previous = config.isReconnectOrphans();
+        config.setReconnectOrphans(false);
+        try {
+            assertEquals("left unreachable", 5, cutAndCleanup());
+        } finally {
+            config.setReconnectOrphans(previous);
+        }
+    }
+
+    /** Builds a graph, cuts every in-edge to 5 nodes (node 0 among them), runs cleanup(), returns unreachable nodes. */
+    private static int cutAndCleanup() throws IOException {
         var ravv = MockVectorValues.fromValues(createRandomFloatVectors(500, 16, new Random(3)));
         var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
         try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, false)) {
@@ -623,7 +641,11 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
             }
             assertEquals("unreachable before cleanup", 5, unreachable(graph));
             builder.cleanup();
-            assertReachableWithinDegree(graph, "cut nodes");
+            for (var it = graph.getNodes(0); it.hasNext(); ) {
+                int node = it.nextInt();
+                assertTrue("degree of " + node, graph.getNeighborsIterator(0, node).size() <= graph.getDegree(0));
+            }
+            return unreachable(graph);
         }
     }
 
