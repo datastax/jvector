@@ -118,12 +118,15 @@ public class KMeansPlusPlusClusterer {
     static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, int k,
                                             float anisotropicThreshold) {
         return new KMeansPlusPlusClusterer(blocks, pointCount, dimension,
-                                           chooseInitialCentroids(blocks, pointCount, dimension, k), anisotropicThreshold);
+                                           chooseInitialCentroids(blocks, pointCount, dimension, k),
+                                           anisotropicThreshold);
     }
 
-    /** As {@link #ofBlocks(VectorFloat[], int, int, int, float)}, starting from the given centroids (which are copied). */
-    static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, VectorFloat<?> centroids,
-                                            float anisotropicThreshold) {
+    /**
+     * As {@link #ofBlocks(VectorFloat[], int, int, int, float)}, starting from the given centroids (which are copied).
+     */
+    static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension,
+                                            VectorFloat<?> centroids, float anisotropicThreshold) {
         return new KMeansPlusPlusClusterer(blocks, pointCount, dimension, centroids, anisotropicThreshold);
     }
 

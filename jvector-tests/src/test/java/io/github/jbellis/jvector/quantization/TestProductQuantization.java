@@ -176,7 +176,8 @@ public class TestProductQuantization extends RandomizedTest {
         var center = randomVector(getRandom(), dimension);
         int[][] subvectorSizesAndOffsets = getSubvectorSizesAndOffsets(dimension, 6);
         for (int[] sizeAndOffset : subvectorSizesAndOffsets) {
-            var centered = KMeansPlusPlusClusterer.blocks(vectors::get, count, sizeAndOffset[1], sizeAndOffset[0], center);
+            var centered = KMeansPlusPlusClusterer.blocks(vectors::get, count, sizeAndOffset[1], sizeAndOffset[0],
+                                                          center);
             var expected = KMeansPlusPlusClusterer.blocks(i -> VectorUtil.sub(vectors.get(i), center), count,
                                                           sizeAndOffset[1], sizeAndOffset[0], null);
             assertEquals(expected.length, centered.length);
@@ -187,26 +188,44 @@ public class TestProductQuantization extends RandomizedTest {
     }
 
     @Test
-    // Centered anisotropic training must not modify the caller's vectors, and must keep the threshold and the centroid
-    // through refine.
+    // Centered anisotropic training must not modify the caller's vectors, must keep the threshold and the centroid
+    // through refine, and must not lose the centering: with exactly as many distinct points as clusters, every vector
+    // decodes back to itself.
     public void testCenteredAnisotropicTrainingLeavesVectorsUntouched() {
         int dimension = 16;
-        var vectors = createRandomVectors(2000, dimension);
+        var vectors = createRandomVectors(32, dimension);
         vectors.forEach(VectorUtil::l2normalize);
-        List<VectorFloat<?>> before = vectors.stream().<VectorFloat<?>>map(VectorFloat::copy).collect(Collectors.toList());
+        List<VectorFloat<?>> before = vectors.stream().<VectorFloat<?>>map(VectorFloat::copy)
+                .collect(Collectors.toList());
         var ravv = new ListRandomAccessVectorValues(vectors, dimension);
         float threshold = 0.2f;
 
-        var pq = ProductQuantization.compute(ravv, 4, 32, true, threshold);
+        var pq = ProductQuantization.compute(ravv, 4, vectors.size(), true, threshold);
         var refined = pq.refine(ravv);
 
+        var decoded = vectorTypeSupport.createFloatVector(dimension);
         for (var quantization : List.of(pq, refined)) {
             assertEquals(threshold, quantization.getAnisotropicThreshold(), 0f);
             assertEquals(pq.getGlobalCentroid(), quantization.getGlobalCentroid());
+            var cv = (PQVectors) quantization.encodeAll(ravv);
+            for (int i = 0; i < vectors.size(); i++) {
+                quantization.decode(cv.get(i), decoded);
+                for (int d = 0; d < dimension; d++) {
+                    assertEquals("vector " + i + " dimension " + d, vectors.get(i).get(d), decoded.get(d), 1e-3f);
+                }
+            }
         }
         for (int i = 0; i < vectors.size(); i++) {
             assertEquals("training modified vector " + i, before.get(i), vectors.get(i));
         }
+    }
+
+    @Test
+    public void testRefineRejectsOtherDimension() {
+        var ravv = new ListRandomAccessVectorValues(createRandomVectors(512, 8), 8);
+        var pq = ProductQuantization.compute(ravv, 2, 32, true);
+        var other = new ListRandomAccessVectorValues(createRandomVectors(512, 12), 12);
+        assertThrows(IllegalArgumentException.class, () -> pq.refine(other));
     }
 
     @Test
