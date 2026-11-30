@@ -971,13 +971,14 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     /** Marks every node reachable from {@code start} through unmarked nodes, recording each one's parent. */
     private void walk(int start, AtomicFixedBitSet visited, int[] parent) {
         int[] frontier = {start};
-        while (frontier.length > 0) {
-            int[] current = frontier;
-            if (current.length < 256) {
+        int size = 1;
+        while (size > 0) {
+            if (size < 256) {
                 // small frontiers (most resumed walks) are cheaper walked here than handed to the pool
-                int[] next = new int[current.length * graph.getDegree(0)];
+                int[] next = new int[size * graph.getDegree(0)];
                 int count = 0;
-                for (int node : current) {
+                for (int i = 0; i < size; i++) {
+                    int node = frontier[i];
                     for (var it = graph.getNeighborsIterator(0, node); it.hasNext(); ) {
                         int neighbor = it.nextInt();
                         if (!visited.get(neighbor)) {
@@ -987,22 +988,46 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                         }
                     }
                 }
-                frontier = Arrays.copyOf(next, count);
+                frontier = next;
+                size = count;
                 continue;
             }
-            frontier = parallelExecutor.submit(() -> Arrays.stream(current).parallel().flatMap(node -> {
-                int[] found = null;
+            // wide levels: split the frontier into a few chunks per thread, each filling one growable buffer
+            int chunks = Math.min(4 * parallelExecutor.getParallelism(), (size + 255) / 256);
+            int[][] found = new int[chunks][];
+            int[] counts = new int[chunks];
+            int[] current = frontier;
+            int n = size;
+            parallelExecutor.submit(() -> IntStream.range(0, chunks).parallel().forEach(c -> {
+                int from = (int) ((long) n * c / chunks), to = (int) ((long) n * (c + 1) / chunks);
+                int[] buffer = new int[to - from];
                 int count = 0;
-                for (var it = graph.getNeighborsIterator(0, node); it.hasNext(); ) {
-                    int neighbor = it.nextInt();
-                    if (!visited.get(neighbor) && !visited.getAndSet(neighbor)) {
-                        parent[neighbor] = node; // read only after this walk's join
-                        if (found == null) found = new int[it.size()];
-                        found[count++] = neighbor;
+                for (int i = from; i < to; i++) {
+                    int node = current[i];
+                    for (var it = graph.getNeighborsIterator(0, node); it.hasNext(); ) {
+                        int neighbor = it.nextInt();
+                        if (!visited.get(neighbor) && !visited.getAndSet(neighbor)) {
+                            parent[neighbor] = node; // read only after this walk's join
+                            if (count == buffer.length) {
+                                buffer = Arrays.copyOf(buffer, 2 * buffer.length);
+                            }
+                            buffer[count++] = neighbor;
+                        }
                     }
                 }
-                return found == null ? IntStream.empty() : Arrays.stream(found, 0, count);
-            }).toArray()).join();
+                found[c] = buffer;
+                counts[c] = count;
+            })).join();
+            size = 0;
+            for (int count : counts) {
+                size += count;
+            }
+            frontier = new int[size];
+            int at = 0;
+            for (int c = 0; c < chunks; c++) {
+                System.arraycopy(found[c], 0, frontier, at, counts[c]);
+                at += counts[c];
+            }
         }
     }
 
