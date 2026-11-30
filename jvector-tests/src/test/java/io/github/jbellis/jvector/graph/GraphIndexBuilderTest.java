@@ -682,6 +682,37 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         }
     }
 
+    /** Cutting every in-edge to some upper-layer nodes in layer 1 leaves them unreachable there; cleanup() must reconnect them. */
+    @Test
+    public void testCleanupReconnectsUpperLayer() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(3000, 16, new Random(9)));
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, true)) {
+            for (int node = 0; node < ravv.size(); node++) {
+                builder.addGraphNode(node, ravv.getVector(node));
+            }
+            var graph = (OnHeapGraphIndex) builder.getGraph();
+            assertTrue("has a layer 1", graph.getMaxLevel() >= 1 && graph.size(1) > 10);
+            int entry = graph.entryNode().node;
+            var cut = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            for (var it = graph.getNodes(1); it.hasNext() && cut.cardinality() < 3; ) {
+                int node = it.nextInt();
+                if (node != entry) {
+                    cut.set(node);
+                }
+            }
+            for (var it = graph.getNodes(1); it.hasNext(); ) {
+                int node = it.nextInt();
+                if (!cut.get(node)) {
+                    graph.layers[1].replaceDeletedNeighbors(node, cut, new NodeArray(0));
+                }
+            }
+            assertTrue("cut nodes unreachable in layer 1 before cleanup", unreachable(graph, 1) >= 3);
+            builder.cleanup();
+            assertReachableWithinDegree(graph, "layer-1 cut");
+        }
+    }
+
     private static int cutAndCleanup() throws IOException {
         var ravv = MockVectorValues.fromValues(createRandomFloatVectors(500, 16, new Random(3)));
         return cutAndCleanup(ravv, BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN), false);
@@ -750,13 +781,17 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
     }
 
     private static int unreachable(ImmutableGraphIndex graph) throws IOException {
+        return unreachable(graph, 0);
+    }
+
+    private static int unreachable(ImmutableGraphIndex graph, int level) throws IOException {
         try (var view = graph.getView()) {
             var seen = new java.util.BitSet(view.getIdUpperBound());
             var stack = new java.util.ArrayDeque<Integer>();
             seen.set(view.entryNode().node);
             stack.push(view.entryNode().node);
             while (!stack.isEmpty()) {
-                for (var it = view.getNeighborsIterator(0, stack.pop()); it.hasNext(); ) {
+                for (var it = view.getNeighborsIterator(level, stack.pop()); it.hasNext(); ) {
                     int neighbor = it.nextInt();
                     if (!seen.get(neighbor)) {
                         seen.set(neighbor);
@@ -764,16 +799,20 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
                     }
                 }
             }
-            return graph.size(0) - seen.cardinality();
+            return graph.size(level) - seen.cardinality();
         }
     }
 
+    /** Every layer: no node unreachable from the entry node, and no list above that layer's degree. */
     private static void assertReachableWithinDegree(ImmutableGraphIndex graph, String what) throws IOException {
-        assertEquals("unreachable nodes (" + what + ")", 0, unreachable(graph));
-        try (var view = graph.getView()) {
-            for (var it = graph.getNodes(0); it.hasNext(); ) {
-                int node = it.nextInt();
-                assertTrue("degree of " + node + " (" + what + ")", view.getNeighborsIterator(0, node).size() <= graph.getDegree(0));
+        for (int level = 0; level <= graph.getMaxLevel(); level++) {
+            assertEquals("unreachable nodes in layer " + level + " (" + what + ")", 0, unreachable(graph, level));
+            try (var view = graph.getView()) {
+                for (var it = graph.getNodes(level); it.hasNext(); ) {
+                    int node = it.nextInt();
+                    assertTrue("degree of " + node + " in layer " + level + " (" + what + ")",
+                               view.getNeighborsIterator(level, node).size() <= graph.getDegree(level));
+                }
             }
         }
     }

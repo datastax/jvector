@@ -943,37 +943,46 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      */
     private void reconnectOrphans() {
         int upper = graph.getIdUpperBound();
-        int entry = graph.entryNode().node;
         var visited = new AtomicFixedBitSet(upper);
-        int[] parent = new int[upper];
-        parent[entry] = -1; // a new array holds 0, a valid ordinal
-        visited.set(entry);
-        walk(entry, visited, parent);
-
+        int[] parent = new int[upper]; // reused per layer: read only for nodes claimed in the same layer
         var diversity = new VamanaDiversityProvider(scoreProvider, alpha);
+        for (int level = 0; level <= graph.getMaxLevel(); level++) {
+            reconnectOrphans(level, visited, parent, diversity);
+            visited.clear();
+        }
+    }
+
+    /** Makes every node of {@code level} reachable from the entry node in that layer. */
+    private void reconnectOrphans(int level, AtomicFixedBitSet visited, int[] parent, VamanaDiversityProvider diversity) {
+        int upper = graph.getIdUpperBound();
+        int entry = graph.entryNode().node;
+        parent[entry] = -1; // the array may hold another node's id, a valid ordinal
+        visited.set(entry);
+        walk(level, entry, visited, parent);
+
         int orphans = 0, reinserted = 0, unrepaired = 0;
         for (int node = visited.nextClearBit(0); node < upper; node = visited.nextClearBit(node + 1)) {
-            if (!graph.contains(0, node)) {
-                continue; // not a live node
+            if (!graph.contains(level, node)) {
+                continue; // not a live node of this layer
             }
             orphans++;
-            if (reinsertTreeSafe(node, visited, parent, diversity)) {
+            if (reinsertTreeSafe(level, node, visited, parent, diversity)) {
                 reinserted++;
-                walk(node, visited, parent);
+                walk(level, node, visited, parent);
             } else {
                 unrepaired++;
             }
         }
         if (orphans > 0) {
-            logger.debug("Reinserted {} unreachable nodes in layer 0 ({} left unreachable)", reinserted, unrepaired);
+            logger.debug("Reinserted {} unreachable nodes in layer {} ({} left unreachable)", reinserted, level, unrepaired);
         }
         if (unrepaired > 0) {
-            logger.warn("{} nodes are still unreachable from the entry node after reconnection", unrepaired);
+            logger.warn("{} nodes in layer {} are still unreachable from the entry node after reconnection", unrepaired, level);
         }
     }
 
-    /** Marks every node reachable from {@code start} through unmarked nodes, recording each one's parent. */
-    private void walk(int start, AtomicFixedBitSet visited, int[] parent) {
+    /** Marks every node reachable from {@code start} in {@code level} through unmarked nodes, recording parents. */
+    private void walk(int level, int start, AtomicFixedBitSet visited, int[] parent) {
         int[] frontier = {start};
         int size = 1;
         while (size > 0) {
@@ -984,10 +993,10 @@ public class GraphIndexBuilder implements Closeable, Accountable {
             int[] current = frontier;
             int n = size;
             if (chunks == 1) {
-                found[0] = expand(current, 0, n, visited, parent);
+                found[0] = expand(level, current, 0, n, visited, parent);
             } else {
                 parallelExecutor.submit(() -> IntStream.range(0, chunks).parallel().forEach(c ->
-                        found[c] = expand(current, (int) ((long) n * c / chunks), (int) ((long) n * (c + 1) / chunks),
+                        found[c] = expand(level, current, (int) ((long) n * c / chunks), (int) ((long) n * (c + 1) / chunks),
                                           visited, parent))).join();
             }
             size = 0;
@@ -1004,16 +1013,16 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     }
 
     /**
-     * Claims the unmarked neighbors of {@code frontier[from, to)}, recording their parents.
+     * Claims the unmarked neighbors in {@code level} of {@code frontier[from, to)}, recording their parents.
      *
      * @return the claimed nodes after a leading count: {@code {count, node, node, ...}}
      */
-    private int[] expand(int[] frontier, int from, int to, AtomicFixedBitSet visited, int[] parent) {
+    private int[] expand(int level, int[] frontier, int from, int to, AtomicFixedBitSet visited, int[] parent) {
         int[] buffer = new int[1 + (to - from)];
         int count = 0;
         for (int i = from; i < to; i++) {
             int node = frontier[i];
-            for (var it = graph.getNeighborsIterator(0, node); it.hasNext(); ) {
+            for (var it = graph.getNeighborsIterator(level, node); it.hasNext(); ) {
                 int neighbor = it.nextInt();
                 if (!visited.get(neighbor) && !visited.getAndSet(neighbor)) {
                     parent[neighbor] = node; // read only after the walk joins
@@ -1029,50 +1038,38 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     }
 
     /**
-     * Gives the unmarked {@code node} edges from the diverse members of the neighborhood a search for it finds, each
-     * added tree-safely, and makes the closest one its parent.
+     * Gives the unmarked {@code node} edges in {@code level} from the diverse members of the neighborhood a search
+     * for it finds, each added tree-safely, and makes the closest one its parent.
      *
      * @return false if no edge could be added
      */
-    private boolean reinsertTreeSafe(int node, AtomicFixedBitSet visited, int[] parent, VamanaDiversityProvider diversity) {
-        NodeArray candidates;
-        try (var gs = searchers.get()) {
-            gs.setView(graph.getView());
-            var ssp = scoreProvider.searchProviderFor(node);
-            Bits marked = other -> other != node && visited.get(other);
-            // scores can be negative (DOT_PRODUCT on unnormalized vectors), so no threshold
-            var result = gs.search(ssp, beamWidth, beamWidth, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, marked);
-            candidates = new NodeArray(result.getNodes().length);
-            for (var ns : result.getNodes()) {
-                candidates.addInOrder(ns.node, ns.score); // results come best first
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+    private boolean reinsertTreeSafe(int level, int node, AtomicFixedBitSet visited, int[] parent,
+                                     VamanaDiversityProvider diversity) {
+        var candidates = searchMarked(level, node, visited);
         // one diversity score function per orphan, shared by every eviction check
         var nodeSf = scoreProvider.diversityScoreFunctionFor(node);
         int first = -1;
         if (candidates.size() > 0) {
             var selected = new FixedBitSet(candidates.size());
-            diversity.retainDiverse(candidates, graph.getDegree(0), 0, selected);
+            diversity.retainDiverse(candidates, graph.getDegree(level), 0, selected);
             for (int i = 0; i < candidates.size(); i++) {
-                if (selected.get(i) && linkTreeSafe(candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, first < 0)
+                if (selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, first < 0)
                         && first < 0) {
                     first = candidates.getNode(i);
                 }
             }
             // no diverse candidate could take an edge (small or fragmented graphs): any other search result
             for (int i = 0; first < 0 && i < candidates.size(); i++) {
-                if (!selected.get(i) && linkTreeSafe(candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, true)) {
+                if (!selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), nodeSf, parent, true)) {
                     first = candidates.getNode(i);
                 }
             }
         }
         if (first < 0) {
             // then any marked node the orphan already links to
-            for (var it = graph.getNeighborsIterator(0, node); first < 0 && it.hasNext(); ) {
+            for (var it = graph.getNeighborsIterator(level, node); first < 0 && it.hasNext(); ) {
                 int neighbor = it.nextInt();
-                if (visited.get(neighbor) && linkTreeSafe(neighbor, node, nodeSf.similarityTo(neighbor), nodeSf, parent, true)) {
+                if (visited.get(neighbor) && linkTreeSafe(level, neighbor, node, nodeSf.similarityTo(neighbor), nodeSf, parent, true)) {
                     first = neighbor;
                 }
             }
@@ -1086,14 +1083,40 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     }
 
     /**
-     * Adds {@code from -> node} without removing a walk-tree edge: into a free slot, else in place of the farthest
-     * non-tree neighbor that {@code node} makes redundant under the alpha rule, as diversity pruning would. Only when
-     * {@code mustLink} (the node has no link yet) does it fall back to the farthest non-tree neighbor.
+     * Searches {@code level} for {@code node}'s own vector, descending the layers above it as insertion does, and
+     * returns the marked nodes found, best first. The descent carries every node it visits into the layer searched,
+     * the marked entry node among them, so a marked node is always found.
      */
-    private boolean linkTreeSafe(int from, int node, float score, ScoreFunction nodeSf, int[] parent, boolean mustLink) {
-        var it = graph.getNeighborsIterator(0, from);
-        if (it.size() < graph.getDegree(0)) {
-            return graph.replaceEdge(0, from, -1, node, score);
+    private NodeArray searchMarked(int level, int node, AtomicFixedBitSet visited) {
+        var ssp = scoreProvider.searchProviderFor(node);
+        Bits marked = other -> other != node && visited.get(other);
+        try (var gs = searchers.get()) {
+            gs.setView(graph.getView());
+            gs.initializeInternal(ssp, graph.entryNode(), marked);
+            var accepted = Bits.intersectionOf(marked, gs.getView().liveNodes());
+            for (int lvl = graph.entryNode().level; lvl > level; lvl--) {
+                gs.searchOneLayer(ssp, 1, Float.NEGATIVE_INFINITY, lvl, Bits.ALL);
+                gs.setEntryPointsFromPreviousLayer();
+            }
+            // scores can be negative (DOT_PRODUCT on unnormalized vectors), so no threshold
+            gs.searchOneLayer(ssp, beamWidth, Float.NEGATIVE_INFINITY, level, accepted);
+            var candidates = new NodeArray(gs.approximateResults.size());
+            gs.approximateResults.foreach(candidates::insertSorted);
+            return candidates;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * Adds {@code from -> node} in {@code level} without removing a walk-tree edge: into a free slot, else in place
+     * of the farthest non-tree neighbor that {@code node} makes redundant under the alpha rule, as diversity pruning
+     * would. Only when {@code mustLink} (the node has no link yet) does it fall back to the farthest non-tree neighbor.
+     */
+    private boolean linkTreeSafe(int level, int from, int node, float score, ScoreFunction nodeSf, int[] parent, boolean mustLink) {
+        var it = graph.getNeighborsIterator(level, from);
+        if (it.size() < graph.getDegree(level)) {
+            return graph.replaceEdge(level, from, -1, node, score);
         }
         // compare in one score space: the diversity scores from "from", as pruning does
         var fromSf = scoreProvider.diversityScoreFunctionFor(from);
@@ -1119,7 +1142,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         if (evict < 0 && mustLink) {
             evict = fallback;
         }
-        return evict >= 0 && graph.replaceEdge(0, from, evict, node, score);
+        return evict >= 0 && graph.replaceEdge(level, from, evict, node, score);
     }
 
     private void improveConnections(int node) {
