@@ -96,6 +96,7 @@ jobs:
             fi
             echo "ref=$tag" >> "$GITHUB_OUTPUT"
             echo "version=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+            echo "title=$tag" >> "$GITHUB_OUTPUT"
           else
             echo "ref=main" >> "$GITHUB_OUTPUT"
             echo "version=dev" >> "$GITHUB_OUTPUT"
@@ -118,8 +119,15 @@ jobs:
         env:
           DOCS_GIT_REF: ${{ steps.version.outputs.ref }}
           VERSION: ${{ steps.version.outputs.version }}
+          TITLE: ${{ steps.version.outputs.title }}
           LATEST: ${{ steps.version.outputs.latest }}
         run: |
+          # The picker shows the exact release (4.1.0-rc.1), and main shows the
+          # release it is building toward (4.1.0-rc.2 (dev)).
+          if [ -z "$TITLE" ]; then
+            next=$(sed -n 's:.*<revision>\(.*\)</revision>.*:\1:p' pom.xml | head -1)
+            TITLE="${next%-SNAPSHOT} (dev)"
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch origin gh-pages:gh-pages || true
@@ -131,10 +139,10 @@ jobs:
             fi
           fi
           if [ "$LATEST" = "true" ]; then
-            mike deploy --push --update-aliases "$VERSION" latest
+            mike deploy --push --title "$TITLE" --update-aliases "$VERSION" latest
             mike set-default --push latest
           else
-            mike deploy --push "$VERSION"
+            mike deploy --push --title "$TITLE" "$VERSION"
             # Until the first release is published, the site opens on dev.
             if ! mike list --json | python3 -c 'import json,sys; sys.exit(0 if any("latest" in v["aliases"] for v in json.load(sys.stdin)) else 1)'; then
               mike set-default --push "$VERSION"

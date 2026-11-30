@@ -32,8 +32,10 @@ import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Times PQ code-pair scoring as graph construction uses it: {@code diversityFunctionFor(a).similarityTo(b)}
- * for random pairs of saved (encodeAll) or in-progress (MutablePQVectors) codes. Pick the provider with
+ * Times PQ diversity scoring, {@code diversityFunctionFor(a).similarityTo(b)}, on saved (encodeAll) or in-progress
+ * (MutablePQVectors) codes. {@code pruneScore} scores as graph construction does: each prune compares a few
+ * candidates with the same selected neighbors. {@code pairScore} scores random pairs, each its own prune, so codes
+ * that decode once per prune decode both vectors for every pair: their worst case. Pick the provider with
  * {@code -jvmArgsAppend -Djvector.vectorization_provider=native} (or panama).
  */
 @BenchmarkMode(Mode.AverageTime)
@@ -46,6 +48,8 @@ import java.util.concurrent.TimeUnit;
 public class PQDiversityBenchmark {
     private static final VectorTypeSupport VTS = VectorizationProvider.getInstance().getVectorTypeSupport();
     private static final int PAIRS = 4096;
+    // Per prune: candidates, each compared with the same selected neighbors.
+    private static final int PRUNES = 256, CANDIDATES = 8, SELECTED = 12;
 
     /** Dimension and subspace count, as "dimension/M". */
     @Param({"64/64", "64/32", "64/8",
@@ -67,7 +71,7 @@ public class PQDiversityBenchmark {
     private int vectorCount;
 
     private PQVectors pqVectors;
-    private int[] left, right;
+    private int[] left, right, pruneCandidates, pruneSelected;
 
     @Setup
     public void setup() {
@@ -95,6 +99,10 @@ public class PQDiversityBenchmark {
             left[i] = random.nextInt(vectorCount);
             right[i] = random.nextInt(vectorCount);
         }
+        pruneCandidates = new int[PRUNES * CANDIDATES];
+        pruneSelected = new int[PRUNES * SELECTED];
+        for (int i = 0; i < pruneCandidates.length; i++) pruneCandidates[i] = random.nextInt(vectorCount);
+        for (int i = 0; i < pruneSelected.length; i++) pruneSelected[i] = random.nextInt(vectorCount);
         // Build the codebook layout or pair table before timing.
         pqVectors.diversityFunctionFor(0, vsf).similarityTo(1);
     }
@@ -104,7 +112,22 @@ public class PQDiversityBenchmark {
     public float pairScore() {
         float sum = 0;
         for (int i = 0; i < PAIRS; i++) {
+            pqVectors.beginDiversityPrune();
             sum += pqVectors.diversityFunctionFor(left[i], vsf).similarityTo(right[i]);
+        }
+        return sum;
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(PRUNES * CANDIDATES * SELECTED)
+    public float pruneScore() {
+        float sum = 0;
+        for (int p = 0; p < PRUNES; p++) {
+            pqVectors.beginDiversityPrune();
+            for (int c = 0; c < CANDIDATES; c++) {
+                var scores = pqVectors.diversityFunctionFor(pruneCandidates[p * CANDIDATES + c], vsf);
+                for (int n = 0; n < SELECTED; n++) sum += scores.similarityTo(pruneSelected[p * SELECTED + n]);
+            }
         }
         return sum;
     }

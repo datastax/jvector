@@ -58,7 +58,7 @@ public class MutablePQVectors extends PQVectors implements MutableCompressedVect
     /** Cached vector storage, the centroid-pair tables created so far and the model's live total. */
     @Override
     public long ramBytesUsed() {
-        return retainedBytes + pairTableBytes() + pq.ramBytesUsed();
+        return retainedBytes + pairTableBytes() + diversityDecoderBytes() + pq.ramBytesUsed();
     }
 
     @Override

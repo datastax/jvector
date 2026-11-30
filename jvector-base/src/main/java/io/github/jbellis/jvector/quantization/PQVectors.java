@@ -53,6 +53,10 @@ public abstract class PQVectors implements CompressedVectors {
     // product and cosine, index 1 squared distance. Created on first use and kept with these vectors, not the model,
     // so a model shared with searchers does not keep a build's tables.
     private final AtomicReferenceArray<VectorFloat<?>> pairTables = new AtomicReferenceArray<>(2);
+    // Decode-once diversity scorers (see PQDiversityDecoder) by similarity, created on first use; a set bit in
+    // noDiversityDecoder marks a similarity whose codes the pair kernel scores instead.
+    private final AtomicReferenceArray<PQDiversityDecoder> diversityDecoders = new AtomicReferenceArray<>(VectorSimilarityFunction.values().length);
+    private volatile int noDiversityDecoder;
 
     protected PQVectors(ProductQuantization pq) {
         this.pq = pq;
@@ -79,14 +83,16 @@ public abstract class PQVectors implements CompressedVectors {
     }
 
     /**
-     * Drops the build-time caches (the centroid-pair tables, and the model's padded codebook copy), which only
-     * diversity scoring during a build reads, so vectors kept for search after a build do not hold them. They are
-     * created again if diversity is scored later. Call only when no diversity scoring runs concurrently.
+     * Drops the build-time caches (the centroid-pair tables, the decode-once diversity scorers and the model's padded
+     * codebook copy), which only diversity scoring during a build reads, so vectors kept for search after a build do
+     * not hold them. They are created again if diversity is scored later. Call only when no diversity scoring runs
+     * concurrently: builds that run at the same time may share a model, but not one PQVectors.
      */
     public void releaseBuildCaches() {
         synchronized (pairTables) {
             for (int i = 0; i < pairTables.length(); i++) pairTables.set(i, null);
         }
+        for (int i = 0; i < diversityDecoders.length(); i++) diversityDecoders.set(i, null);
         pq.releaseBuildCaches();
     }
 
@@ -356,16 +362,61 @@ public abstract class PQVectors implements CompressedVectors {
         }
     }
 
+    /**
+     * Starts a new diversity prune on this thread: {@link #diversityFunctionFor} may reuse the vectors it decoded
+     * within a prune, never across prunes.
+     */
+    public void beginDiversityPrune() {
+        for (int i = 0; i < diversityDecoders.length(); i++) {
+            var decoder = diversityDecoders.get(i);
+            if (decoder != null) decoder.reset();
+        }
+    }
+
+    /** The decoder for the similarity, or null when the pair kernel scores these codes. */
+    PQDiversityDecoder diversityDecoder(VectorSimilarityFunction similarityFunction) {
+        int i = similarityFunction.ordinal();
+        var decoder = diversityDecoders.get(i);
+        if (decoder != null || (noDiversityDecoder & (1 << i)) != 0) return decoder;
+        decoder = PQDiversityDecoder.create(this, similarityFunction);
+        if (decoder == null) {
+            synchronized (diversityDecoders) {
+                noDiversityDecoder |= 1 << i;
+            }
+        } else if (!diversityDecoders.compareAndSet(i, null, decoder)) {
+            // Another thread created one first: share it, so the threads' rows keep one owner.
+            decoder = diversityDecoders.get(i);
+        }
+        return decoder;
+    }
+
+    /**
+     * {@inheritDoc}
+     * <p>
+     * <b>May return a function the thread reuses:</b> the thread's next call can repoint it to the new node, so never
+     * hold two at once. For example, after {@code a = diversityFunctionFor(5, vsf); b = diversityFunctionFor(9, vsf)},
+     * {@code a} may score node 9.
+     * <p>
+     * For graph construction, which calls it through {@code GraphIndexBuilder} and {@code BuildScoreProvider}: the
+     * returned function may reuse vectors decoded earlier in the same diversity prune (see {@link #beginDiversityPrune}).
+     * Use it only on the thread that created it, within the current prune, and only until that thread's next call (which
+     * may reuse it), and don't change codes ({@code encodeAndSet}, {@code setZero}) during the prune.
+     */
     @Override
     public ScoreFunction.ApproximateScoreFunction diversityFunctionFor(int node1, VectorSimilarityFunction similarityFunction) {
         // A build makes one of these per candidate for a few comparisons, so it does no setup: each comparison
-        // reads these vectors' centroid-pair table (wide subspaces) or the model's codebooks.
-        var node1Chunk = getChunk(node1);
-        var node1Offset = getOffsetInChunk(node1);
+        // reads these vectors' centroid-pair table (wide subspaces), rows decoded once per prune (PQDiversityDecoder),
+        // or the model's codebooks.
         // The table path is a separate copy of the switch below, so each lambda calls one scorer and stays small
         // enough for the JIT to inline.
         var table = pairTable(similarityFunction);
-        if (table != null) return tableDiversityFunctionFor(node1Chunk, node1Offset, similarityFunction, table);
+        if (table != null) {
+            return tableDiversityFunctionFor(getChunk(node1), getOffsetInChunk(node1), similarityFunction, table);
+        }
+        var decoder = diversityDecoder(similarityFunction);
+        if (decoder != null) return decoder.scoreFunctionFor(node1);
+        var node1Chunk = getChunk(node1);
+        var node1Offset = getOffsetInChunk(node1);
         var layout = pq.codebookLayout();
         int clusterCount = pq.getClusterCount();
 
@@ -566,7 +617,18 @@ public abstract class PQVectors implements CompressedVectors {
      */
     @Override
     public long ramBytesUsed() {
-        return pq.ramBytesUsed() + storageBytes() + pairTableBytes();
+        return pq.ramBytesUsed() + storageBytes() + pairTableBytes() + diversityDecoderBytes();
+    }
+
+    /** The decode-once diversity scorers' slots and the scorers themselves (their scratch is per thread, not here). */
+    protected long diversityDecoderBytes() {
+        long bytes = RamUsageEstimator.shallowSizeOf(diversityDecoders)
+                + RamUsageEstimator.sizeOfArray(diversityDecoders.length(), RamUsageEstimator.NUM_BYTES_OBJECT_REF);
+        for (int i = 0; i < diversityDecoders.length(); i++) {
+            var decoder = diversityDecoders.get(i);
+            if (decoder != null) bytes += decoder.ramBytesUsed();
+        }
+        return bytes;
     }
 
     /**
