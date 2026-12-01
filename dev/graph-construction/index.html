@@ -596,6 +596,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#reconnecting-unreachable-nodes" class="md-nav__link">
+    <span class="md-ellipsis">
+      Reconnecting unreachable nodes
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#settings" class="md-nav__link">
     <span class="md-ellipsis">
       Settings
@@ -1660,6 +1669,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#reconnecting-unreachable-nodes" class="md-nav__link">
+    <span class="md-ellipsis">
+      Reconnecting unreachable nodes
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#settings" class="md-nav__link">
     <span class="md-ellipsis">
       Settings
@@ -1735,7 +1753,9 @@ many threads can insert at once, and a graph can keep growing after it is first 
 </tbody>
 </table>
 <p><code>cleanup()</code> must run before a graph is written or handed to readers: it removes deleted nodes,
-optionally refines the graph (below) and trims every neighbor list back to the maximum degree.</p>
+optionally refines the graph (below), trims every neighbor list back to the maximum degree, and then
+reconnects any node that pruning left unreachable (see
+<a href="#reconnecting-unreachable-nodes">Reconnecting unreachable nodes</a>).</p>
 <p><code>StreamingASHIndex</code> can start with a trained model or cold. A cold index records the vectors it
 is given and answers searches by scoring them exactly, while it keeps a uniform sample. Once
 enough have arrived it trains its first model on the sample (or fixes a random projection), then
@@ -1836,6 +1856,21 @@ JMX), or per builder through the deprecated constructors that take <code>addHier
 <code>refineFinalGraph</code>. In BenchYAML they are <code>addHierarchy</code> and <code>refineFinalGraph</code>, and
 <code>upperLayerDegree</code> sets a different maximum degree for the upper layers; in the API,
 <code>GraphIndexBuilder.builder(scoreProvider, dimension, maxDegrees)</code> takes one degree per layer.</p>
+<h2 id="reconnecting-unreachable-nodes">Reconnecting unreachable nodes<a class="headerlink" href="#reconnecting-unreachable-nodes" title="Permanent link">&para;</a></h2>
+<p>Pruning a neighbor list can drop the last edge that leads to a node, and no search can return a
+node it cannot reach. At the end of <code>cleanup()</code>, JVector walks each layer from the entry node and
+reinserts every node the walk did not reach: reached nodes nearby get edges to it, and it gets edges
+back to them, so searches can both enter and leave its neighborhood. After <code>cleanup()</code>, every node
+in every layer is reachable from the entry node. The repair never removes an edge another node
+needs to stay reachable, keeps the maximum degree, and moves no node between layers.</p>
+<p>It is on by default and runs only when nodes are unreachable, which pruning causes in most large
+graphs. At 1M vectors it typically adds 0.2–0.6 s to <code>cleanup()</code>, more when pruning strands many
+nodes (about 6 s for 8,400 nodes on 8 cores); at 10M it added under 2 s. Turn it off JVM-wide with
+<code>-Djvector.reconnectOrphans=false</code> or <code>GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)</code>
+(also over JMX); each builder reads the setting when it is created.</p>
+<p>It runs only inside <code>cleanup()</code>. Calling <code>removeDeletedNodes()</code> on its own, or merging indexes with
+<code>OnDiskGraphIndexCompactor</code>, does not reconnect nodes; call <code>cleanup()</code> when every node must stay
+reachable.</p>
 <h2 id="settings">Settings<a class="headerlink" href="#settings" title="Permanent link">&para;</a></h2>
 <p>Degree, beam width, neighbor overflow and alpha trade build time and size against recall; see
 <a href="../tuning/#construction-settings">Tuning construction and search</a>.</p>

@@ -1762,6 +1762,13 @@ setting at a time.</p>
 <td>on</td>
 <td>During cleanup, searches again for the neighbors of the nodes in the upper layers. Runs only on hierarchical graphs.</td>
 </tr>
+<tr>
+<td>Reconnection</td>
+<td><code>GraphIndexBuilderConfig</code> (<code>-Djvector.reconnectOrphans</code>)</td>
+<td>—</td>
+<td>on</td>
+<td>At the end of cleanup, reconnects any node pruning left unreachable from the entry node; see <a href="../graph-construction/#reconnecting-unreachable-nodes">Reconnecting unreachable nodes</a>.</td>
+</tr>
 </tbody>
 </table>
 <p>Construction scoring can use full vectors or compact codes. Building from ASH codes
