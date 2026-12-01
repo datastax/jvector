@@ -16,6 +16,9 @@
 
 package io.github.jbellis.jvector.graph.disk;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
@@ -143,6 +146,28 @@ public class PQRetrainer {
         log.info("Trained a {}-subspace PQ on {} sampled vectors in {}ms",
                  subspaceCount, trainingVectors.size(), (System.nanoTime() - t0) / 1_000_000L);
         return result;
+    }
+
+    /**
+     * An ASH model of {@code bitsPerDimension} bits per dimension, trained on the same balanced sample as
+     * {@link #train}: one landmark, the ITQ rotation, codes of every dimension. Null when there is nothing to sample.
+     */
+    public AsymmetricHashing trainAsh(VectorSimilarityFunction similarityFunction, int bitsPerDimension, ForkJoinPool pool) {
+        List<SampleRef> samples = sampleBalanced(ProductQuantization.MAX_PQ_TRAINING_SET_SIZE);
+        if (samples.isEmpty()) return null;
+        samples.sort(Comparator.comparingInt((SampleRef r) -> r.source).thenComparingInt(r -> r.node));
+        long t0 = System.nanoTime();
+        List<VectorFloat<?>> trainingVectors = extractVectorsSequential(samples);
+        var ravv = new ListRandomAccessVectorValues(trainingVectors, dimension);
+        try {
+            var ash = AsymmetricHashing.initialize(ravv, similarityFunction, AsymmetricHashing.ITQ,
+                                                   AsymmetricHashing.HEADER_BITS + bitsPerDimension * dimension, 1, bitsPerDimension, pool);
+            log.info("Trained a {}-bit ASH model on {} sampled vectors in {}ms", bitsPerDimension, trainingVectors.size(),
+                     (System.nanoTime() - t0) / 1_000_000L);
+            return ash;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private static final int CLUSTERS = 256;

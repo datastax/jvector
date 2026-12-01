@@ -16,6 +16,13 @@
 
 package io.github.jbellis.jvector.graph.disk;
 
+import java.util.concurrent.ForkJoinPool;
+import io.github.jbellis.jvector.quantization.AsymmetricHashing;
+import io.github.jbellis.jvector.quantization.ASHVectors;
+import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.graph.similarity.QueryPreparer;
+import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
+import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteOrder;
@@ -29,6 +36,7 @@ import java.util.*;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
+import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
@@ -76,6 +84,10 @@ final class HubMap implements AutoCloseable {
     final int[][] adjacency;
     final VectorFloat<?>[] vectors;
     final float[][] norms;          // COSINE only: |v| per position
+    // The hubs as ASH codes, per level (see encodeHubs): the beams and descents then score a node's exact vector
+    // against hub codes with the asymmetric kernel, in place of a float dot product per hub; null = exact vectors.
+    AsymmetricHashing ash;
+    ASHVectors[] codes;
     // level-1 vectors: read-only file mapping, row = position, in chunks
     private MappedByteBuffer[] level1Chunks;
     private FloatBuffer[] level1Floats;
@@ -101,12 +113,28 @@ final class HubMap implements AutoCloseable {
     final class Scorer {
         private final VectorFloat<?> query = vectorTypeSupport.createFloatVector(dimension);
         private float queryNorm;
+        // ASH: the query rotated once per setQuery, and a score function per level over that preparation
+        private QueryPreparer preparer;
+        private PreparedQuery prepared;
+        private ScoreFunction.ApproximateScoreFunction[] codeScores;
         // a mapped level-1 vector is copied out before scoring (the kernels take heap vectors)
         private final float[] row = new float[dimension];
         private final VectorFloat<?> rowVector = vectorTypeSupport.createFloatVector(row);
-        private FloatBuffer[] views;    // this thread's views of the level-1 chunks (own position)
+        private final Level1Rows rows = new Level1Rows();
 
         void setQuery(VectorFloat<?> q) {
+            if (codes != null) {
+                if (preparer == null) {
+                    preparer = codes[1].queryPreparer();
+                    prepared = preparer.newState();
+                    codeScores = new ScoreFunction.ApproximateScoreFunction[codes.length];
+                }
+                preparer.prepare(q, prepared);
+                for (int level = 1; level < codes.length; level++) {
+                    codeScores[level] = codes[level] == null ? null : codes[level].scoreFunctionFor(prepared);
+                }
+                return;
+            }
             query.copyFrom(q, 0, 0, dimension);
             queryNorm = cosine ? (float) Math.sqrt(VectorUtil.dotProduct(q, q)) : 1f;
         }
@@ -117,13 +145,7 @@ final class HubMap implements AutoCloseable {
         private final float[] bulkScores = new float[BULK];
 
         private void readRow(int position, float[] dst) {
-            if (views == null) {
-                views = new FloatBuffer[level1Floats.length];
-                for (int i = 0; i < views.length; i++) views[i] = level1Floats[i].duplicate();
-            }
-            FloatBuffer b = views[position / level1ChunkRows];
-            b.position((position % level1ChunkRows) * dimension);
-            b.get(dst);
+            rows.into(position, dst);
         }
 
         /**
@@ -133,7 +155,7 @@ final class HubMap implements AutoCloseable {
          * several rows per pass, as the search path scores an expansion's neighbours.
          */
         void scoreBulk(int level, int[] positions, int count, float[] results) {
-            if (level != 1 || level1Floats == null) {
+            if (codeScores != null || level != 1 || level1Floats == null) {
                 for (int i = 0; i < count; i++) results[i] = score(level, positions[i]);
                 return;
             }
@@ -163,6 +185,9 @@ final class HubMap implements AutoCloseable {
 
         /** Higher is closer. */
         float score(int level, int position) {
+            if (codeScores != null) {
+                return codeScores[level].similarityTo(position);
+            }
             VectorFloat<?> v = vectors[level];
             int o = position * dimension;
             if (level == 1 && level1Floats != null) {
@@ -183,6 +208,117 @@ final class HubMap implements AutoCloseable {
 
     Scorer scorer() {
         return new Scorer();
+    }
+
+    /**
+     * Encodes every hub as an ASH code of {@code bitsPerDimension} bits per dimension: one model, trained on a sample
+     * of the level-1 hubs, encodes every level. The scorers then estimate a node's similarity to a hub from the
+     * node's exact vector and the hub's code (the asymmetric kernel, on the similarity's own scale), which decides
+     * cells and probes as the exact scores did; the exact vectors stay for the walk's other uses.
+     */
+    void encodeHubs(int bitsPerDimension, ForkJoinPool pool) throws IOException {
+        long t0 = System.nanoTime();
+        int encodedBits = AsymmetricHashing.HEADER_BITS + bitsPerDimension * dimension;
+        ash = AsymmetricHashing.initialize(new HubVectors(1), similarityFunction, AsymmetricHashing.ITQ, encodedBits, 1,
+                                           bitsPerDimension, pool);
+        codes = new ASHVectors[topLevel + 1];
+        long hubs = 0;
+        for (int level = 1; level <= topLevel; level++) {
+            if (nodes[level] == null || nodes[level].length == 0) continue;
+            codes[level] = ash.encodeAll(new HubVectors(level), pool);
+            hubs += nodes[level].length;
+        }
+        long codeBytes = 0;
+        for (ASHVectors c : codes) if (c != null) codeBytes += c.ramBytesUsed();
+        log.info("Hub map: {} hubs encoded as {}-bit ASH codes ({} MB) in {} ms; the exact hub vectors are released", hubs, bitsPerDimension,
+                 codeBytes >> 20, (System.nanoTime() - t0) / 1_000_000);
+        // the scorers read the codes from here on: the mapped level-1 vectors, the heap levels and the norms go
+        releaseLevel1Mapping();
+        Arrays.fill(vectors, null);
+        Arrays.fill(norms, null);
+    }
+
+    /** One level's hub vectors as value-shared vector values: each copy reads the mapped level-1 rows through its own views. */
+    private final class HubVectors implements RandomAccessVectorValues {
+        private final int level;
+        private final VectorFloat<?> buffer = vectorTypeSupport.createFloatVector(dimension);
+        private final Level1Rows rows = new Level1Rows();
+
+        HubVectors(int level) {
+            this.level = level;
+        }
+
+        @Override
+        public int size() {
+            return nodes[level].length;
+        }
+
+        @Override
+        public int dimension() {
+            return dimension;
+        }
+
+        @Override
+        public VectorFloat<?> getVector(int position) {
+            getVectorInto(position, buffer, 0);
+            return buffer;
+        }
+
+        @Override
+        public void getVectorInto(int position, VectorFloat<?> dst, int offset) {
+            if (level == 1 && level1Floats != null) {
+                rows.into(position, dst, offset);
+            } else {
+                dst.copyFrom(vectors[level], position * dimension, offset, dimension);
+            }
+        }
+
+        @Override
+        public boolean isValueShared() {
+            return true;
+        }
+
+        @Override
+        public RandomAccessVectorValues copy() {
+            return new HubVectors(level);
+        }
+    }
+
+    /**
+     * One reader's views of the mapped level-1 rows: the views are created on first use and kept, and a row is copied
+     * out in bulk. Not shared between threads, since a view carries the position of the row being read; every scorer
+     * and every copy of the hub vectors holds its own.
+     */
+    private final class Level1Rows {
+        private FloatBuffer[] views;
+        private final float[] row = new float[dimension];
+        private final VectorFloat<?> rowVector = vectorTypeSupport.createFloatVector(row);
+
+        private FloatBuffer buffer(int position) {
+            if (views == null) {
+                views = new FloatBuffer[level1Floats.length];
+                for (int i = 0; i < views.length; i++) views[i] = level1Floats[i].duplicate();
+            }
+            FloatBuffer b = views[position / level1ChunkRows];
+            b.position((position % level1ChunkRows) * dimension);
+            return b;
+        }
+
+        /** Row {@code position} into {@code dst}, which holds one row. */
+        void into(int position, float[] dst) {
+            buffer(position).get(dst);
+        }
+
+        /** Row {@code position} into {@code dst} at {@code offset}, straight into its array where it has one. */
+        void into(int position, VectorFloat<?> dst, int offset) {
+            FloatBuffer b = buffer(position);
+            if (dst instanceof FloatArray) {
+                b.get(((FloatArray) dst).array(), offset, dimension);
+            } else {
+                b.get(row);
+                dst.copyFrom(rowVector, 0, offset, dimension);
+            }
+        }
     }
 
     /** Position of node id {@code node} in {@code level}, or -1 if the node is not on that level. */
@@ -304,8 +440,7 @@ final class HubMap implements AutoCloseable {
         }
     }
 
-    @Override
-    public void close() {
+    private void releaseLevel1Mapping() {
         if (level1Chunks != null) {
             for (int i = 0; i < level1Chunks.length; i++) {
                 if (level1Chunks[i] != null && UNSAFE != null) {
@@ -329,6 +464,11 @@ final class HubMap implements AutoCloseable {
         }
     }
 
+    @Override
+    public void close() {
+        releaseLevel1Mapping();
+    }
+
     /** Heap the map holds: the per-level node, adjacency and degree tables, the resident level vectors and norms. */
     long ramBytesUsed() {
         long size = RamUsageEstimator.shallowSizeOf(this) + OnDiskGraphIndexCompactor.sizeOfInts(degree)
@@ -339,6 +479,11 @@ final class HubMap implements AutoCloseable {
         if (norms != null) {
             for (float[] n : norms) {
                 if (n != null) size += RamUsageEstimator.sizeOf(n);
+            }
+        }
+        if (codes != null) {
+            for (ASHVectors c : codes) {
+                if (c != null) size += c.ramBytesUsed();
             }
         }
         return size;

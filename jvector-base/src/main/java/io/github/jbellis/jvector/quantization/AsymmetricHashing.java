@@ -2465,7 +2465,7 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
     /**
      * IEEE-754 binary16 round-to-nearest-even conversion.
      */
-    private static int floatToHalfBits(float value) {
+    static int floatToHalfBits(float value) {
         int bits = Float.floatToRawIntBits(value);
         int sign = (bits >>> 16) & 0x8000;
         int abs = bits & 0x7FFF_FFFF;
@@ -2527,7 +2527,7 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
         return sign | (exp << 10) | halfMant;
     }
 
-    private static float halfBitsToFloat(int half) {
+    static float halfBitsToFloat(int half) {
         int h = half & 0xFFFF;
         int sign = (h & 0x8000) << 16;
         int exp = (h >>> 10) & 0x1F;
