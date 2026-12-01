@@ -313,6 +313,11 @@ public class OnHeapGraphIndex implements MutableGraphIndex {
     }
 
     @Override
+    public boolean replaceEdge(int level, int fromNode, int evictNode, int toNode, float score) {
+        return layers[level].replaceEdge(fromNode, evictNode, toNode, score);
+    }
+
+    @Override
     public String toString() {
         return String.format("OnHeapGraphIndex(size=%d, entryPoint=%s)", size(0), entryPoint.get());
     }

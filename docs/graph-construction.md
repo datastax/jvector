@@ -16,7 +16,9 @@ many threads can insert at once, and a graph can keep growing after it is first 
 | **Continue a graph** | `GraphIndexBuilder.builder(scoreProvider, dimension, existingGraph)` | Add to a graph that was built or loaded earlier |
 
 `cleanup()` must run before a graph is written or handed to readers: it removes deleted nodes,
-optionally refines the graph (below) and trims every neighbor list back to the maximum degree.
+optionally refines the graph (below), trims every neighbor list back to the maximum degree, and then
+reconnects any node that pruning left unreachable (see
+[Reconnecting unreachable nodes](#reconnecting-unreachable-nodes)).
 
 `StreamingASHIndex` can start with a trained model or cold. A cold index records the vectors it
 is given and answers searches by scoring them exactly, while it keeps a uniform sample. Once
@@ -61,6 +63,25 @@ JMX), or per builder through the deprecated constructors that take `addHierarchy
 `refineFinalGraph`. In BenchYAML they are `addHierarchy` and `refineFinalGraph`, and
 `upperLayerDegree` sets a different maximum degree for the upper layers; in the API,
 `GraphIndexBuilder.builder(scoreProvider, dimension, maxDegrees)` takes one degree per layer.
+
+## Reconnecting unreachable nodes
+
+Pruning a neighbor list can drop the last edge that leads to a node, and no search can return a
+node it cannot reach. At the end of `cleanup()`, JVector walks each layer from the entry node and
+reinserts every node the walk did not reach: reached nodes nearby get edges to it, and it gets edges
+back to them, so searches can both enter and leave its neighborhood. After `cleanup()`, every node
+in every layer is reachable from the entry node. The repair never removes an edge another node
+needs to stay reachable, keeps the maximum degree, and moves no node between layers.
+
+It is on by default and runs only when nodes are unreachable, which pruning causes in most large
+graphs. At 1M vectors it typically adds 0.2–0.6 s to `cleanup()`, more when pruning strands many
+nodes (about 6 s for 8,400 nodes on 8 cores); at 10M it added under 2 s. Turn it off JVM-wide with
+`-Djvector.reconnectOrphans=false` or `GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)`
+(also over JMX); each builder reads the setting when it is created.
+
+It runs only inside `cleanup()`. Calling `removeDeletedNodes()` on its own, or merging indexes with
+`OnDiskGraphIndexCompactor`, does not reconnect nodes; call `cleanup()` when every node must stay
+reachable.
 
 ## Settings
 

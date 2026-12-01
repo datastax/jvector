@@ -72,6 +72,20 @@ public interface GraphIndexBuilderSettings {
      */
     void setRefineFinalGraph(boolean refineFinalGraph);
 
+    /**
+     * Returns whether {@code cleanup()} reconnects the nodes, in any layer, that pruning left unreachable from the entry
+     * node.
+     * The default comes from the {@code jvector.reconnectOrphans} system property ({@code true} if unset).
+     */
+    boolean isReconnectOrphans();
+
+    /**
+     * Enables or disables reconnecting unreachable nodes for builders created after this call.
+     *
+     * @param reconnectOrphans {@code true} to reconnect (default), {@code false} to leave them as they are
+     */
+    void setReconnectOrphans(boolean reconnectOrphans);
+
     // ── Write path ────────────────────────────────────────────────────────────
 
     /**

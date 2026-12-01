@@ -101,6 +101,7 @@ public class GraphIndexBuilderConfig implements GraphIndexBuilderSettings, Manag
 
     private volatile boolean addHierarchy = true;
     private volatile boolean refineFinalGraph = true;
+    private volatile boolean reconnectOrphans = Boolean.parseBoolean(System.getProperty("jvector.reconnectOrphans", "true"));
     private volatile boolean parallelBuild = false;
     private volatile String buildCompressionType = CompressionType.NONE.name();
 
@@ -145,6 +146,20 @@ public class GraphIndexBuilderConfig implements GraphIndexBuilderSettings, Manag
         this.refineFinalGraph = refineFinalGraph;
         if (previous != refineFinalGraph) {
             logger.info("JMX: refineFinalGraph changed {} → {}", previous, refineFinalGraph);
+        }
+    }
+
+    @Override
+    public boolean isReconnectOrphans() {
+        return reconnectOrphans;
+    }
+
+    @Override
+    public void setReconnectOrphans(boolean reconnectOrphans) {
+        boolean previous = this.reconnectOrphans;
+        this.reconnectOrphans = reconnectOrphans;
+        if (previous != reconnectOrphans) {
+            logger.info("JMX: reconnectOrphans changed {} → {}", previous, reconnectOrphans);
         }
     }
 

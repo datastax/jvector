@@ -517,4 +517,613 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         }
         assertTrue("only " + refined + " of " + positions.length + " builds refined the node", refined >= 4);
     }
+
+    /**
+     * Pruning alone leaves nodes unreachable at a small degree. The same graph is built twice, sequentially so both
+     * builds match: with reconnection off to show the orphans exist, then on, when none may remain in any layer.
+     * Parallel builds are checked too.
+     */
+    @Test
+    public void testPruningOrphansAreReconnected() throws IOException {
+        var config = io.github.jbellis.jvector.management.GraphIndexBuilderConfig.getInstance();
+        boolean previous = config.isReconnectOrphans();
+        try {
+            for (boolean addHierarchy : new boolean[] {false, true}) {
+                int orphansWithoutRepair = 0;
+                for (int seed = 0; seed < 3; seed++) {
+                    var ravv = MockVectorValues.fromValues(createRandomFloatVectors(2000, 8, new Random(100 + seed)));
+                    String what = "hierarchy=" + addHierarchy + ", seed=" + seed;
+                    config.setReconnectOrphans(false);
+                    try (var builder = sequentialBuild(ravv, VectorSimilarityFunction.EUCLIDEAN, 4, addHierarchy)) {
+                        orphansWithoutRepair += unreachableInAnyLayer(builder.getGraph());
+                    }
+                    config.setReconnectOrphans(true);
+                    try (var builder = sequentialBuild(ravv, VectorSimilarityFunction.EUCLIDEAN, 4, addHierarchy)) {
+                        assertReachableWithinDegree(builder.getGraph(), what);
+                    }
+                    try (var builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN),
+                                                             ravv.dimension(), 4, 20, 1.2f, 1.2f, addHierarchy)) {
+                        builder.build(ravv);
+                        assertReachableWithinDegree(builder.getGraph(), what + ", parallel build");
+                    }
+                }
+                assertTrue("pruning left orphans to repair (hierarchy=" + addHierarchy + ")", orphansWithoutRepair > 0);
+            }
+        } finally {
+            config.setReconnectOrphans(previous);
+        }
+    }
+
+    /**
+     * Tight, far-apart clusters in 16 dimensions: pruning keeps few edges between them. After cleanup() every node
+     * must be reachable, and a search for each cluster's center must land in that cluster.
+     */
+    @Test
+    public void testSeparatedClustersAreReconnectedAndFound() throws IOException {
+        int clusters = 10, perCluster = 150, dim = 16;
+        var random = new Random(12);
+        float[][] centers = new float[clusters][dim];
+        for (var center : centers) {
+            for (int d = 0; d < dim; d++) {
+                center[d] = (float) (random.nextGaussian() * 20);
+            }
+        }
+        var vectors = new ArrayList<VectorFloat<?>>();
+        for (int i = 0; i < clusters * perCluster; i++) {
+            float[] v = centers[i % clusters].clone();
+            for (int d = 0; d < dim; d++) {
+                v[d] += (float) (random.nextGaussian() * 0.5);
+            }
+            vectors.add(vts.createFloatVector(v));
+        }
+        var ravv = new ListRandomAccessVectorValues(vectors, dim);
+        var vsf = VectorSimilarityFunction.EUCLIDEAN;
+        for (boolean addHierarchy : new boolean[] {false, true}) {
+            try (var builder = sequentialBuild(ravv, vsf, 6, addHierarchy)) {
+                var graph = builder.getGraph();
+                assertReachableWithinDegree(graph, "clusters, hierarchy=" + addHierarchy);
+                for (int c = 0; c < clusters; c++) {
+                    var top = GraphSearcher.search(vts.createFloatVector(centers[c]), 1, 20, ravv, vsf, graph, io.github.jbellis.jvector.util.Bits.ALL);
+                    assertEquals("cluster of the node found for center " + c + " (hierarchy=" + addHierarchy + ")",
+                                 c, top.getNodes()[0].node % clusters);
+                }
+            }
+        }
+    }
+
+    /**
+     * DOT_PRODUCT on unnormalized vectors can score below zero, and makes the largest vectors everyone's nearest
+     * neighbors: most of this graph, and every outlier pointing away from the rest, is unreachable without the repair.
+     * With it, every node must be reachable, flat and hierarchical, even though the hubs' lists fill with tree edges.
+     */
+    @Test
+    public void testNegativeScoreOutliersAreReconnected() throws IOException {
+        var random = new Random(13);
+        var vectors = new ArrayList<VectorFloat<?>>();
+        for (int i = 0; i < 400; i++) {
+            vectors.add(vts.createFloatVector(new float[] {10f + (float) random.nextGaussian(),
+                    (float) random.nextGaussian(), (float) random.nextGaussian()}));
+        }
+        float[][] outliers = {{-10f, 0f, 0f}, {0f, -10f, 0f}, {0f, 0f, -10f}, {-7f, -7f, 0f}};
+        int[] at = {37, 150, 281, 399}; // inserted in ascending position order, so each keeps its index
+        for (int k = 0; k < outliers.length; k++) {
+            vectors.add(at[k], vts.createFloatVector(outliers[k]));
+        }
+        var ravv = new ListRandomAccessVectorValues(vectors, 3);
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        var config = io.github.jbellis.jvector.management.GraphIndexBuilderConfig.getInstance();
+        boolean previous = config.isReconnectOrphans();
+        try {
+            for (boolean addHierarchy : new boolean[] {false, true}) {
+                String what = "negative outliers, hierarchy=" + addHierarchy;
+                config.setReconnectOrphans(false);
+                try (var builder = sequentialBuild(ravv, vsf, 6, addHierarchy)) {
+                    var graph = builder.getGraph();
+                    assertTrue("unreachable without repair (" + what + ")", unreachable(graph) > 0);
+                    assertTrue("an outlier unreachable without repair (" + what + ")", unreachableAmong(graph, at));
+                }
+                config.setReconnectOrphans(true);
+                try (var builder = sequentialBuild(ravv, vsf, 6, addHierarchy)) {
+                    assertReachableWithinDegree(builder.getGraph(), what);
+                }
+            }
+        } finally {
+            config.setReconnectOrphans(previous);
+        }
+    }
+
+    /** Whether any of {@code nodes} is unreachable from the entry node in layer 0. */
+    private static boolean unreachableAmong(ImmutableGraphIndex graph, int[] nodes) throws IOException {
+        var seen = reached(graph, 0);
+        for (int node : nodes) {
+            if (!seen.get(node)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static GraphIndexBuilder sequentialBuild(RandomAccessVectorValues ravv, VectorSimilarityFunction vsf, int m, boolean addHierarchy) {
+        var builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(ravv, vsf), ravv.dimension(), m, 20, 1.2f, 1.2f, addHierarchy);
+        for (int node = 0; node < ravv.size(); node++) {
+            builder.addGraphNode(node, ravv.getVector(node));
+        }
+        builder.cleanup();
+        return builder;
+    }
+
+    private static int unreachableInAnyLayer(ImmutableGraphIndex graph) throws IOException {
+        int total = 0;
+        for (int level = 0; level <= graph.getMaxLevel(); level++) {
+            total += unreachable(graph, level);
+        }
+        return total;
+    }
+
+    /**
+     * Cuts every in-edge from outside to a small set of nodes (node 0 among them, which is not the entry node), so
+     * the set is certainly unreachable before cleanup(), then checks cleanup() reconnects all of it.
+     */
+    @Test
+    public void testCleanupReconnectsNodesWithNoInEdges() throws IOException {
+        assertEquals("reconnected", 0, cutAndCleanup());
+    }
+
+    /** With reconnection turned off, cleanup() leaves the cut nodes unreachable, as before reconnection existed. */
+    @Test
+    public void testCleanupWithReconnectionOff() throws IOException {
+        var config = io.github.jbellis.jvector.management.GraphIndexBuilderConfig.getInstance();
+        boolean previous = config.isReconnectOrphans();
+        config.setReconnectOrphans(false);
+        try {
+            assertTrue("left unreachable", cutAndCleanup() >= 5);
+        } finally {
+            config.setReconnectOrphans(previous);
+        }
+    }
+
+    /** The same reconnection must work whatever scores the graph is built on: full precision, PQ or ASH. */
+    @Test
+    public void testCleanupReconnectsWithQuantizedBuildScores() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(1000, 32, new Random(7)));
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        var pq = io.github.jbellis.jvector.quantization.ProductQuantization.compute(ravv, 8, 256, false);
+        var ash = io.github.jbellis.jvector.quantization.AsymmetricHashing.initialize(
+                ravv, vsf, io.github.jbellis.jvector.quantization.AsymmetricHashing.ITQ, 104, 1, 2);
+        var providers = new java.util.LinkedHashMap<String, BuildScoreProvider>();
+        providers.put("full precision", BuildScoreProvider.randomAccessScoreProvider(ravv, vsf));
+        providers.put("PQ", BuildScoreProvider.pqBuildScoreProvider(vsf, pq.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
+        providers.put("ASH", BuildScoreProvider.ashBuildScoreProvider(ash.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
+        var bq = io.github.jbellis.jvector.quantization.BinaryQuantization.compute(ravv);
+        providers.put("BQ", BuildScoreProvider.bqBuildScoreProvider(
+                (io.github.jbellis.jvector.quantization.BQVectors) bq.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
+        int[] reversed = java.util.stream.IntStream.range(0, ravv.size()).map(i -> ravv.size() - 1 - i).toArray();
+        providers.put("full precision, ordinal map", BuildScoreProvider.randomAccessScoreProvider(ravv, reversed, vsf));
+        for (boolean addHierarchy : new boolean[] {false, true}) {
+            for (var e : providers.entrySet()) {
+                assertEquals("reconnected (" + e.getKey() + ", hierarchy=" + addHierarchy + ")", 0,
+                             cutAndCleanup(ravv, e.getValue(), addHierarchy));
+            }
+        }
+    }
+
+    /**
+     * An upper-layer node and its layer-0 neighbors cut off on both sides in layer 0: nothing outside links in and
+     * nothing inside links out. A search for one of them descends to that upper-layer node, so its layer-0 search
+     * never leaves the cluster; reconnection must still link the cluster in.
+     */
+    @Test
+    public void testCleanupReconnectsClosedClusterUnderUpperLayerNode() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(2000, 16, new Random(8)));
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, true)) {
+            for (int node = 0; node < ravv.size(); node++) {
+                builder.addGraphNode(node, ravv.getVector(node));
+            }
+            var graph = (OnHeapGraphIndex) builder.getGraph();
+            int entry = graph.entryNode().node;
+            int top = -1;
+            for (int node = 0; node < ravv.size() && top < 0; node++) {
+                if (node != entry && graph.contains(1, node)) {
+                    top = node;
+                }
+            }
+            assertTrue("found an upper-layer node", top >= 0);
+            var cluster = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            cluster.set(top);
+            for (var it = graph.getNeighborsIterator(0, top); it.hasNext(); ) {
+                int neighbor = it.nextInt();
+                if (neighbor != entry) {
+                    cluster.set(neighbor);
+                }
+            }
+            var outside = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            for (int node = 0; node < ravv.size(); node++) {
+                if (!cluster.get(node)) {
+                    outside.set(node);
+                }
+            }
+            for (int node = 0; node < ravv.size(); node++) {
+                graph.layers[0].replaceDeletedNeighbors(node, cluster.get(node) ? outside : cluster, new NodeArray(0));
+            }
+            assertTrue("cluster unreachable before cleanup", unreachable(graph) >= cluster.cardinality());
+            builder.cleanup();
+            assertReachableWithinDegree(graph, "closed cluster under an upper-layer node");
+        }
+    }
+
+    /**
+     * A group cut off on both sides in a flat graph (nothing outside links in, nothing inside links out): reconnection
+     * must link it in, and every group node an outside node now links to (where a search can enter the group) must
+     * have a way back out, or a search that enters the group can never leave it.
+     */
+    @Test
+    public void testReconnectedGroupHasWayOut() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(2000, 16, new Random(15)));
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, false)) {
+            for (int node = 0; node < ravv.size(); node++) {
+                builder.addGraphNode(node, ravv.getVector(node));
+            }
+            var graph = (OnHeapGraphIndex) builder.getGraph();
+            int entry = graph.entryNode().node;
+            int center = entry == 0 ? 1 : 0;
+            var group = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            group.set(center);
+            for (var it = graph.getNeighborsIterator(0, center); it.hasNext(); ) {
+                int neighbor = it.nextInt();
+                if (neighbor != entry) {
+                    group.set(neighbor);
+                }
+            }
+            var outside = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            for (int node = 0; node < ravv.size(); node++) {
+                if (!group.get(node)) {
+                    outside.set(node);
+                }
+            }
+            for (int node = 0; node < ravv.size(); node++) {
+                graph.layers[0].replaceDeletedNeighbors(node, group.get(node) ? outside : group, new NodeArray(0));
+            }
+            assertTrue("group unreachable before cleanup", unreachable(graph) >= group.cardinality());
+            builder.cleanup();
+            assertReachableWithinDegree(graph, "group cut off on both sides");
+            var entered = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            for (int node = 0; node < ravv.size(); node++) {
+                if (outside.get(node)) {
+                    for (var it = graph.getNeighborsIterator(0, node); it.hasNext(); ) {
+                        int next = it.nextInt();
+                        if (group.get(next)) {
+                            entered.set(next);
+                        }
+                    }
+                }
+            }
+            assertTrue("outside nodes link into the group", entered.cardinality() > 0);
+            for (int node = 0; node < ravv.size(); node++) {
+                if (entered.get(node)) {
+                    assertTrue("group node " + node + ", linked from outside, has a way out", reachesAny(graph, node, outside));
+                }
+            }
+        }
+    }
+
+    /**
+     * A build score provider may hand a thread one diversity score function and repoint it on the thread's next call
+     * (PQ build scores do). Reconnection must never hold two at once: the same graph, cut the same way, must come out
+     * of cleanup() identical whether its diversity functions are reused or not.
+     */
+    @Test
+    public void testReconnectionWithReusedDiversityFunctions() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(2000, 16, new Random(16)));
+        var exact = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        for (boolean addHierarchy : new boolean[] {false, true}) {
+            OnHeapGraphIndex expected = cutClusterAndCleanup(ravv, exact, addHierarchy);
+            OnHeapGraphIndex actual = cutClusterAndCleanup(ravv, new ReusingDiversityFunctions(exact), addHierarchy);
+            assertTrue("repair ran (hierarchy=" + addHierarchy + ")", unreachableInAnyLayer(expected) == 0);
+            assertGraphEquals(expected, actual);
+        }
+    }
+
+    /**
+     * Sequential build, then a group around a non-entry node cut off on both sides in layer 0, then cleanup(). One
+     * thread does all of it, so the same inputs always give the same graph (cleanup's refinement is otherwise parallel).
+     */
+    private static OnHeapGraphIndex cutClusterAndCleanup(RandomAccessVectorValues ravv, BuildScoreProvider bsp, boolean addHierarchy)
+            throws IOException {
+        var oneThread = new ForkJoinPool(1);
+        var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, addHierarchy, true, oneThread, oneThread);
+        for (int node = 0; node < ravv.size(); node++) {
+            builder.addGraphNode(node, ravv.getVector(node));
+        }
+        var graph = (OnHeapGraphIndex) builder.getGraph();
+        int entry = graph.entryNode().node;
+        int center = entry == 0 ? 1 : 0;
+        var group = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+        group.set(center);
+        for (var it = graph.getNeighborsIterator(0, center); it.hasNext(); ) {
+            int neighbor = it.nextInt();
+            if (neighbor != entry) {
+                group.set(neighbor);
+            }
+        }
+        var outside = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+        for (int node = 0; node < ravv.size(); node++) {
+            if (!group.get(node)) {
+                outside.set(node);
+            }
+        }
+        for (int node = 0; node < ravv.size(); node++) {
+            graph.layers[0].replaceDeletedNeighbors(node, group.get(node) ? outside : group, new NodeArray(0));
+        }
+        builder.cleanup();
+        oneThread.shutdown();
+        return graph;
+    }
+
+    /** Delegates to another provider, but gives each thread one diversity score function that each call repoints. */
+    private static final class ReusingDiversityFunctions implements BuildScoreProvider {
+        private final BuildScoreProvider delegate;
+        private final ThreadLocal<Repointed> function = ThreadLocal.withInitial(Repointed::new);
+
+        ReusingDiversityFunctions(BuildScoreProvider delegate) {
+            this.delegate = delegate;
+        }
+
+        private final class Repointed implements ScoreFunction.ExactScoreFunction {
+            int node;
+
+            @Override
+            public float similarityTo(int other) {
+                return delegate.diversityScoreFunctionFor(node).similarityTo(other);
+            }
+        }
+
+        @Override
+        public ScoreFunction diversityScoreFunctionFor(int node1) {
+            var f = function.get();
+            f.node = node1;
+            return f;
+        }
+
+        @Override
+        public boolean isExact() {
+            return delegate.isExact();
+        }
+
+        @Override
+        public VectorFloat<?> approximateCentroid() {
+            return delegate.approximateCentroid();
+        }
+
+        @Override
+        public SearchScoreProvider searchProviderFor(VectorFloat<?> vector) {
+            return delegate.searchProviderFor(vector);
+        }
+
+        @Override
+        public SearchScoreProvider searchProviderFor(int node1) {
+            return delegate.searchProviderFor(node1);
+        }
+
+        @Override
+        public SearchScoreProvider diversityProviderFor(int node1) {
+            return delegate.diversityProviderFor(node1);
+        }
+
+        @Override
+        public void beginDiversityPrune() {
+            delegate.beginDiversityPrune();
+        }
+    }
+
+    /** Whether a walk in layer 0 from {@code start} reaches any node of {@code targets}. */
+    private static boolean reachesAny(OnHeapGraphIndex graph, int start, io.github.jbellis.jvector.util.FixedBitSet targets) {
+        var seen = new java.util.BitSet();
+        var stack = new java.util.ArrayDeque<Integer>();
+        seen.set(start);
+        stack.push(start);
+        while (!stack.isEmpty()) {
+            for (var it = graph.getNeighborsIterator(0, stack.pop()); it.hasNext(); ) {
+                int next = it.nextInt();
+                if (targets.get(next)) {
+                    return true;
+                }
+                if (!seen.get(next)) {
+                    seen.set(next);
+                    stack.push(next);
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Cutting every in-edge to some upper-layer nodes in layer 1 leaves them unreachable there; cleanup() must reconnect them. */
+    @Test
+    public void testCleanupReconnectsUpperLayer() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(3000, 16, new Random(9)));
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, true)) {
+            for (int node = 0; node < ravv.size(); node++) {
+                builder.addGraphNode(node, ravv.getVector(node));
+            }
+            var graph = (OnHeapGraphIndex) builder.getGraph();
+            assertTrue("has a layer 1", graph.getMaxLevel() >= 1 && graph.size(1) > 10);
+            int entry = graph.entryNode().node;
+            var cut = new io.github.jbellis.jvector.util.FixedBitSet(ravv.size());
+            for (var it = graph.getNodes(1); it.hasNext() && cut.cardinality() < 3; ) {
+                int node = it.nextInt();
+                if (node != entry) {
+                    cut.set(node);
+                }
+            }
+            for (var it = graph.getNodes(1); it.hasNext(); ) {
+                int node = it.nextInt();
+                if (!cut.get(node)) {
+                    graph.layers[1].replaceDeletedNeighbors(node, cut, new NodeArray(0));
+                }
+            }
+            assertTrue("cut nodes unreachable in layer 1 before cleanup", unreachable(graph, 1) >= 3);
+            builder.cleanup();
+            assertReachableWithinDegree(graph, "layer-1 cut");
+        }
+    }
+
+    /** Graphs built on int8 byte vectors, flat and hierarchical, are reconnected the same way. */
+    @Test
+    public void testCleanupReconnectsByteVectorGraphs() throws IOException {
+        var random = new Random(14);
+        var bytes = new ArrayList<io.github.jbellis.jvector.vector.types.ByteSequence<?>>();
+        for (int i = 0; i < 1000; i++) {
+            byte[] b = new byte[32];
+            random.nextBytes(b);
+            bytes.add(vts.createByteSequence(b));
+        }
+        var rabvv = new ListRandomAccessByteVectorValues(bytes, 32);
+        var bsp = BuildScoreProvider.byteVectorScoreProvider(rabvv, io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction.EUCLIDEAN);
+        for (boolean addHierarchy : new boolean[] {false, true}) {
+            try (var builder = new GraphIndexBuilder(bsp, 32, 8, 30, 1.2f, 1.2f, addHierarchy)) {
+                for (int node = rabvv.size() - 1; node >= 0; node--) {
+                    builder.addGraphNode(node, rabvv.getVector(node));
+                }
+                assertEquals("reconnected (int8, hierarchy=" + addHierarchy + ")", 0, cutAndCleanup(builder, rabvv.size()));
+            }
+        }
+    }
+
+    /** A build that starts on full precision and switches to PQ part way (rescore) is reconnected on the PQ scores. */
+    @Test
+    public void testCleanupReconnectsAfterRescore() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(1000, 32, new Random(15)));
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        var pq = io.github.jbellis.jvector.quantization.ProductQuantization.compute(ravv, 8, 256, false);
+        var pqBsp = BuildScoreProvider.pqBuildScoreProvider(vsf, pq.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool()));
+        for (boolean addHierarchy : new boolean[] {false, true}) {
+            try (var first = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(ravv, vsf), 32, 8, 30, 1.2f, 1.2f, addHierarchy)) {
+                for (int node = ravv.size() - 1; node >= ravv.size() / 2; node--) {
+                    first.addGraphNode(node, ravv.getVector(node));
+                }
+                try (var builder = GraphIndexBuilder.rescore(first, pqBsp)) {
+                    for (int node = ravv.size() / 2 - 1; node >= 0; node--) {
+                        builder.addGraphNode(node, ravv.getVector(node));
+                    }
+                    assertEquals("reconnected (rescored to PQ, hierarchy=" + addHierarchy + ")", 0, cutAndCleanup(builder, ravv.size()));
+                }
+            }
+        }
+    }
+
+    private static int cutAndCleanup() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(500, 16, new Random(3)));
+        return cutAndCleanup(ravv, BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN), false);
+    }
+
+    /** Builds a graph, cuts every in-edge to 5 nodes (node 0 among them), runs cleanup(), returns unreachable nodes. */
+    private static int cutAndCleanup(RandomAccessVectorValues ravv, BuildScoreProvider bsp, boolean addHierarchy) throws IOException {
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 30, 1.2f, 1.2f, addHierarchy)) {
+            for (int node = ravv.size() - 1; node >= 0; node--) { // last id first, so the entry node is not 0
+                builder.addGraphNode(node, bsp.searchProviderFor(node));
+            }
+            return cutAndCleanup(builder, ravv.size());
+        }
+    }
+
+    /** Cuts every in-edge to 5 nodes (node 0 among them) of a built graph, runs cleanup(), returns unreachable nodes. */
+    private static int cutAndCleanup(GraphIndexBuilder builder, int size) throws IOException {
+        var graph = (OnHeapGraphIndex) builder.getGraph();
+        int entry = graph.entryNode().node;
+        var cut = new io.github.jbellis.jvector.util.FixedBitSet(size);
+        for (int node = 0; cut.cardinality() < 5; node++) {
+            if (node != entry) {
+                cut.set(node);
+            }
+        }
+        assertTrue("node 0 is cut", cut.get(0) && entry != 0);
+        for (int node = 0; node < size; node++) {
+            if (!cut.get(node)) {
+                graph.layers[0].replaceDeletedNeighbors(node, cut, new NodeArray(0));
+            }
+        }
+        assertTrue("cut nodes unreachable before cleanup", unreachable(graph) >= 5); // can strand more
+        builder.cleanup();
+        int left = unreachable(graph);
+        if (left == 0) {
+            assertReachableWithinDegree(graph, "cut nodes");
+        }
+        return left;
+    }
+
+    /** Deleting nodes and running cleanup() again, round after round, must keep every live node reachable. */
+    @Test
+    public void testCleanupKeepsNodesReachableThroughDeletes() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(800, 16, new Random(4)));
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        var random = new Random(5);
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 6, 20, 1.2f, 1.2f, false)) {
+            builder.build(ravv);
+            for (int round = 0; round < 3; round++) {
+                for (int node = 0; node < ravv.size(); node++) {
+                    if (builder.getGraph().containsNode(node) && random.nextInt(5) == 0) {
+                        builder.markNodeDeleted(node);
+                    }
+                }
+                builder.cleanup();
+                assertReachableWithinDegree(builder.getGraph(), "after delete round " + round);
+            }
+        }
+    }
+
+    /** A one-node graph has nothing to reconnect. */
+    @Test
+    public void testCleanupSingleNode() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(1, 8, new Random(6)));
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        try (var builder = new GraphIndexBuilder(bsp, ravv.dimension(), 8, 16, 1.2f, 1.2f, false)) {
+            builder.addGraphNode(0, ravv.getVector(0));
+            builder.cleanup();
+            assertReachableWithinDegree(builder.getGraph(), "one node");
+        }
+    }
+
+    private static int unreachable(ImmutableGraphIndex graph) throws IOException {
+        return unreachable(graph, 0);
+    }
+
+    private static int unreachable(ImmutableGraphIndex graph, int level) throws IOException {
+        return graph.size(level) - reached(graph, level).cardinality();
+    }
+
+    /** The nodes reachable from the entry node in {@code level}, by a plain depth-first walk. */
+    private static java.util.BitSet reached(ImmutableGraphIndex graph, int level) throws IOException {
+        try (var view = graph.getView()) {
+            var seen = new java.util.BitSet(view.getIdUpperBound());
+            var stack = new java.util.ArrayDeque<Integer>();
+            seen.set(view.entryNode().node);
+            stack.push(view.entryNode().node);
+            while (!stack.isEmpty()) {
+                for (var it = view.getNeighborsIterator(level, stack.pop()); it.hasNext(); ) {
+                    int neighbor = it.nextInt();
+                    if (!seen.get(neighbor)) {
+                        seen.set(neighbor);
+                        stack.push(neighbor);
+                    }
+                }
+            }
+            return seen;
+        }
+    }
+
+    /** Every layer: no node unreachable from the entry node, and no list above that layer's degree. */
+    private static void assertReachableWithinDegree(ImmutableGraphIndex graph, String what) throws IOException {
+        for (int level = 0; level <= graph.getMaxLevel(); level++) {
+            assertEquals("unreachable nodes in layer " + level + " (" + what + ")", 0, unreachable(graph, level));
+            try (var view = graph.getView()) {
+                for (var it = graph.getNodes(level); it.hasNext(); ) {
+                    int node = it.nextInt();
+                    assertTrue("degree of " + node + " in layer " + level + " (" + what + ")",
+                               view.getNeighborsIterator(level, node).size() <= graph.getDegree(level));
+                }
+            }
+        }
+    }
 }
