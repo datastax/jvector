@@ -702,7 +702,7 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
     }
 
     /** Whether any of {@code nodes} is unreachable from the entry node in layer 0. */
-    private static boolean unreachableAmong(ImmutableGraphIndex graph, int[] nodes) throws IOException {
+    private static boolean unreachableAmong(GraphIndex graph, int[] nodes) throws IOException {
         var seen = reached(graph, 0);
         for (int node : nodes) {
             if (!seen.get(node)) {
@@ -721,7 +721,7 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         return builder;
     }
 
-    private static int unreachableInAnyLayer(ImmutableGraphIndex graph) throws IOException {
+    private static int unreachableInAnyLayer(GraphIndex graph) throws IOException {
         int total = 0;
         for (int level = 0; level <= graph.getMaxLevel(); level++) {
             total += unreachable(graph, level);
@@ -1154,16 +1154,16 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         }
     }
 
-    private static int unreachable(ImmutableGraphIndex graph) throws IOException {
+    private static int unreachable(GraphIndex graph) throws IOException {
         return unreachable(graph, 0);
     }
 
-    private static int unreachable(ImmutableGraphIndex graph, int level) throws IOException {
+    private static int unreachable(GraphIndex graph, int level) throws IOException {
         return graph.size(level) - reached(graph, level).cardinality();
     }
 
     /** The nodes reachable from the entry node in {@code level}, by a plain depth-first walk. */
-    private static java.util.BitSet reached(ImmutableGraphIndex graph, int level) throws IOException {
+    private static java.util.BitSet reached(GraphIndex graph, int level) throws IOException {
         try (var view = graph.getView()) {
             var seen = new java.util.BitSet(view.getIdUpperBound());
             var stack = new java.util.ArrayDeque<Integer>();
@@ -1183,7 +1183,7 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
     }
 
     /** Every layer: no node unreachable from the entry node, and no list above that layer's degree. */
-    private static void assertReachableWithinDegree(ImmutableGraphIndex graph, String what) throws IOException {
+    private static void assertReachableWithinDegree(GraphIndex graph, String what) throws IOException {
         for (int level = 0; level <= graph.getMaxLevel(); level++) {
             assertEquals("unreachable nodes in layer " + level + " (" + what + ")", 0, unreachable(graph, level));
             try (var view = graph.getView()) {

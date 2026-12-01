@@ -76,16 +76,10 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
             return 0.0f;
         }
         VectorFloat<?> center = pq.globalCentroid;
-        var centeredQuery = center == null ? query : VectorUtil.sub(query, center);
         // the cosine numerator is the same partial sums as DOT_PRODUCT's
-        pq.calculatePartialSums(centeredQuery, VectorSimilarityFunction.DOT_PRODUCT, partialSums);
-        float queryMagSum = 0.0f;
-        for (var i = 0; i < pq.getSubspaceCount(); i++) {
-            int offset = pq.subvectorSizesAndOffsets[i][1];
-            int size = pq.subvectorSizesAndOffsets[i][0];
-            queryMagSum += VectorUtil.dotProduct(centeredQuery, offset, centeredQuery, offset, size);
-        }
-        return queryMagSum;
+        pq.calculateCenteredPartialSums(query, VectorSimilarityFunction.DOT_PRODUCT, partialSums);
+        // the subspaces cover the whole vector, so this is the sum of their squared magnitudes
+        return center == null ? VectorUtil.dotProduct(query, query) : VectorUtil.squareL2Distance(query, center);
     }
 
     @Override
@@ -198,13 +192,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
                 return partialSquaredMagnitudes;
             });
 
-            // compute partialSums
-            // As the other decoders: the table and the magnitude of query - globalCentroid, without a centered copy
-            VectorFloat<?> center = pq.globalCentroid;
-            // cosine numerator is the same partial sums as if we were using DOT_PRODUCT
-            pq.calculateCenteredPartialSums(query, VectorSimilarityFunction.DOT_PRODUCT, partialSums);
-            // the subspaces cover the whole vector, so this is the sum of their squared magnitudes
-            this.queryMagnitudeSquared = center == null ? VectorUtil.dotProduct(query, query) : VectorUtil.squareL2Distance(query, center);
+            this.queryMagnitudeSquared = queryMagnitudeSquared;
         }
 
         @Override
