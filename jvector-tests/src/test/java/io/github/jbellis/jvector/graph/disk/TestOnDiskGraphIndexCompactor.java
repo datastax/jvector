@@ -1397,6 +1397,17 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
     }
 
     /**
+     * The cell walk swept and the node pass scored on ASH codes ({@code withWalkCodes}): the join's candidates are
+     * estimates of the node's vector against each row's code, the diversity test compares codes, and the merge still
+     * reaches the join's recall bar, at 2 bits (DOT_PRODUCT, full-precision sources) and 4 bits (COSINE, fused).
+     */
+    @Test
+    public void testCellJoinMergeRecallAshWalk() throws Exception {
+        cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false, c -> c.withWalkCodes(2));
+        cellJoinMergeRecall(VectorSimilarityFunction.COSINE, true, c -> c.withWalkCodes(4).withHubCodes(2));
+    }
+
+    /**
      * {@code withVersion}: the output is written at the requested on-disk format version, whatever
      * the sources' version, and reads back through the versioned loader with its vectors, its
      * hierarchy and a working search. Versions that cannot hold the output are rejected up front:

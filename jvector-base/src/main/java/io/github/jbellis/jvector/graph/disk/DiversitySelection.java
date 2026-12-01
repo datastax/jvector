@@ -43,21 +43,23 @@ import java.util.Arrays;
 final class DiversitySelection {
     private final VectorSimilarityFunction vsf;
     private final VectorFloat<?>[] candVec;
-    private final VamanaDiversityProvider provider;
+    private final VamanaDiversityProvider onVectors;
     private final NodeArray candidates;
     private final FixedBitSet chosen;
     private final LongHashSet seen = new LongHashSet();
     private final float[] thresholds;
+    private final float[] thresholdsByCandidate;
     private final long[] order;     // candidates by descending score: (sortable -score) << 32 | index; then the survivors' indexes
 
     DiversitySelection(VectorSimilarityFunction vsf, float alpha, VectorFloat<?>[] candVec) {
         this.vsf = vsf;
         this.candVec = candVec;
-        this.provider = new VamanaDiversityProvider(
+        this.onVectors = new VamanaDiversityProvider(
                 ci -> (ScoreFunction.ExactScoreFunction) other -> vsf.compare(candVec[ci], candVec[other]), alpha);
         this.candidates = new NodeArray(candVec.length);
         this.chosen = new FixedBitSet(candVec.length);
         this.thresholds = new float[candVec.length];
+        this.thresholdsByCandidate = new float[candVec.length];
         this.order = new long[candVec.length];
     }
 
@@ -68,6 +70,25 @@ final class DiversitySelection {
      * in score order, to {@code out} and returns how many.
      */
     int select(int[] candSrc, int[] candNode, float[] candScore, boolean[] decoded, VectorFloat<?> query,
+               int candSize, int maxDegree, int[] out) {
+        if (candSize == 0) return 0;
+        float[] byCandidate = null;
+        if (decoded != null) {
+            byCandidate = thresholdsByCandidate;
+            for (int ci = 0; ci < candSize; ci++) {
+                byCandidate[ci] = decoded[ci] ? vsf.compare(candVec[ci], query) : candScore[ci];
+            }
+        }
+        return select(candSrc, candNode, candScore, byCandidate, onVectors, candSize, maxDegree, out);
+    }
+
+    /**
+     * The selection with the caller's provider and thresholds: {@code provider} compares candidates by index (its
+     * score function for candidate i scores the other candidates), {@code thresholdByCandidate[i]} is candidate i's
+     * pruning threshold (null: its score). The compactor's ASH path passes the symmetric scorer over the candidates'
+     * codes and the asymmetric scores of the node against them.
+     */
+    int select(int[] candSrc, int[] candNode, float[] candScore, float[] thresholdByCandidate, VamanaDiversityProvider provider,
                int candSize, int maxDegree, int[] out) {
         if (candSize == 0) return 0;
         for (int i = 0; i < candSize; i++) {
@@ -81,11 +102,11 @@ final class DiversitySelection {
             int ci = (int) order[i];
             if (!seen.add(((long) candSrc[ci] << 32) | (candNode[ci] & 0xFFFFFFFFL))) continue;
             candidates.addInOrder(ci, candScore[ci]);
-            thresholds[n] = decoded != null && decoded[ci] ? vsf.compare(candVec[ci], query) : candScore[ci];
+            thresholds[n] = thresholdByCandidate == null ? candScore[ci] : thresholdByCandidate[ci];
             order[n++] = ci;
         }
         chosen.clear(0, chosen.length());
-        provider.retainDiverse(candidates, thresholds, maxDegree, 0, chosen);
+        provider.retainDiverse(candidates, thresholdByCandidate == null ? null : thresholds, maxDegree, 0, chosen);
         int k = 0;
         for (int i = chosen.nextSetBit(0); i != DocIdSetIterator.NO_MORE_DOCS && i < n; i = chosen.nextSetBit(i + 1)) {
             out[k++] = (int) order[i];
@@ -95,6 +116,6 @@ final class DiversitySelection {
 
     long ramBytesUsed() {
         return RamUsageEstimator.shallowSizeOf(this) + NodeArray.ramBytesUsed(candVec.length) + chosen.ramBytesUsed()
-                + RamUsageEstimator.sizeOf(thresholds) + RamUsageEstimator.sizeOf(order);
+                + RamUsageEstimator.sizeOf(thresholds) + RamUsageEstimator.sizeOf(thresholdsByCandidate) + RamUsageEstimator.sizeOf(order);
     }
 }
