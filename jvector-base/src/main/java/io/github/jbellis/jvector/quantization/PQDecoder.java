@@ -115,12 +115,11 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
             // Compute and cache partial sums and magnitudes for query vector
             partialSums = cv.reusablePartialSums();
 
+            // As the other decoders: the table and the magnitude of query - globalCentroid, without a centered copy
             VectorFloat<?> center = pq.globalCentroid;
-            VectorFloat<?> centeredQuery = center == null ? query : VectorUtil.sub(query, center);
+            pq.calculateCenteredPartialSums(query, VectorSimilarityFunction.DOT_PRODUCT, partialSums);
 
-            pq.calculatePartialSums(centeredQuery, VectorSimilarityFunction.DOT_PRODUCT, partialSums);
-
-            this.bMagnitude = VectorUtil.dotProduct(centeredQuery, centeredQuery);
+            this.bMagnitude = center == null ? VectorUtil.dotProduct(query, query) : VectorUtil.squareL2Distance(query, center);
         }
 
         @Override

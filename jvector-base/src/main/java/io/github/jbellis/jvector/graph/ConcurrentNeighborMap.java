@@ -73,6 +73,28 @@ public class ConcurrentNeighborMap {
     }
 
     /**
+     * Adds the edge {@code fromId -> toId} without a diversity check. If {@code evictId} is -1 the edge must fit
+     * within the maximum degree; otherwise the edge {@code fromId -> evictId} is replaced.
+     *
+     * @return false if the edge could not be added: no free slot, {@code evictId} not a neighbor, or already present
+     */
+    boolean replaceEdge(int fromId, int evictId, int toId, float score) {
+        while (true) {
+            var old = neighbors.get(fromId);
+            if (old == null) {
+                return false;
+            }
+            var next = old.replaceEdge(evictId, toId, score, this);
+            if (next == null) {
+                return false;
+            }
+            if (neighbors.compareAndPut(fromId, old, next)) {
+                return true;
+            }
+        }
+    }
+
+    /**
      * @return the fraction of short edges, i.e., neighbors within alpha=1.0
      */
     public double enforceDegree(int nodeId) {
@@ -267,6 +289,40 @@ public class ConcurrentNeighborMap {
             var next = copy(maxDegree); // we are only called during cleanup -- use actual maxDegree not nodeArrayLength()
             int insertedAt = next.insertOrReplaceWorstAt(insertionPoint, node, score);
             next.diverseBefore = min(insertedAt, diverseBefore);
+            return next;
+        }
+
+        private Neighbors replaceEdge(int evict, int node, float score, ConcurrentNeighborMap map) {
+            if (node == nodeId || contains(node)) {
+                return null;
+            }
+            int idx = -1;
+            if (evict < 0) {
+                if (size() >= map.maxDegree) {
+                    return null;
+                }
+            } else {
+                for (int i = 0; i < size(); i++) {
+                    if (getNode(i) == evict) {
+                        idx = i;
+                        break;
+                    }
+                }
+                if (idx < 0) {
+                    return null;
+                }
+            }
+            // the list never grows past its current size when swapping, or past maxDegree when filling a slot
+            var next = copy(Math.max(size(), map.maxDegree));
+            int firstChanged;
+            if (idx < 0) {
+                firstChanged = size();
+            } else {
+                next.removeIndex(idx);
+                firstChanged = idx;
+            }
+            int at = next.insertSorted(node, score);
+            next.diverseBefore = min(diverseBefore, min(firstChanged, at));
             return next;
         }
 

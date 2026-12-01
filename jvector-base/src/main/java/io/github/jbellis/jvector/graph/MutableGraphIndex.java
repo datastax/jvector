@@ -163,6 +163,14 @@ interface MutableGraphIndex extends PersistableGraphIndex {
     void replaceDeletedNeighbors(int level, int node, BitSet toDelete, NodeArray candidates);
 
     /**
+     * Adds the edge {@code fromNode -> toNode} at the given level without a diversity check, either into a free slot
+     * ({@code evictNode} = -1) or in place of the edge {@code fromNode -> evictNode}. The degree cap always holds.
+     *
+     * @return false if nothing changed (no free slot, {@code evictNode} not a neighbor, or the edge already exists)
+     */
+    boolean replaceEdge(int level, int fromNode, int evictNode, int toNode, float score);
+
+    /**
      * Signals that all mutations have been completed and the graph will not be mutated any further.
      * Should be called by the builder after all mutations are completed (during cleanup). Adding a
      * node afterwards clears the signal again, until the next call.

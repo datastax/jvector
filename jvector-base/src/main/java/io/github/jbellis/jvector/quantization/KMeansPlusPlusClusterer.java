@@ -111,18 +111,23 @@ public class KMeansPlusPlusClusterer {
     }
 
     /**
-     * Unweighted k-means over {@code pointCount} points of the given dimension held only in blocks (see
-     * {@link #blocks}), with k-means++ seeding. Callers whose points are parts of other vectors, like PQ subspaces,
-     * then need not copy each point into a vector of its own.
+     * K-means over {@code pointCount} points of the given dimension held only in blocks (see {@link #blocks}), with
+     * k-means++ seeding, unweighted or anisotropic as {@code anisotropicThreshold} says. Callers whose points are parts
+     * of other vectors, like PQ subspaces, then need not copy each point into a vector of its own.
      */
-    static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, int k) {
+    static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, int k,
+                                            float anisotropicThreshold) {
         return new KMeansPlusPlusClusterer(blocks, pointCount, dimension,
-                                           chooseInitialCentroids(blocks, pointCount, dimension, k), UNWEIGHTED);
+                                           chooseInitialCentroids(blocks, pointCount, dimension, k),
+                                           anisotropicThreshold);
     }
 
-    /** As {@link #ofBlocks(VectorFloat[], int, int, int)}, starting from the given centroids (which are copied). */
-    static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension, VectorFloat<?> centroids) {
-        return new KMeansPlusPlusClusterer(blocks, pointCount, dimension, centroids, UNWEIGHTED);
+    /**
+     * As {@link #ofBlocks(VectorFloat[], int, int, int, float)}, starting from the given centroids (which are copied).
+     */
+    static KMeansPlusPlusClusterer ofBlocks(VectorFloat<?>[] blocks, int pointCount, int dimension,
+                                            VectorFloat<?> centroids, float anisotropicThreshold) {
+        return new KMeansPlusPlusClusterer(blocks, pointCount, dimension, centroids, anisotropicThreshold);
     }
 
     private KMeansPlusPlusClusterer(VectorFloat<?>[] blocks, int pointCount, int dimension, VectorFloat<?> centroids,
@@ -314,20 +319,30 @@ public class KMeansPlusPlusClusterer {
     }
 
     private static VectorFloat<?>[] byDimension(VectorFloat<?>[] points) {
-        return blocks(i -> points[i], points.length, 0, dimensionOf(points));
+        return blocks(i -> points[i], points.length, 0, dimensionOf(points), null);
     }
 
     /**
      * Copies coordinates [offset, offset + dimension) of the points into blocks of up to BLOCK points, each stored one
      * dimension per row: coordinate j of the block's point i is at j * count + i. The k-means kernels then put one
-     * point in each SIMD lane, so a point's dimension (often 2-8 in PQ subspaces) is only a loop count.
+     * point in each SIMD lane, so a point's dimension (often 2-8 in PQ subspaces) is only a loop count. A non-null
+     * center has its same coordinates subtracted from each point as it is copied, so no centered copy of the points
+     * is needed.
      */
-    static VectorFloat<?>[] blocks(IntFunction<VectorFloat<?>> point, int pointCount, int offset, int dimension) {
+    static VectorFloat<?>[] blocks(IntFunction<VectorFloat<?>> point, int pointCount, int offset, int dimension,
+                                   VectorFloat<?> center) {
+        float[] centerSlice = null;
+        if (center != null) {
+            centerSlice = new float[dimension];
+            for (int j = 0; j < dimension; j++) {
+                centerSlice[j] = center.get(offset + j);
+            }
+        }
         var blocks = new VectorFloat<?>[(pointCount + BLOCK - 1) / BLOCK];
         for (int b = 0; b < blocks.length; b++) {
             int from = b * BLOCK, count = Math.min(BLOCK, pointCount - from);
             var block = vectorTypeSupport.createFloatVector(count * dimension);
-            fillBlock(point, from, count, offset, dimension, block);
+            fillBlock(point, from, count, offset, dimension, centerSlice, block);
             blocks[b] = block;
         }
         return blocks;
@@ -336,16 +351,28 @@ public class KMeansPlusPlusClusterer {
     /**
      * Copies one block for {@link #blocks}. A method of its own, called once per block, so the JIT compiles it from
      * whole calls; as a loop inside blocks, it was compiled on stack mid-call with the block loop's exit unseen, and
-     * every thread deoptimized when it left that loop.
+     * every thread deoptimized when it left that loop. A non-null centerSlice is subtracted from each point; the
+     * centered and plain copies are separate loops so neither tests for a center per value.
      */
     private static void fillBlock(IntFunction<VectorFloat<?>> point, int from, int count, int offset, int dimension,
-                                  VectorFloat<?> block) {
-        for (int i = 0; i < count; i++) {
-            var vector = point.apply(from + i);
-            for (int j = 0; j < dimension; j++) {
-                float x = vector.get(offset + j);
-                assert Float.isFinite(x) : "point " + (from + i) + " contains non-finite value";
-                block.set(j * count + i, x);
+                                  float[] centerSlice, VectorFloat<?> block) {
+        if (centerSlice == null) {
+            for (int i = 0; i < count; i++) {
+                var vector = point.apply(from + i);
+                for (int j = 0; j < dimension; j++) {
+                    float x = vector.get(offset + j);
+                    assert Float.isFinite(x) : "point " + (from + i) + " contains non-finite value";
+                    block.set(j * count + i, x);
+                }
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                var vector = point.apply(from + i);
+                for (int j = 0; j < dimension; j++) {
+                    float x = vector.get(offset + j) - centerSlice[j];
+                    assert Float.isFinite(x) : "point " + (from + i) + " contains non-finite value";
+                    block.set(j * count + i, x);
+                }
             }
         }
     }
