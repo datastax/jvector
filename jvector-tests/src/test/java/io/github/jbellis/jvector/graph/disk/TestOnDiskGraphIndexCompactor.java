@@ -1386,6 +1386,17 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
     }
 
     /**
+     * The hub map scored on ASH codes of the hubs ({@code withHubCodes}): cells and probes come from the asymmetric
+     * estimates instead of exact hub scores, and the merge still reaches the join's recall bar, for DOT_PRODUCT
+     * and COSINE (whose hubs ASH normalizes itself) and at two code widths.
+     */
+    @Test
+    public void testCellJoinMergeRecallAshHubs() throws Exception {
+        cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false, c -> c.withHubCodes(2));
+        cellJoinMergeRecall(VectorSimilarityFunction.COSINE, true, c -> c.withHubCodes(4));
+    }
+
+    /**
      * {@code withVersion}: the output is written at the requested on-disk format version, whatever
      * the sources' version, and reads back through the versioned loader with its vectors, its
      * hierarchy and a working search. Versions that cannot hold the output are rejected up front:

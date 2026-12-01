@@ -280,6 +280,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
     // The on-disk format version of the output.
     private int version = OnDiskGraphIndex.CURRENT_VERSION;
+    // Bits per dimension of the ASH codes the hub map scores with (see HubMap.encodeHubs); 0 = the hubs' exact
+    // vectors. Default from -Djvector.compaction.hubAshBits, so a benchmark can switch it without new parameters.
+    private int hubCodeBits = Integer.getInteger("jvector.compaction.hubAshBits", 0);
 
     /** Whether so few of source {@code s}'s nodes are live that its own nodes are joined like another source's. */
     private boolean sparseSource(int s) {
@@ -371,6 +374,17 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      *
      * @throws IllegalArgumentException if the version is not one the writer supports
      */
+    /**
+     * Scores the merged hub map (cell assignment and the cell walk's probes) against ASH codes of the hubs,
+     * {@code bitsPerDimension} bits per dimension (1 to 9), instead of their exact vectors; 0 keeps the exact vectors.
+     */
+    @Experimental
+    public OnDiskGraphIndexCompactor withHubCodes(int bitsPerDimension) {
+        if (bitsPerDimension < 0 || bitsPerDimension > 9) throw new IllegalArgumentException("bitsPerDimension must be 0 (exact) or 1..9");
+        this.hubCodeBits = bitsPerDimension;
+        return this;
+    }
+
     @Experimental
     public OnDiskGraphIndexCompactor withVersion(int version) {
         try {
@@ -759,6 +773,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         recordAnnounceAhead = parent.recordAnnounceAhead;
         walkDirectSetting = parent.walkDirectSetting;
         reconnectSetting = parent.reconnectSetting;
+        hubCodeBits = parent.hubCodeBits;
     }
 
     @Experimental
@@ -1659,6 +1674,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         }
         log.info("Merged cells: hub map from the merged upper layers (levels 1..{}, {} level-1 nodes, {} MB of level-1 vectors mapped) in {} ms",
                  topLevel, h.nodes[1].length, ((long) h.nodes[1].length * 4 * dimension) >> 20, (System.nanoTime() - t0) / 1_000_000);
+        if (hubCodeBits > 0 && h.nodes[1].length > 0) {
+            h.encodeHubs(hubCodeBits, executor);
+        }
         return h;
     }
 
