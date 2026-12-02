@@ -233,9 +233,14 @@ final class HubMap implements AutoCloseable {
             codes[level] = ash.encodeAll(new HubVectors(level), pool);
             hubs += nodes[level].length;
         }
-        log.info("Hub map: {} hubs encoded as {}-bit ASH codes ({} MB) in {} ms", hubs, bitsPerDimension,
-                 (hubs * (AsymmetricHashing.HEADER_BYTES + ((long) bitsPerDimension * dimension + 7) / 8)) >> 20,
-                 (System.nanoTime() - t0) / 1_000_000);
+        long codeBytes = 0;
+        for (ASHVectors c : codes) if (c != null) codeBytes += c.ramBytesUsed();
+        log.info("Hub map: {} hubs encoded as {}-bit ASH codes ({} MB) in {} ms; the exact hub vectors are released", hubs, bitsPerDimension,
+                 codeBytes >> 20, (System.nanoTime() - t0) / 1_000_000);
+        // the scorers read the codes from here on: the mapped level-1 vectors, the heap levels and the norms go
+        releaseLevel1Mapping();
+        Arrays.fill(vectors, null);
+        Arrays.fill(norms, null);
     }
 
     /** One level's hub vectors as value-shared vector values: each copy reads the mapped level-1 rows through its own views. */
@@ -411,8 +416,7 @@ final class HubMap implements AutoCloseable {
         }
     }
 
-    @Override
-    public void close() {
+    private void releaseLevel1Mapping() {
         if (level1Chunks != null) {
             for (int i = 0; i < level1Chunks.length; i++) {
                 if (level1Chunks[i] != null && UNSAFE != null) {
@@ -434,6 +438,11 @@ final class HubMap implements AutoCloseable {
             }
             level1File = null;
         }
+    }
+
+    @Override
+    public void close() {
+        releaseLevel1Mapping();
     }
 
     /** Heap the map holds: the per-level node, adjacency and degree tables, the resident level vectors and norms. */

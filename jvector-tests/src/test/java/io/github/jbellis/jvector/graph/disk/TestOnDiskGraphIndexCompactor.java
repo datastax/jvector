@@ -1405,6 +1405,9 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
     public void testCellJoinMergeRecallAshWalk() throws Exception {
         cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false, c -> c.withWalkCodes(2));
         cellJoinMergeRecall(VectorSimilarityFunction.COSINE, true, c -> c.withWalkCodes(4).withHubCodes(2));
+        // the direct-read sweep over the code store (the path a store larger than memory takes), with fixed budgets
+        cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false,
+                            c -> c.withWalkCodes(2).withWalkDirectReads(true).withCellWalkBudgets(64L << 20, 64L << 20));
     }
 
     /**

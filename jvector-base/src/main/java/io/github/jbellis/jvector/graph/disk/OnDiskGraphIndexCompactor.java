@@ -46,11 +46,9 @@ import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.quantization.ASHCodeRows;
-import io.github.jbellis.jvector.quantization.ASHQueryPreparer;
 import io.github.jbellis.jvector.quantization.ASHSymmetricScorer;
 import io.github.jbellis.jvector.quantization.ASHVectors;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
-import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
 import io.github.jbellis.jvector.graph.diversity.VamanaDiversityProvider;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
@@ -268,7 +266,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
     // Whether the cell walk reads the store with direct I/O: null = decided by size (see walkReadsDirect).
     private Boolean walkDirectSetting;
-    private Boolean walkDirect;               // the decision, made once per compaction
+    private final java.util.IdentityHashMap<PreEncodedCodeCache, Boolean> walkDirect = new java.util.IdentityHashMap<>();   // the decision per store, made once per compaction
 
     // ---- Sparse sources: the same-source join ----
     // A node keeps only its LIVE same-source edges. When most of a source is live that is nearly all
@@ -298,7 +296,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     private boolean ashWalkMode;                // level 0 sweeps and scores on the ASH code store (diversityCache)
     private long ashQueryBytes;                 // heap of one prepared query, for the range sizing
     private int maxCellRows;                    // the largest cell of any source: the ASH sweep's run capacity
-    private static final int ASH_SWEEP_BLOCK = 32;
 
     /** Whether so few of source {@code s}'s nodes are live that its own nodes are joined like another source's. */
     private boolean sparseSource(int s) {
@@ -390,6 +387,17 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      *
      * @throws IllegalArgumentException if the version is not one the writer supports
      */
+    @Experimental
+    public OnDiskGraphIndexCompactor withVersion(int version) {
+        try {
+            GraphIndexFormatFactory.forVersion(version);
+        } catch (GraphIndexFormatFactory.UnsupportedVersionException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
+        this.version = version;
+        return this;
+    }
+
     /**
      * Scores the merged hub map (cell assignment and the cell walk's probes) against ASH codes of the hubs,
      * {@code bitsPerDimension} bits per dimension (1 to 9), instead of their exact vectors; 0 keeps the exact vectors.
@@ -485,8 +493,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      * their rate); a direct read lands in the thread's own buffer and leaves the page cache alone.
      */
     private boolean walkReadsDirect(PreEncodedCodeCache store) {
-        if (walkDirect != null) {
-            return walkDirect;
+        synchronized (walkDirect) {
+            Boolean known = walkDirect.get(store);
+            if (known != null) return known;
         }
         long storeBytes = store.sectionBytes();
         long beyondHeap = memoryBeyondHeap();
@@ -501,7 +510,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         log.info("Cell walk: store of {} MB, {} MB of memory beyond the heap: the walk reads the store {}",
                  storeBytes >> 20, beyondHeap < 0 ? "unknown" : String.valueOf(beyondHeap >> 20),
                  direct ? "with direct I/O" : "through its mapping");
-        walkDirect = direct;
+        synchronized (walkDirect) {
+            walkDirect.put(store, direct);
+        }
         return direct;
     }
 
@@ -1086,7 +1097,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             }
             if (ashWalk != null) {
                 vectorStore.setSecondaryCompressor(ASHCodeRows.compressor(ashWalk));
-                ashQueryBytes = new ASHQueryPreparer(ashWalk).newState().ramBytesUsed();
+                ashQueryBytes = new ASHCodeRows.QueryPreparer(ashWalk).queryBytes();
                 log.info("Cell walk and diversity on {}-bit ASH codes ({} B per node): the sweeps score each node's vector against the rows' codes",
                          walkCodeBits, ASHCodeRows.rowBytes(ashWalk));
             } else {
@@ -1214,7 +1225,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 ashWalkMode = diversityCache != null;
                 if (ashWalkMode) {
                     int largest = 1;
-                    for (int[] starts : cellStart) for (int c = 0; c + 1 < starts.length; c++) largest = Math.max(largest, starts[c + 1] - starts[c]);
+                    for (int[] starts : cellStart) for (int c = 0; c < cellCount; c++) largest = Math.max(largest, starts[c + 1] - starts[c]);   // probe cells only, not the no-cell bucket
                     maxCellRows = largest;
                 }
                 log.info("ASH code store {}", ashWalkMode ? "ready: the walk sweeps codes, the node pass scores codes" : "unavailable; the walk sweeps the vectors");
@@ -1802,8 +1813,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         if (ashWalkMode) {
             // the node's vector rotated once: every candidate's score and threshold is this query against the candidate's code
             if (scratch.preparer == null) {
-                scratch.preparer = new ASHQueryPreparer(ashWalk);
-                scratch.nodeQuery = scratch.preparer.newState();
+                scratch.preparer = new ASHCodeRows.QueryPreparer(ashWalk);
+                scratch.nodeQuery = scratch.preparer.newQuery();
             }
             scratch.preparer.prepare(scratch.baseVec, scratch.nodeQuery);
         }
@@ -1811,7 +1822,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         int candSize = gatherCandidates(node, 0, sourceIdx, scratch, scratch.baseVec, params);
 
         // candidates decoded from the wide code are thresholded with their decoded score (see DiversitySelection)
-        var selected = retainDiverse(scratch, candSize, maxDegrees.get(0), codedDiversity, writer.needsNeighborVectors());
+        var selected = retainDiverse(scratch, candSize, maxDegrees.get(0), codedDiversity || ashWalkMode, writer.needsNeighborVectors());
 
         // Reverse-edge propagation (as in single-graph Vamana insertion): this node offers
         // itself only to the cross-source neighbors its own selection KEPT, not to everything
@@ -2454,7 +2465,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         SelectedVecCache selected = scratch.selectedCache;
         selected.reset();
         if (candSize == 0) return selected;
-        if (ashWalkMode) {
+        if (ashWalkMode && scratch.nodeQuery != null && coded) {   // level 0 only: the node's query was prepared for this node
             // Every candidate's code from the store, in candidate order: the node's prepared query against each is its
             // score and its pruning threshold (retained neighbours, offers and join candidates alike, one estimator
             // for the whole list), and the codes against each other are the diversity test's pairwise scores.
@@ -2468,11 +2479,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 run.add(rowBuf, 0);
             }
             final ASHVectors codes = run.vectors();
-            var toNode = codes.scoreFunctionFor(scratch.nodeQuery);
-            for (int ci = 0; ci < candSize; ci++) {
-                scratch.candScore[ci] = toNode.similarityTo(ci);
-            }
-            final var symmetric = new ASHSymmetricScorer(codes);
+            run.scorer().score(scratch.nodeQuery, scratch.candScore);
+            final var symmetric = new ASHSymmetricScorer(codes);   // the rows carry their centered offsets: no per-code work
             var provider = new VamanaDiversityProvider(ci -> symmetric.scoreFunctionFor(ci), DIVERSITY_ALPHA);
             int k = scratch.diversity.select(scratch.candSrc, scratch.candNode, scratch.candScore, null, provider, candSize, maxDegree, scratch.chosen);
             for (int i = 0; i < k; i++) {
@@ -2851,7 +2859,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         final boolean needNorms = similarityFunction != VectorSimilarityFunction.DOT_PRODUCT;
         final VectorFloat<?>[] queries = new VectorFloat<?>[n];
         final float[] queryNorm2 = new float[n];
-        final PreparedQuery[] prepared = ashWalkMode ? new PreparedQuery[n] : null;   // ASH: the node's rotated query, for every cell it probes
+        final ASHCodeRows.Query[] prepared = ashWalkMode ? new ASHCodeRows.Query[n] : null;   // ASH: the node's rotated query and lookup table, for every cell it probes
         final boolean ashDirect = ashWalkMode && walkReadsDirect(diversityCache);
         final int ashReadRows = ashWalkMode ? Math.max(1, EXACT_JOIN_READ_BYTES / diversityCache.codeSize()) : 0;
         final int ashBufBytes = ashWalkMode ? diversityCache.directBufferBytes(ashReadRows) : 0;
@@ -2887,7 +2895,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     pairs[t] = new long[(int) Math.min(Integer.MAX_VALUE - 8, Math.max(64, (to - from) * perNode))];
                 }
                 final ByteBuffer buf = direct ? sc.directBuffer(candidateStore, readBufBytes) : null;
-                final ASHQueryPreparer preparer = ashWalkMode ? new ASHQueryPreparer(ashWalk) : null;
+                final ASHCodeRows.QueryPreparer preparer = ashWalkMode ? new ASHCodeRows.QueryPreparer(ashWalk) : null;
                 int bufLo = 0, bufHi = 0, bufBase = 0;   // rows [bufLo, bufHi) are in buf, row bufLo at bufBase
                 for (int i = from; i < to; i++) {
                     int newOrd = lo + i;
@@ -2905,7 +2913,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                         sc.rows.read(newOrd, q);
                     }
                     if (ashWalkMode) {
-                        PreparedQuery pq = preparer.newState();
+                        ASHCodeRows.Query pq = preparer.newQuery();
                         preparer.prepare(q, pq);
                         prepared[i] = pq;
                     } else {
@@ -3079,7 +3087,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      * against each row's code, on the similarity's own scale) as it takes exact scores. Returns the bytes read directly.
      */
     private long walkCellsAsh(Scratch sc, ExactJoin j, int ti, boolean self, int lo, long[] pairs, int from, int to, int[] starts,
-                              PreparedQuery[] prepared, boolean direct, int readRows, int readBufBytes) throws IOException {
+                              ASHCodeRows.Query[] prepared, boolean direct, int readRows, int readBufBytes) throws IOException {
         final PreEncodedCodeCache store = diversityCache;
         final int rowBytes = store.codeSize();
         final int n = j.n;
@@ -3115,10 +3123,10 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     run.add(rowBuf, 0);
                 }
             }
-            final ASHVectors cellCodes = run.vectors();
+            final ASHCodeRows.CellScorer cellScorer = run.scorer();   // the cell packed once; each prober's table applied to every row
             for (int r = a; r < b; r++) {
                 final int i = (int) pairs[r];
-                cellCodes.blockScorerFor(prepared[i], ASH_SWEEP_BLOCK).scoreRange(0, cn, scores);
+                cellScorer.score(prepared[i], scores);
                 final int slot = ti * n + i;
                 for (int x = 0; x < cn; x++) {
                     int newOrd = cLo + x;
@@ -3213,8 +3221,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         // node's prepared query, one row's bytes
         ASHCodeRows.Run cellRun, candRun;
         float[] cellScores;
-        ASHQueryPreparer preparer;
-        PreparedQuery nodeQuery;
+        ASHCodeRows.QueryPreparer preparer;
+        ASHCodeRows.Query nodeQuery;
         private byte[] rowBuf;
         byte[] rowBuf(int size) {
             if (rowBuf == null || rowBuf.length < size) rowBuf = new byte[size];

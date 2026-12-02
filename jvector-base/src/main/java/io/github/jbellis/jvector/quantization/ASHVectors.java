@@ -623,17 +623,6 @@ public class ASHVectors implements CompressedVectors {
         );
     }
 
-    /**
-     * Scores runs of the stored vectors against a query prepared once (see {@link #queryPreparer()}), with the block
-     * kernel ({@code blockSize} of 8, 16 or 32 for multibit codes), so one preparation serves many stores.
-     */
-    public ASHBlockScorer blockScorerFor(PreparedQuery query, int blockSize) {
-        var qp = ASHQueryPreparer.state(ash, query, true).prepared;
-        boolean simd = AshBlockKernel.fromProperty() != AshBlockKernel.SCALAR
-                && VectorizationProvider.getInstance().getVectorUtilSupport().supportsAshMaskedLoad();
-        return blockScorerFor(qp, blockSize, simd);
-    }
-
     // Package-private prepared-state entry points shared by symmetric scoring.
     ScoreFunction.AdaptiveApproximateScoreFunction scoreFunctionFor(ASHScorer.QueryPrecompute qp, boolean simd) {
         if (ash.bitsPerDimension == 1 && simd) {
