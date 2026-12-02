@@ -67,6 +67,14 @@
 - Once a PQ model has built the transposed codebook copy it uses for query tables, it keeps only that copy: the
   original codebooks are rebuilt from it, exactly, while encoding, writing or decoding needs them. Searched models
   no longer hold both layouts.
+- PQ and fused-PQ score functions now borrow their query table (and fused neighbor codes) for one search instead
+  of keeping one per model per thread, so these buffers follow the open searches rather than the indexes each thread
+  has searched. A `SearchScoreProvider` passed to `GraphSearcher.search` or `GraphIndexBuilder.addGraphNode` belongs to
+  that search until it ends: `GraphSearcher.endSearch()`, the searcher's next search with another provider, or
+  `close()`. Its score functions must not be used afterwards, and the search, its resumes and its end must run on the
+  thread that started it. Callers that keep a search open for `resume` should call
+  `endSearch()` when done; code that uses a PQ score function outside a `GraphSearcher` should call
+  `ScoreFunction.release()` when done, or each call allocates a new table.
 
 # Upgrading from 3.0.x to 4.0.x
 
