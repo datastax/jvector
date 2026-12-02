@@ -228,7 +228,7 @@ public class TestFvecFileVectorValues {
                 assertTrue(cursor.next()); equal(42, cursor.vector());
             }
             var pq = ProductQuantization.compute(resident, 2, 16, false);
-            // In-memory vectors encode in blocks and file vectors one at a time, which can settle a near-tie either way.
+            // In-memory vectors encode in blocks and file vectors one at a time; a near-tie may settle either way.
             var fromResident = pq.encodeAll(resident, pool);
             var fromFile = pq.encodeAll(source, pool);
             assertEquals(fromResident.count(), fromFile.count());

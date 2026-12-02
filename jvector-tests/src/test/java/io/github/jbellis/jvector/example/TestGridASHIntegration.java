@@ -291,7 +291,8 @@ public class TestGridASHIntegration {
         assertEquals(expected.count(), codes.count());
         // Streaming encodes each vector alone and encodeAll in blocks, which can settle a near-tie either way.
         for (int i = 0; i < expected.count(); i++)
-            TestUtil.assertSameOrTiedPQCodes("code " + i, pq, data.getBaseRavv().getVector(i), expected.get(i), codes.get(i));
+            TestUtil.assertSameOrTiedPQCodes("code " + i, pq, data.getBaseRavv().getVector(i),
+                                             expected.get(i), codes.get(i));
         assertEquals(data.getBaseRavv().size(), index.graph().size(0));
         assertNotNull("NVQ needs the mean kept as vectors arrive", index.mean());
 

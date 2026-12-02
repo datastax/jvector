@@ -674,7 +674,10 @@ public class TestUtil {
         }
     }
 
-    /** Squared distances, in double, from {@code vector}'s subvector m (centered as the model centers it) to each centroid. */
+    /**
+     * Unweighted squared distances, in double, from {@code vector}'s subvector m (centered as the model centers it)
+     * to each centroid.
+     */
     public static double[] pqDistances(ProductQuantization pq, int m, int offset, VectorFloat<?> vector) {
         var codebook = pq.getCodebookVector(m);
         var centroid = pq.getGlobalCentroid();

@@ -92,8 +92,8 @@ public class TestVectorSourceCompatibility {
         assertEquals(ROWS, resident.count());
         for (int i = 0; i < ROWS; i++)
             assertSameOrTiedPQCodes("row " + i, pq, input.vectors.get(i), expected.get(i), resident.get(i));
-        // In-memory and file codes score alike, to within rounding (Panama may add lanes in another order once
-        // compiled), on every node whose codes match; near-tie codes, checked above, score differently.
+        // In-memory and file codes score alike on every node whose codes match, to within rounding: scores from
+        // identical codes can differ in the last bit on Panama. Near-tie codes, checked above, score differently.
         var query = input.vectors.get(0);
         for (var metric : VectorSimilarityFunction.values()) {
             var fromFile = expected.scoreFunctionFor(query.copy(), metric);
@@ -103,8 +103,10 @@ public class TestVectorSourceCompatibility {
             for (int i = 0; i < ROWS; i++) {
                 if (!expected.get(i).equals(resident.get(i))) continue;
                 float s = fromFile.similarityTo(i), t = tableFromFile.similarityTo(i);
-                assertEquals(metric + " row " + i, s, fromResident.similarityTo(i), 1e-6f * Math.max(1, Math.abs(s)));
-                assertEquals(metric + " table row " + i, t, tableFromResident.similarityTo(i), 1e-6f * Math.max(1, Math.abs(t)));
+                assertEquals(metric + " row " + i, s, fromResident.similarityTo(i),
+                             1e-6f * Math.max(1, Math.abs(s)));
+                assertEquals(metric + " table row " + i, t, tableFromResident.similarityTo(i),
+                             1e-6f * Math.max(1, Math.abs(t)));
             }
         }
     }

@@ -546,7 +546,8 @@ public class TestProductQuantization extends RandomizedTest {
                     for (int i = 0; i < 200; i++) {
                         pq.decode(pqv.get(i), b);
                         float expected = vsf.compare(a, b);
-                        String where = pqv.getClass().getSimpleName() + " " + vsf + " dim=" + dim + " m=" + m + " node=" + i;
+                        String where = pqv.getClass().getSimpleName() + " " + vsf + " dim=" + dim + " m=" + m
+                                       + " node=" + i;
                         // Native and Java add in different orders, so the last bits may differ.
                         double tolerance = 1e-5 * Math.max(1, Math.abs(expected));
                         assertEquals(where, expected, scores.similarityTo(i), tolerance);
