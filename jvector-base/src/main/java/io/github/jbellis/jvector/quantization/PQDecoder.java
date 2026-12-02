@@ -103,9 +103,10 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
                 }
 
                 var partialMagnitudes = vts.createFloatVector(pq.getSubspaceCount() * pq.getClusterCount());
+                var codebooks = pq.codebooks();
                 for (int m = 0; m < pq.getSubspaceCount(); ++m) {
                     int size = pq.subvectorSizesAndOffsets[m][0];
-                    var codebook = pq.codebooks[m];
+                    var codebook = codebooks[m];
                     VectorUtil.calculatePartialSelfMagnitudes(codebook, m, size, pq.getClusterCount(), partialMagnitudes);
                 }
                 return partialMagnitudes;

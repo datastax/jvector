@@ -35,6 +35,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.lang.ref.Reference;
 import java.util.Objects;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicReference;
@@ -178,6 +179,17 @@ public abstract class PQVectors implements CompressedVectors {
     private static ImmutablePQVectors encodeAndBuild(ProductQuantization pq, int vectorCount,
             IntUnaryOperator ordinalsMapping, RandomAccessVectorValues ravv, ForkJoinPool simdExecutor,
             boolean identityMapping) {
+        VectorFloat<?>[] pinned = pq.codebooks(); // keeps the codebooks for the whole encoding (see codebooks())
+        try {
+            return buildEncoded(pq, vectorCount, ordinalsMapping, ravv, simdExecutor, identityMapping);
+        } finally {
+            Reference.reachabilityFence(pinned);
+        }
+    }
+
+    private static ImmutablePQVectors buildEncoded(ProductQuantization pq, int vectorCount,
+            IntUnaryOperator ordinalsMapping, RandomAccessVectorValues ravv, ForkJoinPool simdExecutor,
+            boolean identityMapping) {
         // Validate input ordinals, not output positions; mappings may select or repeat vectors.
         if (log.isDebugEnabled() || System.getProperties().containsKey("VECTOR_DEBUG")) {
             IntStream.range(0, vectorCount).forEach(i ->
@@ -304,6 +316,7 @@ public abstract class PQVectors implements CompressedVectors {
 
     public ScoreFunction.ApproximateScoreFunction scoreFunctionFor(VectorFloat<?> q, VectorSimilarityFunction similarityFunction) {
         VectorFloat<?> centeredQuery = pq.globalCentroid == null ? q : VectorUtil.sub(q, pq.globalCentroid);
+        final VectorFloat<?>[] codebooks = pq.codebooks();
 
         final int subspaceCount = pq.getSubspaceCount();
         switch (similarityFunction) {
@@ -317,7 +330,7 @@ public abstract class PQVectors implements CompressedVectors {
                         int centroidIndex = Byte.toUnsignedInt(encodedChunk.get(m + encodedOffset));
                         int centroidLength = pq.subvectorSizesAndOffsets[m][0];
                         int centroidOffset = pq.subvectorSizesAndOffsets[m][1];
-                        dp += VectorUtil.dotProduct(pq.codebooks[m], centroidIndex * centroidLength, centeredQuery, centroidOffset, centroidLength);
+                        dp += VectorUtil.dotProduct(codebooks[m], centroidIndex * centroidLength, centeredQuery, centroidOffset, centroidLength);
                     }
                     // scale to [0, 1]
                     return (1 + dp) / 2;
@@ -335,8 +348,8 @@ public abstract class PQVectors implements CompressedVectors {
                         int centroidLength = pq.subvectorSizesAndOffsets[m][0];
                         int centroidOffset = pq.subvectorSizesAndOffsets[m][1];
                         var codebookOffset = centroidIndex * centroidLength;
-                        sum += VectorUtil.dotProduct(pq.codebooks[m], codebookOffset, centeredQuery, centroidOffset, centroidLength);
-                        norm2 += VectorUtil.dotProduct(pq.codebooks[m], codebookOffset, pq.codebooks[m], codebookOffset, centroidLength);
+                        sum += VectorUtil.dotProduct(codebooks[m], codebookOffset, centeredQuery, centroidOffset, centroidLength);
+                        norm2 += VectorUtil.dotProduct(codebooks[m], codebookOffset, codebooks[m], codebookOffset, centroidLength);
                     }
                     float cosine = sum / (float) Math.sqrt(norm1 * norm2);
                     // scale to [0, 1]
@@ -352,7 +365,7 @@ public abstract class PQVectors implements CompressedVectors {
                         int centroidIndex = Byte.toUnsignedInt(encodedChunk.get(m + encodedOffset));
                         int centroidLength = pq.subvectorSizesAndOffsets[m][0];
                         int centroidOffset = pq.subvectorSizesAndOffsets[m][1];
-                        sum += VectorUtil.squareL2Distance(pq.codebooks[m], centroidIndex * centroidLength, centeredQuery, centroidOffset, centroidLength);
+                        sum += VectorUtil.squareL2Distance(codebooks[m], centroidIndex * centroidLength, centeredQuery, centroidOffset, centroidLength);
                     }
                     // scale to [0, 1]
                     return 1 / (1 + sum);

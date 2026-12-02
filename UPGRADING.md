@@ -64,6 +64,9 @@
   overflow, more when many nodes are stranded. To turn it off, set `-Djvector.reconnectOrphans=false`, or call
   `GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)` before creating a builder. This setting is
   experimental.
+- Once a PQ model has built the transposed codebook copy it uses for query tables, it keeps only that copy: the
+  original codebooks are rebuilt from it, exactly, while encoding, writing or decoding needs them. Searched models
+  no longer hold both layouts.
 
 # Upgrading from 3.0.x to 4.0.x
 

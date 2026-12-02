@@ -77,7 +77,7 @@ public class TestPQEncodedNorms {
 
         // Codes wrapped with another instance of the model are counted in it.
         var fresh = roundTrip(pq, OnDiskGraphIndex.CURRENT_VERSION);
-        var empty = new ProductQuantization(fresh.codebooks, fresh.getClusterCount(), fresh.subvectorSizesAndOffsets,
+        var empty = new ProductQuantization(fresh.codebooks(), fresh.getClusterCount(), fresh.subvectorSizesAndOffsets,
                 fresh.globalCentroid, fresh.anisotropicThreshold);
         // Nothing recorded yet: no bound, so a model saved now does not claim one.
         assertTrue(Float.isNaN(empty.maxEncodedNorm()));

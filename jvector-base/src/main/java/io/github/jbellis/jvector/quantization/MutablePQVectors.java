@@ -40,6 +40,9 @@ public class MutablePQVectors extends PQVectors implements MutableCompressedVect
     // Written under the existing allocation lock, published to lock-free memory-limit readers.
     private volatile long retainedBytes;
     private int allocatedChunks;
+    // Keeps the model's codebooks while vectors are encoded into this instance (see ProductQuantization.codebooks()).
+    private volatile VectorFloat<?>[] encodingCodebooks;
+    private final long encodingCodebookBytes; // counted while only this instance keeps them
 
     /**
      * Construct a mutable PQVectors instance with the given ProductQuantization.
@@ -48,6 +51,10 @@ public class MutablePQVectors extends PQVectors implements MutableCompressedVect
      */
     public MutablePQVectors(ProductQuantization pq) {
         super(pq);
+        this.encodingCodebooks = pq.codebooks();
+        long codebookBytes = RamUsageEstimator.shallowSizeOf(encodingCodebooks);
+        for (VectorFloat<?> codebook : encodingCodebooks) codebookBytes += codebook.ramBytesUsed();
+        this.encodingCodebookBytes = codebookBytes;
         this.vectorCount = new AtomicInteger(0);
         this.vectorsPerChunk = VECTORS_PER_CHUNK;
         this.compressedDataChunks = new ByteSequence<?>[INITIAL_CHUNKS];
@@ -55,10 +62,22 @@ public class MutablePQVectors extends PQVectors implements MutableCompressedVect
                 + RamUsageEstimator.shallowSizeOf(compressedDataChunks);
     }
 
-    /** Cached vector storage, the centroid-pair tables created so far and the model's live total. */
+    /** Also stops keeping the model's codebooks; a later encode gets them again from the model. */
+    @Override
+    public void releaseBuildCaches() {
+        encodingCodebooks = null;
+        super.releaseBuildCaches();
+    }
+
+    /**
+     * Cached vector storage, the centroid-pair tables created so far, the model's live total and the codebooks this
+     * instance keeps once the model no longer does.
+     */
     @Override
     public long ramBytesUsed() {
-        return retainedBytes + pairTableBytes() + diversityDecoderBytes() + pq.ramBytesUsed();
+        VectorFloat<?>[] held = encodingCodebooks;
+        long unpinned = held == null || pq.pins(held) ? 0 : encodingCodebookBytes;
+        return retainedBytes + pairTableBytes() + diversityDecoderBytes() + pq.ramBytesUsed() + unpinned;
     }
 
     @Override
