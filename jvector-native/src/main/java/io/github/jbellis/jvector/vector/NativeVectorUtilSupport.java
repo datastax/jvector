@@ -81,7 +81,9 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
     // the JDK's downcall stub under C2's inlining limit (FreqInlineSize, 325 bytes). Once it inlines, the fresh heap
     // segments below are scalar-replaced, as in the single-pair methods, so keep each MemorySegment.ofArray inside
     // the call expression. More pointers make a stub that does not inline, and its segments are then allocated on
-    // every call. See the comment above the _x2 kernels in jvector_simd_kernels.cpp.
+    // every call. See the comment above the _x2 kernels in jvector_simd_kernels.cpp. Do not use
+    // MemorySegmentVectorFloat.get() instead: it caches a view on the vector, which for a freshly read target is a
+    // 72-byte allocation that then stays with the vector.
     //
     // Short vectors on AVX-512 keep single-pair calls: a 512-bit register covers a 128-float vector in eight loads,
     // leaving the shared q loads little to save, and there native single-pair scoring already matches Panama.
