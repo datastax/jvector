@@ -349,6 +349,78 @@ public class TestResumeSkipsExpandedNodes {
         }
     }
 
+    /**
+     * A resume that throws may leave unexpanded nodes among the evicted ones, so the resumes after it must not skip
+     * them. They may still skip the nodes the failed resume took from the skip set, which were expanded.
+     */
+    @Test
+    public void resumeAfterResumeExceptionExpandsEvictedNodes() throws IOException {
+        var random = new Random(17);
+        var vectors = randomVectors(random, COUNT);
+        var similarity = VectorSimilarityFunction.EUCLIDEAN;
+        var graph = build(vectors, similarity, false);
+        try (var disk = writeAndLoad(graph, vectors);
+             var skipping = new GraphSearcher(disk.index);
+             var reference = new GraphSearcher(graph)) {
+            int threw = 0;
+            for (int q = 0; q < 10; q++) {
+                // adaptive termination can evict a node before expanding it
+                boolean adaptive = q % 2 == 1;
+                reference.useAdaptiveTermination(adaptive);
+                skipping.useAdaptiveTermination(adaptive);
+                var scores = exactScores(TestUtil.randomVector(random, DIMENSION), similarity, vectors);
+                // the third resume throws at its nth score, at every n until it completes
+                for (int n = 1; ; n++) {
+                    int[] countdowns = {0, 0};
+                    var searchers = new GraphSearcher[] {reference, skipping};
+                    for (int s = 0; s < 2; s++) {
+                        searchers[s].search(new DefaultSearchScoreProvider(throwingWhenArmed(scores, countdowns, s), null, similarity), 5, 25,
+                                            Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+                        searchers[s].resume(2, 25);
+                        searchers[s].resume(2, 25);
+                    }
+                    boolean thrown = false;
+                    for (int s = 0; s < 2; s++) {
+                        countdowns[s] = n;
+                        try {
+                            searchers[s].resume(2, 25);
+                        } catch (IllegalStateException e) {
+                            thrown = true;
+                        }
+                        countdowns[s] = 0;
+                    }
+                    if (!thrown) break;
+                    threw++;
+                    for (int r = 0; r < 3; r++) {
+                        String where = "query " + q + " adaptive " + adaptive + " throwing at score " + n + " resume " + r;
+                        var expected = reference.resume(2, 25);
+                        var actual = skipping.resume(2, 25);
+                        assertSameResults(where, expected, actual);
+                        assertTrue(where + " expanded", actual.getExpandedCountBaseLayer() <= expected.getExpandedCountBaseLayer());
+                    }
+                }
+            }
+            assertTrue("no resume threw", threw > 0);
+        }
+    }
+
+    /** Scores like {@code scores}, but throws when {@code countdowns[slot]}, while positive, counts down to 0. */
+    private static ScoreFunction.ExactScoreFunction throwingWhenArmed(ScoreFunction.ExactScoreFunction scores,
+                                                                      int[] countdowns, int slot) {
+        return new ScoreFunction.ExactScoreFunction() {
+            @Override
+            public float similarityTo(int node2) {
+                if (countdowns[slot] > 0 && --countdowns[slot] == 0) throw new IllegalStateException("armed");
+                return scores.similarityTo(node2);
+            }
+
+            @Override
+            public float dotProductBound() {
+                return scores.dotProductBound();
+            }
+        };
+    }
+
     /** Scores like {@code scores}, but throws at its {@code n}th call. */
     private static ScoreFunction.ExactScoreFunction throwingAtCall(ScoreFunction.ExactScoreFunction scores, int n) {
         int[] calls = {0};
