@@ -30,11 +30,14 @@ import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.quantization.KMeansPlusPlusClusterer;
 import io.github.jbellis.jvector.quantization.NVQuantization;
 import io.github.jbellis.jvector.quantization.PQVectors;
+import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.apache.commons.lang3.NotImplementedException;
@@ -64,6 +67,7 @@ import java.util.stream.IntStream;
 
 import static com.carrotsearch.randomizedtesting.RandomizedTest.getRandom;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public class TestUtil {
     private static final VectorTypeSupport vectorTypeSupport = VectorizationProvider.getInstance().getVectorTypeSupport();
@@ -648,4 +652,50 @@ public class TestUtil {
                 return layerInfo.get(level).size;
             }
         };
+
+    /** Relative and absolute slack within which two PQ centroids count as tied for a vector. */
+    public static final double PQ_TIE = 1e-5;
+
+    /**
+     * Asserts that two PQ codes for {@code vector} pick the same centroid in every subspace, or centroids that are both
+     * nearest within {@link #PQ_TIE}: encodings that add in different orders (in blocks, or one vector at a time) may
+     * settle such a near-tie either way. Anisotropic models always encode one vector at a time and do not pick the
+     * nearest centroid by unweighted distance, so their codes must match exactly.
+     */
+    public static void assertSameOrTiedPQCodes(String where, ProductQuantization pq, VectorFloat<?> vector,
+                                               ByteSequence<?> expected, ByteSequence<?> actual) {
+        if (pq.getAnisotropicThreshold() > KMeansPlusPlusClusterer.UNWEIGHTED) {
+            assertEquals(where, expected, actual);
+            return;
+        }
+        for (int m = 0, offset = 0; m < pq.getSubspaceCount(); offset += pq.getSubvectorSize(m), m++) {
+            int a = Byte.toUnsignedInt(expected.get(m)), b = Byte.toUnsignedInt(actual.get(m));
+            if (a == b) continue;
+            double[] d = pqDistances(pq, m, offset, vector);
+            double best = Double.MAX_VALUE;
+            for (double x : d) best = Math.min(best, x);
+            double limit = best * (1 + PQ_TIE) + PQ_TIE;
+            assertTrue(where + " subspace " + m + ": centroids " + a + " and " + b + " are not both nearest",
+                       d[a] <= limit && d[b] <= limit);
+        }
+    }
+
+    /**
+     * Unweighted squared distances, in double, from {@code vector}'s subvector m (centered as the model centers it)
+     * to each centroid.
+     */
+    public static double[] pqDistances(ProductQuantization pq, int m, int offset, VectorFloat<?> vector) {
+        var codebook = pq.getCodebookVector(m);
+        var centroid = pq.getGlobalCentroid();
+        int width = pq.getSubvectorSize(m), k = pq.getClusterCount();
+        double[] d = new double[k];
+        for (int c = 0; c < k; c++) {
+            for (int j = 0; j < width; j++) {
+                double x = vector.get(offset + j) - (centroid == null ? 0 : centroid.get(offset + j));
+                double diff = x - codebook.get(c * width + j);
+                d[c] += diff * diff;
+            }
+        }
+        return d;
+    }
 }

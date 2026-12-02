@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.example;
 
+import io.github.jbellis.jvector.TestUtil;
 import io.github.jbellis.jvector.example.benchmarks.datasets.SimpleDataSet;
 import io.github.jbellis.jvector.example.reporting.RunArtifacts;
 import io.github.jbellis.jvector.example.util.CompressorParameters;
@@ -288,7 +289,10 @@ public class TestGridASHIntegration {
         var codes = (PQVectors) index.codes();
         assertTrue(codes instanceof MutablePQVectors);
         assertEquals(expected.count(), codes.count());
-        for (int i = 0; i < expected.count(); i++) assertEquals("code " + i, expected.get(i), codes.get(i));
+        // Streaming encodes each vector alone and encodeAll in blocks, which can settle a near-tie either way.
+        for (int i = 0; i < expected.count(); i++)
+            TestUtil.assertSameOrTiedPQCodes("code " + i, pq, data.getBaseRavv().getVector(i),
+                                             expected.get(i), codes.get(i));
         assertEquals(data.getBaseRavv().size(), index.graph().size(0));
         assertNotNull("NVQ needs the mean kept as vectors arrive", index.mean());
 
@@ -316,7 +320,8 @@ public class TestGridASHIntegration {
         assertNotSame("the model was refined", pq, refined);
         // Every vector, before and after the refinement, carries the refined model's code.
         var expected = (PQVectors) refined.encodeAll(vectors);
-        for (int i = 0; i < vectors.size(); i++) assertEquals("code " + i, expected.get(i), codes.get(i));
+        for (int i = 0; i < vectors.size(); i++)
+            TestUtil.assertSameOrTiedPQCodes("code " + i, refined, vectors.getVector(i), expected.get(i), codes.get(i));
         // Nodes placed before the refinement stay reachable: base vectors find themselves about as often as in the
         // same build without a refinement, both those placed before it and those placed after.
         var unrefined = StreamingBuild.stream(BuildConfig.builder().M(8).efConstruction(32).neighborOverflow(1.2f)
