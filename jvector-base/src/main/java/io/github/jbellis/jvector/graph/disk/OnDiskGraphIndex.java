@@ -909,9 +909,13 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
             return Bits.ALL;
         }
 
+        /**
+         * True for this class, whose neighbor lists come from the file. A subclass may change the neighbors it
+         * reports, so it reports false unless it overrides this.
+         */
         @Override
         public boolean neighborsAreFixed() {
-            return true;
+            return getClass() == View.class;
         }
 
         @Override

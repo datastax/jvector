@@ -79,6 +79,18 @@ public class TestResumeSkipsExpandedNodes {
         }
         try (var disk = writeAndLoad(graph, vectors); var diskView = disk.index.getView()) {
             assertTrue(diskView.neighborsAreFixed());
+            // a subclass may report other neighbors than the file's, so it opts in by overriding
+            try (var overlay = disk.index.new View(disk.readers.get()) {}) {
+                assertFalse(overlay.neighborsAreFixed());
+            }
+            try (var optedIn = disk.index.new View(disk.readers.get()) {
+                @Override
+                public boolean neighborsAreFixed() {
+                    return true;
+                }
+            }) {
+                assertTrue(optedIn.neighborsAreFixed());
+            }
         }
     }
 
@@ -222,6 +234,156 @@ public class TestResumeSkipsExpandedNodes {
             // the searcher closes its current view: hand back the on-disk one it was built with
             skipping.setView(diskView);
         }
+    }
+
+    /** A resume after setView() to a fixed view expands the last call's evicted nodes again: they were expanded on another view. */
+    @Test
+    public void resumeAfterViewSwitchExpandsEvictedNodes() throws IOException {
+        var random = new Random(5);
+        var vectors = randomVectors(random, COUNT);
+        var similarity = VectorSimilarityFunction.EUCLIDEAN;
+        var graph = build(vectors, similarity, false);
+        try (var disk = writeAndLoad(graph, vectors);
+             var diskView = disk.index.getView();
+             var switching = new GraphSearcher(graph);
+             var reference = new GraphSearcher(graph)) {
+            var heapView = switching.getView();
+            for (int q = 0; q < 10; q++) {
+                var provider = new DefaultSearchScoreProvider(exactScores(TestUtil.randomVector(random, DIMENSION), similarity, vectors));
+                switching.setView(heapView);
+                reference.search(provider, 5, 25, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+                switching.search(provider, 5, 25, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+                switching.setView(diskView);
+                var expected = reference.resume(2, 25);
+                var actual = switching.resume(2, 25);
+                assertSameResults("query " + q, expected, actual);
+                assertEquals("query " + q + " expanded", expected.getExpandedCountBaseLayer(), actual.getExpandedCountBaseLayer());
+            }
+            // the searcher closes its current view: hand back the in-memory one it was built with
+            switching.setView(heapView);
+        }
+    }
+
+    /**
+     * A search that throws at layer 0 may leave unexpanded nodes among the evicted ones, so the next resume expands
+     * them all. (The search starts with nothing to skip, so its first resume expands what the reference does.)
+     */
+    @Test
+    public void resumeAfterExceptionExpandsEvictedNodes() throws IOException {
+        var random = new Random(9);
+        var vectors = randomVectors(random, COUNT);
+        var similarity = VectorSimilarityFunction.EUCLIDEAN;
+        var graph = build(vectors, similarity, false);
+        try (var disk = writeAndLoad(graph, vectors);
+             var skipping = new GraphSearcher(disk.index);
+             var reference = new GraphSearcher(graph)) {
+            int threw = 0;
+            for (int q = 0; q < 20; q++) {
+                var scores = exactScores(TestUtil.randomVector(random, DIMENSION), similarity, vectors);
+                // a node the search scores late: the worst it returns
+                var dryRun = reference.search(new DefaultSearchScoreProvider(scores), 5, 5,
+                                              Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+                int target = dryRun.getNodes()[dryRun.getNodes().length - 1].node;
+                boolean thrown = false;
+                for (var searcher : new GraphSearcher[] {reference, skipping}) {
+                    try {
+                        searcher.search(new DefaultSearchScoreProvider(throwingOnce(scores, target)), 5, 5,
+                                        Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+                    } catch (IllegalStateException e) {
+                        thrown = true;
+                    }
+                }
+                if (!thrown) continue;
+                threw++;
+                var expected = reference.resume(5, 5);
+                var actual = skipping.resume(5, 5);
+                assertSameResults("query " + q, expected, actual);
+                assertEquals("query " + q + " expanded", expected.getExpandedCountBaseLayer(), actual.getExpandedCountBaseLayer());
+            }
+            assertTrue("no search threw", threw > 0);
+        }
+    }
+
+    /**
+     * A search that throws while descending the upper layers leaves their evicted nodes, whose layer-0 neighbors were
+     * never read, for the next resume, which must expand them although the search before it completed. (The failed
+     * search starts with nothing to skip, so its first resume expands what the reference does.)
+     */
+    @Test
+    public void resumeAfterUpperLayerExceptionExpandsEvictedNodes() throws IOException {
+        var random = new Random(13);
+        // enough nodes for upper layers that evict before the search reaches layer 0
+        var vectors = randomVectors(random, 10 * COUNT);
+        var similarity = VectorSimilarityFunction.EUCLIDEAN;
+        var graph = build(vectors, similarity, true);
+        assertTrue(graph.getMaxLevel() > 0);
+        try (var disk = writeAndLoad(graph, vectors);
+             var skipping = new GraphSearcher(disk.index);
+             var reference = new GraphSearcher(graph)) {
+            for (int q = 0; q < 5; q++) {
+                var first = new DefaultSearchScoreProvider(exactScores(TestUtil.randomVector(random, DIMENSION), similarity, vectors));
+                var scores = exactScores(TestUtil.randomVector(random, DIMENSION), similarity, vectors);
+                // the second search throws at its nth score, from the upper layers down into layer 0
+                for (int n = 2; n <= 60; n++) {
+                    reference.search(first, 5, 25, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+                    skipping.search(first, 5, 25, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+                    reference.resume(2, 25);
+                    skipping.resume(2, 25);
+                    boolean thrown = false;
+                    for (var searcher : new GraphSearcher[] {reference, skipping}) {
+                        try {
+                            searcher.search(new DefaultSearchScoreProvider(throwingAtCall(scores, n)), 5, 25,
+                                            Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+                        } catch (IllegalStateException e) {
+                            thrown = true;
+                        }
+                    }
+                    if (!thrown) break;
+                    String where = "query " + q + " throwing at score " + n;
+                    var expected = reference.resume(5, 25);
+                    var actual = skipping.resume(5, 25);
+                    assertSameResults(where, expected, actual);
+                    assertEquals(where + " expanded", expected.getExpandedCountBaseLayer(), actual.getExpandedCountBaseLayer());
+                }
+            }
+        }
+    }
+
+    /** Scores like {@code scores}, but throws at its {@code n}th call. */
+    private static ScoreFunction.ExactScoreFunction throwingAtCall(ScoreFunction.ExactScoreFunction scores, int n) {
+        int[] calls = {0};
+        return new ScoreFunction.ExactScoreFunction() {
+            @Override
+            public float similarityTo(int node2) {
+                if (++calls[0] == n) throw new IllegalStateException("score " + n);
+                return scores.similarityTo(node2);
+            }
+
+            @Override
+            public float dotProductBound() {
+                return scores.dotProductBound();
+            }
+        };
+    }
+
+    /** Scores like {@code scores}, but throws the first time it scores {@code node}. */
+    private static ScoreFunction.ExactScoreFunction throwingOnce(ScoreFunction.ExactScoreFunction scores, int node) {
+        boolean[] thrown = {false};
+        return new ScoreFunction.ExactScoreFunction() {
+            @Override
+            public float similarityTo(int node2) {
+                if (node2 == node && !thrown[0]) {
+                    thrown[0] = true;
+                    throw new IllegalStateException("scoring " + node);
+                }
+                return scores.similarityTo(node2);
+            }
+
+            @Override
+            public float dotProductBound() {
+                return scores.dotProductBound();
+            }
+        };
     }
 
     /** Resuming until no node is left expands each node at most once at layer 0. */
