@@ -111,6 +111,7 @@ public class TestVectorSourceCompatibility {
         }
     }
 
+    /** Scores from identical codes, to within rounding: they can differ in the last bit on Panama. */
     private static void assertScoresEqual(CompressedVectors a, CompressedVectors b, VectorFloat<?> query) {
         for (var metric : VectorSimilarityFunction.values()) {
             var scoreA = a.scoreFunctionFor(query.copy(), metric);
@@ -118,8 +119,9 @@ public class TestVectorSourceCompatibility {
             var tableA = a.precomputedScoreFunctionFor(query.copy(), metric);
             var tableB = b.precomputedScoreFunctionFor(query.copy(), metric);
             for (int i = 0; i < a.count(); i++) {
-                assertEquals(scoreA.similarityTo(i), scoreB.similarityTo(i), 0f);
-                assertEquals(tableA.similarityTo(i), tableB.similarityTo(i), 0f);
+                float s = scoreA.similarityTo(i), t = tableA.similarityTo(i);
+                assertEquals(metric + " row " + i, s, scoreB.similarityTo(i), 1e-6f * Math.max(1, Math.abs(s)));
+                assertEquals(metric + " table row " + i, t, tableB.similarityTo(i), 1e-6f * Math.max(1, Math.abs(t)));
             }
         }
     }
