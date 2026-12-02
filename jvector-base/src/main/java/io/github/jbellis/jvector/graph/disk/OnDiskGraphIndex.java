@@ -910,6 +910,11 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
         }
 
         @Override
+        public boolean neighborsAreFixed() {
+            return true;
+        }
+
+        @Override
         public void close() throws IOException {
             featureScratch = null;
             reader.close();
