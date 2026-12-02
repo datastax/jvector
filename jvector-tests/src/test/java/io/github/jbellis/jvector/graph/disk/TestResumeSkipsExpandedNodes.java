@@ -25,6 +25,10 @@ import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.SearchResult;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
+import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
+import io.github.jbellis.jvector.quantization.PQVectors;
+import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.FixedBitSet;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
@@ -37,6 +41,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Random;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -80,14 +85,36 @@ public class TestResumeSkipsExpandedNodes {
     /** Same nodes, scores and visited counts as the reference, call for call, with no more expansions. */
     @Test
     public void resumeReturnsTheSameResults() throws IOException {
+        checkResumes(Scoring.EXACT);
+    }
+
+    /** As above, scoring with PQ and reranking exactly, as Cassandra does, with and without a rerank floor. */
+    @Test
+    public void resumeWithRerankingReturnsTheSameResults() throws IOException {
+        checkResumes(Scoring.PQ_RERANKED);
+    }
+
+    /** As above, with adaptive stopping, which leaves candidates unexpanded when it stops. */
+    @Test
+    public void resumeWithAdaptiveTerminationReturnsTheSameResults() throws IOException {
+        checkResumes(Scoring.ADAPTIVE);
+    }
+
+    private enum Scoring { EXACT, PQ_RERANKED, ADAPTIVE }
+
+    private void checkResumes(Scoring scoring) throws IOException {
         var random = new Random(42);
         var vectors = randomVectors(random, COUNT);
+        PQVectors pq = scoring == Scoring.PQ_RERANKED
+                ? (PQVectors) ProductQuantization.compute(vectors, 4, 256, false).encodeAll(vectors) : null;
         for (var similarity : VectorSimilarityFunction.values()) {
             for (boolean hierarchy : new boolean[] {false, true}) {
                 var graph = build(vectors, similarity, hierarchy);
                 try (var disk = writeAndLoad(graph, vectors);
                      var skipping = new GraphSearcher(disk.index);
                      var reference = new GraphSearcher(graph)) {
+                    skipping.useAdaptiveTermination(scoring == Scoring.ADAPTIVE);
+                    reference.useAdaptiveTermination(scoring == Scoring.ADAPTIVE);
                     long skippedTotal = 0, referenceTotal = 0;
                     for (int q = 0; q < 30; q++) {
                         var query = TestUtil.randomVector(random, DIMENSION);
@@ -96,10 +123,15 @@ public class TestResumeSkipsExpandedNodes {
                         int rerankK = topK * new int[] {1, 2, 5}[(q / 3) % 3];
                         // Cassandra's pattern halves topK on resume and keeps rerankK; the other keeps topK
                         int resumeK = q % 2 == 0 ? Math.max(1, topK / 2) : topK;
-                        String where = similarity + " hierarchy " + hierarchy + " query " + q;
-                        var provider = DefaultSearchScoreProvider.exact(query, similarity, vectors);
-                        var expected = reference.search(provider, topK, rerankK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, accept);
-                        var actual = skipping.search(provider, topK, rerankK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, accept);
+                        String where = scoring + " " + similarity + " hierarchy " + hierarchy + " query " + q;
+                        var provider = provider(scoring, query, similarity, vectors, pq);
+                        float rerankFloor = Float.NEGATIVE_INFINITY;
+                        if (scoring == Scoring.PQ_RERANKED && q % 4 == 3) {
+                            // a floor that some approximate scores miss
+                            rerankFloor = provider.scoreFunction().similarityTo(q % COUNT);
+                        }
+                        var expected = reference.search(provider, topK, rerankK, Float.NEGATIVE_INFINITY, rerankFloor, accept);
+                        var actual = skipping.search(provider, topK, rerankK, Float.NEGATIVE_INFINITY, rerankFloor, accept);
                         assertSameResults(where, expected, actual);
                         assertEquals(where + " expanded", expected.getExpandedCountBaseLayer(), actual.getExpandedCountBaseLayer());
                         for (int r = 0; r < 8; r++) {
@@ -112,10 +144,83 @@ public class TestResumeSkipsExpandedNodes {
                             referenceTotal += expected.getExpandedCountBaseLayer();
                         }
                     }
-                    assertTrue(similarity + " hierarchy " + hierarchy + ": no expansion was skipped",
+                    assertTrue(scoring + " " + similarity + " hierarchy " + hierarchy + ": no expansion was skipped",
                                skippedTotal < referenceTotal);
                 }
             }
+        }
+    }
+
+    private static SearchScoreProvider provider(Scoring scoring, VectorFloat<?> query, VectorSimilarityFunction similarity,
+                                                ListRandomAccessVectorValues vectors, PQVectors pq) {
+        switch (scoring) {
+            case PQ_RERANKED:
+                return new DefaultSearchScoreProvider(pq.scoreFunctionFor(query, similarity),
+                                                      cached(vectors.rerankerFor(query, similarity)));
+            case ADAPTIVE:
+                return new DefaultSearchScoreProvider(exactScores(query, similarity, vectors), null, similarity);
+            default:
+                return new DefaultSearchScoreProvider(exactScores(query, similarity, vectors));
+        }
+    }
+
+    private static ScoreFunction.ExactScoreFunction exactScores(VectorFloat<?> query, VectorSimilarityFunction similarity,
+                                                                ListRandomAccessVectorValues vectors) {
+        return cached(DefaultSearchScoreProvider.exact(query, similarity, vectors).scoreFunction());
+    }
+
+    /**
+     * One cache of scores for both searchers of a comparison: a score computed before and after JIT compilation can
+     * differ in the last bit, since vector reductions may add lanes in a different order.
+     */
+    private static ScoreFunction.ExactScoreFunction cached(ScoreFunction scoreFunction) {
+        var scores = new HashMap<Integer, Float>();
+        return new ScoreFunction.ExactScoreFunction() {
+            @Override
+            public float similarityTo(int node) {
+                return scores.computeIfAbsent(node, scoreFunction::similarityTo);
+            }
+
+            @Override
+            public float dotProductBound() {
+                return scoreFunction.dotProductBound();
+            }
+        };
+    }
+
+    /** setView() forgets the nodes expanded on the previous view: on a view that is not fixed, nothing is skipped. */
+    @Test
+    public void setViewForgetsExpandedNodes() throws IOException {
+        var random = new Random(3);
+        var vectors = randomVectors(random, COUNT);
+        var similarity = VectorSimilarityFunction.EUCLIDEAN;
+        var graph = build(vectors, similarity, false);
+        try (var disk = writeAndLoad(graph, vectors);
+             var skipping = new GraphSearcher(disk.index);
+             var reference = new GraphSearcher(graph);
+             var heapView = graph.getView()) {
+            var diskView = skipping.getView();
+            for (int q = 0; q < 10; q++) {
+                var provider = new DefaultSearchScoreProvider(exactScores(TestUtil.randomVector(random, DIMENSION), similarity, vectors));
+                skipping.setView(diskView);
+                reference.search(provider, 5, 25, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+                skipping.search(provider, 5, 25, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+                for (int r = 0; r < 3; r++) {
+                    reference.resume(2, 25);
+                    skipping.resume(2, 25);
+                }
+                // the same graph in memory: its neighbor lists are not fixed, so every evicted node is expanded again
+                skipping.setView(heapView);
+                for (int r = 0; r < 3; r++) {
+                    var expected = reference.resume(2, 25);
+                    var actual = skipping.resume(2, 25);
+                    assertSameResults("query " + q + " resume " + r, expected, actual);
+                    assertEquals("query " + q + " resume " + r + " expanded",
+                                 expected.getExpandedCountBaseLayer(), actual.getExpandedCountBaseLayer());
+                }
+            }
+            // the searcher closes its current view: hand back the on-disk one it was built with
+            skipping.setView(diskView);
         }
     }
 
@@ -156,7 +261,7 @@ public class TestResumeSkipsExpandedNodes {
              var skipping = new GraphSearcher(disk.index);
              var reference = new GraphSearcher(graph)) {
             for (int q = 0; q < 20; q++) {
-                var provider = DefaultSearchScoreProvider.exact(TestUtil.randomVector(random, DIMENSION), similarity, vectors);
+                var provider = new DefaultSearchScoreProvider(exactScores(TestUtil.randomVector(random, DIMENSION), similarity, vectors));
                 var expected = reference.search(provider, 5, 20, 0.6f, 0f, Bits.ALL);
                 var actual = skipping.search(provider, 5, 20, 0.6f, 0f, Bits.ALL);
                 for (int r = 0; r <= 5; r++) {
