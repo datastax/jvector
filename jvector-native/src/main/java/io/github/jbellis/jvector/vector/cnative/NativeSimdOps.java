@@ -1408,13 +1408,39 @@ public class NativeSimdOps {
     }
 
     /**
+     * Function descriptor for:
      * {@snippet lang=c :
      * uint64_t cosine_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
      * }
-     * Returns score(q, t0) in the low 32 bits and score(q, t1) in the high 32 bits. Three pointers keep the JDK's
-     * downcall stub small enough for C2 to inline (319 bytes against FreqInlineSize 325, on JDK 22), so heap
-     * segments passed here are scalar-replaced. Do not add a pointer argument: a fourth makes the stub 408 bytes.
-     * Hand-written in the style of the generated bindings; keep it when regenerating this file.
+     */
+    public static FunctionDescriptor cosine_f32_x2$descriptor() {
+        return cosine_f32_x2.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * uint64_t cosine_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static MethodHandle cosine_f32_x2$handle() {
+        return cosine_f32_x2.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * uint64_t cosine_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static MemorySegment cosine_f32_x2$address() {
+        return cosine_f32_x2.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * uint64_t cosine_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
+     * }
      */
     public static long cosine_f32_x2(MemorySegment q, MemorySegment t0, MemorySegment t1, long length) {
         var mh$ = cosine_f32_x2.HANDLE;
@@ -1422,7 +1448,7 @@ public class NativeSimdOps {
             if (TRACE_DOWNCALLS) {
                 traceDowncall("cosine_f32_x2", q, t0, t1, length);
             }
-            return (long) mh$.invokeExact(q, t0, t1, length);
+            return (long)mh$.invokeExact(q, t0, t1, length);
         } catch (Throwable ex$) {
            throw new AssertionError("should not reach here", ex$);
         }
@@ -1443,13 +1469,39 @@ public class NativeSimdOps {
     }
 
     /**
+     * Function descriptor for:
      * {@snippet lang=c :
      * uint64_t dot_product_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
      * }
-     * Returns score(q, t0) in the low 32 bits and score(q, t1) in the high 32 bits. Three pointers keep the JDK's
-     * downcall stub small enough for C2 to inline (319 bytes against FreqInlineSize 325, on JDK 22), so heap
-     * segments passed here are scalar-replaced. Do not add a pointer argument: a fourth makes the stub 408 bytes.
-     * Hand-written in the style of the generated bindings; keep it when regenerating this file.
+     */
+    public static FunctionDescriptor dot_product_f32_x2$descriptor() {
+        return dot_product_f32_x2.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * uint64_t dot_product_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static MethodHandle dot_product_f32_x2$handle() {
+        return dot_product_f32_x2.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * uint64_t dot_product_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static MemorySegment dot_product_f32_x2$address() {
+        return dot_product_f32_x2.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * uint64_t dot_product_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
+     * }
      */
     public static long dot_product_f32_x2(MemorySegment q, MemorySegment t0, MemorySegment t1, long length) {
         var mh$ = dot_product_f32_x2.HANDLE;
@@ -1457,7 +1509,7 @@ public class NativeSimdOps {
             if (TRACE_DOWNCALLS) {
                 traceDowncall("dot_product_f32_x2", q, t0, t1, length);
             }
-            return (long) mh$.invokeExact(q, t0, t1, length);
+            return (long)mh$.invokeExact(q, t0, t1, length);
         } catch (Throwable ex$) {
            throw new AssertionError("should not reach here", ex$);
         }
@@ -1478,13 +1530,39 @@ public class NativeSimdOps {
     }
 
     /**
+     * Function descriptor for:
      * {@snippet lang=c :
      * uint64_t euclidean_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
      * }
-     * Returns score(q, t0) in the low 32 bits and score(q, t1) in the high 32 bits. Three pointers keep the JDK's
-     * downcall stub small enough for C2 to inline (319 bytes against FreqInlineSize 325, on JDK 22), so heap
-     * segments passed here are scalar-replaced. Do not add a pointer argument: a fourth makes the stub 408 bytes.
-     * Hand-written in the style of the generated bindings; keep it when regenerating this file.
+     */
+    public static FunctionDescriptor euclidean_f32_x2$descriptor() {
+        return euclidean_f32_x2.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * uint64_t euclidean_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static MethodHandle euclidean_f32_x2$handle() {
+        return euclidean_f32_x2.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * uint64_t euclidean_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static MemorySegment euclidean_f32_x2$address() {
+        return euclidean_f32_x2.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * uint64_t euclidean_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
+     * }
      */
     public static long euclidean_f32_x2(MemorySegment q, MemorySegment t0, MemorySegment t1, long length) {
         var mh$ = euclidean_f32_x2.HANDLE;
@@ -1492,7 +1570,7 @@ public class NativeSimdOps {
             if (TRACE_DOWNCALLS) {
                 traceDowncall("euclidean_f32_x2", q, t0, t1, length);
             }
-            return (long) mh$.invokeExact(q, t0, t1, length);
+            return (long)mh$.invokeExact(q, t0, t1, length);
         } catch (Throwable ex$) {
            throw new AssertionError("should not reach here", ex$);
         }
