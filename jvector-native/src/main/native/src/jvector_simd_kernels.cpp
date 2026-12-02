@@ -411,6 +411,212 @@ HWY_FLATTEN float euclidean_f32(
     return L2SquareDistance(a, aoffset, b, boffset, length);
 }
 
+// =============================================================================
+// Two targets against one query, both scores returned packed in one uint64
+// =============================================================================
+//
+// score(q, t0) in the low 32 bits and score(q, t1) in the high 32 bits, BIT-IDENTICAL to the single-pair kernels
+// above: each target keeps its own accumulators, updated in the same order and over the same elements as
+// DotProductImpl / L2SquareDistanceImpl / CosineDistanceImpl, then combined and reduced the same way. Only the loads
+// of q are shared, which changes no arithmetic. Graph search and construction score a node's neighbors in bulk
+// (BulkScoring); reading two targets per pass keeps two memory streams and two accumulation chains in flight.
+//
+// Why two targets, and why the scores come back packed in a uint64_t
+// ------------------------------------------------------------------
+// The cost that decides this is on the Java side of the call. For each signature the JDK generates a downcall stub
+// (Java bytecode that checks and unpacks each MemorySegment argument), and its size grows by roughly 100 bytes per
+// pointer argument. C2 inlines a hot method only up to FreqInlineSize (325 bytes). When the stub inlines, the heap
+// segments the Java side wraps around its float[]s (MemorySegment.ofArray) are scalar-replaced and cost nothing;
+// when it does not, they escape into the call and are allocated on every call. Stub sizes measured on JDK 22:
+//
+//   signature                                                     pointers   stub    inlines
+//   single pair:   (a, aOff, b, bOff, len) -> float                     2       250 B   yes
+//   this kernel:   (q, t0, t1, len) -> uint64_t                         3       319 B   yes
+//   two targets:   (q, t0, t1, len, out, outOff), output array          4       408 B   no
+//   four targets:  (q, t0, t1, t2, t3, len, out, outOff), output array  6       600 B   no
+//
+// A four-target kernel was built and measured first (Xeon 8375C, AVX-512; same bit-identical arithmetic). The
+// kernel itself beat four single-pair calls, but its 600-byte stub did not inline and each call allocated 432
+// bytes. End to end, against single-pair native scoring:
+//   four targets, fresh segments per call:     sift-128 search -14% to -16%, Cohere 1024-d search +14%
+//   four targets, cached per-vector segments:  sift-128 search  -9% to -13%, Cohere 1024-d search  +1%
+// (caching removed the allocation but added a dependent load per target, likely a cache miss in graph search;
+// that cause was not measured directly).
+// This two-target kernel allocates nothing, beats single-pair calls in a microbenchmark at 128 and 1024 dimensions,
+// and end to end against single-pair native scoring gives:
+//   AVX-512: sift-128 search 0.98x to 1.00x, Cohere 1024-d search +11%
+//   AVX2:    sift-128 search +5% to +8%,     Cohere 1024-d search +13%
+// with identical recall. Eight accumulators fit in 16 vector registers, so the fused loops run on every x86 tier,
+// AVX2 included (the four-target loops needed 32 registers, so AVX-512 or ARM only).
+//
+// A C function returns one value, and an output array would be a fourth pointer (408-byte stub), so the two scores
+// travel as one 64-bit integer, returned in a single register (rax / x0) and mapped by FFM to a Java long with no
+// allocation. Returning a struct by value would need a SegmentAllocator and a segment to receive it. An integer
+// rather than a double keeps the value plainly as two bit fields and its bits untouched between C and Java.
+//
+// Vectors of 8 floats or fewer go through the single-pair kernels' narrow capped paths.
+// One step of the two-target loops: the slice of q at `at` is loaded once and applied to both targets, each into
+// its own accumulator. The unrolled loops call it once per strided accumulator, in the order the single-pair kernels
+// use. Accumulators are passed by reference rather than kept in an array because Highway vectors are sizeless on
+// SVE and cannot be array elements.
+template <class Tag, class V>
+HWY_INLINE void DotX2Step(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
+                          const float *HWY_RESTRICT t1, size_t at, V &acc0, V &acc1)
+{
+    const auto vq = hn::LoadU(tag, q + at);
+    acc0 = hn::MulAdd(vq, hn::LoadU(tag, t0 + at), acc0);
+    acc1 = hn::MulAdd(vq, hn::LoadU(tag, t1 + at), acc1);
+}
+
+// As DotX2Step, accumulating (q - t)^2, with the difference taken as L2SquareDistanceImpl takes it (q minus target).
+template <class Tag, class V>
+HWY_INLINE void L2X2Step(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
+                         const float *HWY_RESTRICT t1, size_t at, V &acc0, V &acc1)
+{
+    const auto vq = hn::LoadU(tag, q + at);
+    const auto d0 = hn::Sub(vq, hn::LoadU(tag, t0 + at));
+    const auto d1 = hn::Sub(vq, hn::LoadU(tag, t1 + at));
+    acc0 = hn::MulAdd(d0, d0, acc0);
+    acc1 = hn::MulAdd(d1, d1, acc1);
+}
+
+template <class Tag>
+HWY_INLINE void DotProductX2Impl(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
+                                 const float *HWY_RESTRICT t1, size_t size, float *HWY_RESTRICT out)
+{
+    const size_t lanes = hn::Lanes(tag);
+    auto a00 = hn::Zero(tag), a01 = hn::Zero(tag), a02 = hn::Zero(tag), a03 = hn::Zero(tag);
+    auto a10 = hn::Zero(tag), a11 = hn::Zero(tag), a12 = hn::Zero(tag), a13 = hn::Zero(tag);
+    size_t ii = 0;
+    for (; ii + 4 * lanes <= size; ii += 4 * lanes) {
+        DotX2Step(tag, q, t0, t1, ii + 0 * lanes, a00, a10);
+        DotX2Step(tag, q, t0, t1, ii + 1 * lanes, a01, a11);
+        DotX2Step(tag, q, t0, t1, ii + 2 * lanes, a02, a12);
+        DotX2Step(tag, q, t0, t1, ii + 3 * lanes, a03, a13);
+    }
+    auto acc0 = hn::Add(hn::Add(a00, a01), hn::Add(a02, a03));
+    auto acc1 = hn::Add(hn::Add(a10, a11), hn::Add(a12, a13));
+    for (; ii + lanes <= size; ii += lanes) {
+        DotX2Step(tag, q, t0, t1, ii, acc0, acc1);
+    }
+    if (ii < size) {
+        const size_t rem = size - ii;
+        const auto vq = hn::LoadN(tag, q + ii, rem);
+        acc0 = hn::MulAdd(vq, hn::LoadN(tag, t0 + ii, rem), acc0);
+        acc1 = hn::MulAdd(vq, hn::LoadN(tag, t1 + ii, rem), acc1);
+    }
+    out[0] = hn::ReduceSum(tag, acc0);
+    out[1] = hn::ReduceSum(tag, acc1);
+}
+
+template <class Tag>
+HWY_INLINE void L2SquareDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
+                                       const float *HWY_RESTRICT t1, size_t size, float *HWY_RESTRICT out)
+{
+    const size_t lanes = hn::Lanes(tag);
+    auto a00 = hn::Zero(tag), a01 = hn::Zero(tag), a02 = hn::Zero(tag), a03 = hn::Zero(tag);
+    auto a10 = hn::Zero(tag), a11 = hn::Zero(tag), a12 = hn::Zero(tag), a13 = hn::Zero(tag);
+    size_t ii = 0;
+    for (; ii + 4 * lanes <= size; ii += 4 * lanes) {
+        L2X2Step(tag, q, t0, t1, ii + 0 * lanes, a00, a10);
+        L2X2Step(tag, q, t0, t1, ii + 1 * lanes, a01, a11);
+        L2X2Step(tag, q, t0, t1, ii + 2 * lanes, a02, a12);
+        L2X2Step(tag, q, t0, t1, ii + 3 * lanes, a03, a13);
+    }
+    auto acc0 = hn::Add(hn::Add(a00, a01), hn::Add(a02, a03));
+    auto acc1 = hn::Add(hn::Add(a10, a11), hn::Add(a12, a13));
+    for (; ii + lanes <= size; ii += lanes) {
+        L2X2Step(tag, q, t0, t1, ii, acc0, acc1);
+    }
+    if (ii < size) {
+        const size_t rem = size - ii;
+        const auto vq = hn::LoadN(tag, q + ii, rem);
+        const auto d0 = hn::Sub(vq, hn::LoadN(tag, t0 + ii, rem));
+        const auto d1 = hn::Sub(vq, hn::LoadN(tag, t1 + ii, rem));
+        acc0 = hn::MulAdd(d0, d0, acc0);
+        acc1 = hn::MulAdd(d1, d1, acc1);
+    }
+    out[0] = hn::ReduceSum(tag, acc0);
+    out[1] = hn::ReduceSum(tag, acc1);
+}
+
+template <class Tag>
+HWY_INLINE void CosineDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
+                                     const float *HWY_RESTRICT t1, size_t size, float *HWY_RESTRICT out)
+{
+    const size_t lanes = hn::Lanes(tag);
+    auto sum_aa = hn::Zero(tag);
+    auto ab0 = hn::Zero(tag), ab1 = hn::Zero(tag), bb0 = hn::Zero(tag), bb1 = hn::Zero(tag);
+    size_t ii = 0;
+    for (; ii + lanes <= size; ii += lanes) {
+        const auto va = hn::LoadU(tag, q + ii);
+        const auto v0 = hn::LoadU(tag, t0 + ii);
+        const auto v1 = hn::LoadU(tag, t1 + ii);
+        sum_aa = hn::MulAdd(va, va, sum_aa);
+        ab0 = hn::MulAdd(va, v0, ab0); bb0 = hn::MulAdd(v0, v0, bb0);
+        ab1 = hn::MulAdd(va, v1, ab1); bb1 = hn::MulAdd(v1, v1, bb1);
+    }
+    if (ii < size) {
+        const size_t rem = size - ii;
+        const auto va = hn::LoadN(tag, q + ii, rem);
+        const auto v0 = hn::LoadN(tag, t0 + ii, rem);
+        const auto v1 = hn::LoadN(tag, t1 + ii, rem);
+        sum_aa = hn::MulAdd(va, va, sum_aa);
+        ab0 = hn::MulAdd(va, v0, ab0); bb0 = hn::MulAdd(v0, v0, bb0);
+        ab1 = hn::MulAdd(va, v1, ab1); bb1 = hn::MulAdd(v1, v1, bb1);
+    }
+    const float aa = hn::ReduceSum(tag, sum_aa);
+    out[0] = hn::ReduceSum(tag, ab0) / sqrtf(aa * hn::ReduceSum(tag, bb0));
+    out[1] = hn::ReduceSum(tag, ab1) / sqrtf(aa * hn::ReduceSum(tag, bb1));
+}
+
+// The raw bits of s[0] in the low 32 bits and of s[1] in the high 32 bits (copied, not converted, so every float,
+// NaN payloads and -0.0 included, reaches Java unchanged). Unsigned, so the shift by 32 is well defined. Java's
+// NativeVectorUtilSupport.unpack reverses this with Float.intBitsToFloat.
+static inline uint64_t PackTwoScores(const float *s)
+{
+    uint32_t lo, hi;
+    memcpy(&lo, &s[0], sizeof(lo));
+    memcpy(&hi, &s[1], sizeof(hi));
+    return (uint64_t) lo | ((uint64_t) hi << 32);
+}
+
+HWY_FLATTEN uint64_t dot_product_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
+{
+    float s[2];
+    if (length > 8) {
+        DotProductX2Impl(hn::ScalableTag<float>{}, q, t0, t1, length, s);
+    } else {
+        s[0] = DotProduct(q, 0, t0, 0, length);
+        s[1] = DotProduct(q, 0, t1, 0, length);
+    }
+    return PackTwoScores(s);
+}
+
+HWY_FLATTEN uint64_t euclidean_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
+{
+    float s[2];
+    if (length > 8) {
+        L2SquareDistanceX2Impl(hn::ScalableTag<float>{}, q, t0, t1, length, s);
+    } else {
+        s[0] = L2SquareDistance(q, 0, t0, 0, length);
+        s[1] = L2SquareDistance(q, 0, t1, 0, length);
+    }
+    return PackTwoScores(s);
+}
+
+HWY_FLATTEN uint64_t cosine_f32_x2(const float *q, const float *t0, const float *t1, size_t length)
+{
+    float s[2];
+    if (length > 8) {
+        CosineDistanceX2Impl(hn::ScalableTag<float>{}, q, t0, t1, length, s);
+    } else {
+        s[0] = CosineDistance(q, 0, t0, 0, length);
+        s[1] = CosineDistance(q, 0, t1, 0, length);
+    }
+    return PackTwoScores(s);
+}
+
 // Keep the centroid scan native so even tiny PQ subvectors need only one downcall.
 // Reuse exactly the single-distance kernel and strict comparison: neither the
 // reduction order nor first-centroid tie handling changes.

@@ -59,6 +59,10 @@
     KERNEL_ENTRY(float, cosine_f32, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
     KERNEL_ENTRY(float, dot_product_f32, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
     KERNEL_ENTRY(float, euclidean_f32, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
+    /* One query against two targets: score(q, t0) in the low 32 bits, score(q, t1) in the high; bit-identical to single-pair calls. */ \
+    KERNEL_ENTRY(uint64_t, cosine_f32_x2, (const float *q, const float *t0, const float *t1, size_t length), (q, t0, t1, length)) \
+    KERNEL_ENTRY(uint64_t, dot_product_f32_x2, (const float *q, const float *t0, const float *t1, size_t length), (q, t0, t1, length)) \
+    KERNEL_ENTRY(uint64_t, euclidean_f32_x2, (const float *q, const float *t0, const float *t1, size_t length), (q, t0, t1, length)) \
     /* Element-wise arithmetic and reductions */ \
     KERNEL_ENTRY(void, add_in_place_f32, (float *v1, const float *v2, size_t length), (v1, v2, length)) \
     KERNEL_ENTRY(void, add_scalar_in_place_f32, (float *v1, float value, size_t length), (v1, value, length)) \

@@ -73,28 +73,71 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
         }
     }
 
-    // The bulk kernels inherited from the Panama provider would not reproduce the native single-pair results, so
-    // score one pair at a time with the native kernels.
+    // Bulk scoring: two targets per downcall, with native kernels that are bit-identical to the single-pair ones
+    // (they share the loads of q, not the arithmetic), so results do not depend on how a caller groups its targets.
+    // An odd last target goes through the single-pair kernel. VectorUtil has checked the lengths.
+    //
+    // Two targets, not four: the kernel takes three pointers and returns both scores packed in a long, which keeps
+    // the JDK's downcall stub under C2's inlining limit (FreqInlineSize, 325 bytes of bytecode; this stub is 319 on
+    // JDK 22). Once it inlines, the fresh heap segments below are scalar-replaced, as in the single-pair methods, so
+    // keep each MemorySegment.ofArray inside the call expression. A four-target signature (six pointers) gets a
+    // 600-byte stub that does not inline: its segments escaped (432 bytes allocated per call) and sift-128 search
+    // lost 14-16% end to end. The measurements behind this choice are in the comment above the _x2 kernels in
+    // jvector_simd_kernels.cpp.
 
     @Override
     public void dotProduct(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
-        for (int i = 0; i < count; i++) {
+        float[] qa = array(q);
+        int i = 0;
+        for (; i + 2 <= count; i += 2) {
+            unpack(NativeSimdOps.dot_product_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofArray(array(targets[i])),
+                    MemorySegment.ofArray(array(targets[i + 1])), qa.length), results, i);
+        }
+        if (i < count) {
             results[i] = dotProduct(q, targets[i]);
         }
     }
 
     @Override
     public void cosine(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
-        for (int i = 0; i < count; i++) {
+        float[] qa = array(q);
+        int i = 0;
+        for (; i + 2 <= count; i += 2) {
+            unpack(NativeSimdOps.cosine_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofArray(array(targets[i])),
+                    MemorySegment.ofArray(array(targets[i + 1])), qa.length), results, i);
+        }
+        if (i < count) {
             results[i] = cosine(q, targets[i]);
         }
     }
 
     @Override
     public void squareDistance(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
-        for (int i = 0; i < count; i++) {
+        float[] qa = array(q);
+        int i = 0;
+        for (; i + 2 <= count; i += 2) {
+            unpack(NativeSimdOps.euclidean_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofArray(array(targets[i])),
+                    MemorySegment.ofArray(array(targets[i + 1])), qa.length), results, i);
+        }
+        if (i < count) {
             results[i] = squareDistance(q, targets[i]);
         }
+    }
+
+    private static float[] array(VectorFloat<?> v) {
+        return ((MemorySegmentVectorFloat) v).array();
+    }
+
+    /**
+     * Writes the two scores an _x2 kernel returns packed in one long: the first target's float bits in the low 32
+     * bits, the second's in the high 32. The kernels return a long rather than writing to an output array because
+     * an array would be a fourth pointer argument, and a four-pointer stub (408 bytes) is too large to inline.
+     * Float.intBitsToFloat reinterprets the bits without conversion, so the results match the single-pair kernels
+     * bit for bit.
+     */
+    private static void unpack(long packed, float[] results, int at) {
+        results[at] = Float.intBitsToFloat((int) packed);
+        results[at + 1] = Float.intBitsToFloat((int) (packed >>> 32));
     }
 
     @Override
