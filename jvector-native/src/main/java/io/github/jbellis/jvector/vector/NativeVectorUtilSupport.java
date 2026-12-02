@@ -78,17 +78,42 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
     // An odd last target goes through the single-pair kernel. VectorUtil has checked the lengths.
     //
     // Two targets, not four: the kernel takes three pointers and returns both scores packed in a long, which keeps
-    // the JDK's downcall stub under C2's inlining limit (FreqInlineSize, 325 bytes of bytecode; this stub is 319 on
-    // JDK 22). Once it inlines, the fresh heap segments below are scalar-replaced, as in the single-pair methods, so
-    // keep each MemorySegment.ofArray inside the call expression. A four-target signature (six pointers) gets a
-    // 600-byte stub that does not inline: its segments escaped (432 bytes allocated per call) and sift-128 search
-    // lost 14-16% end to end. The measurements behind this choice are in the comment above the _x2 kernels in
-    // jvector_simd_kernels.cpp.
+    // the JDK's downcall stub under C2's inlining limit (FreqInlineSize, 325 bytes). Once it inlines, the fresh heap
+    // segments below are scalar-replaced, as in the single-pair methods, so keep each MemorySegment.ofArray inside
+    // the call expression. More pointers make a stub that does not inline, and its segments are then allocated on
+    // every call. See the comment above the _x2 kernels in jvector_simd_kernels.cpp.
+    //
+    // Short vectors on AVX-512 keep single-pair calls: a 512-bit register covers a 128-float vector in eight loads,
+    // leaving the shared q loads little to save, and there native single-pair scoring already matches Panama.
+
+    /** Longest vector that keeps single-pair calls on AVX-512. */
+    private static final int AVX512_SINGLE_PAIR_MAX_LENGTH = 128;
+
+    /**
+     * Whether the native library selected an AVX-512 tier (avx3 or avx3_*). A holder class, so that the library is
+     * asked only when bulk scoring first runs, not when this class is constructed, and C2 treats the answer as a
+     * constant.
+     */
+    private static final class Avx512 {
+        static final boolean SELECTED = NativeSimdOps.jvector_simd_get_active_isa()
+                .reinterpret(Long.MAX_VALUE).getString(0).startsWith("avx3");
+    }
+
+    /** Whether bulk scoring of vectors of this length goes pair by pair. */
+    private static boolean singlePair(int length) {
+        return length <= AVX512_SINGLE_PAIR_MAX_LENGTH && Avx512.SELECTED;
+    }
 
     @Override
     public void dotProduct(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
         float[] qa = array(q);
         int i = 0;
+        if (singlePair(qa.length)) {
+            for (; i < count; i++) {
+                results[i] = dotProduct(q, targets[i]);
+            }
+            return;
+        }
         for (; i + 2 <= count; i += 2) {
             unpack(NativeSimdOps.dot_product_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofArray(array(targets[i])),
                     MemorySegment.ofArray(array(targets[i + 1])), qa.length), results, i);
@@ -102,6 +127,12 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
     public void cosine(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
         float[] qa = array(q);
         int i = 0;
+        if (singlePair(qa.length)) {
+            for (; i < count; i++) {
+                results[i] = cosine(q, targets[i]);
+            }
+            return;
+        }
         for (; i + 2 <= count; i += 2) {
             unpack(NativeSimdOps.cosine_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofArray(array(targets[i])),
                     MemorySegment.ofArray(array(targets[i + 1])), qa.length), results, i);
@@ -115,6 +146,12 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
     public void squareDistance(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
         float[] qa = array(q);
         int i = 0;
+        if (singlePair(qa.length)) {
+            for (; i < count; i++) {
+                results[i] = squareDistance(q, targets[i]);
+            }
+            return;
+        }
         for (; i + 2 <= count; i += 2) {
             unpack(NativeSimdOps.euclidean_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofArray(array(targets[i])),
                     MemorySegment.ofArray(array(targets[i + 1])), qa.length), results, i);

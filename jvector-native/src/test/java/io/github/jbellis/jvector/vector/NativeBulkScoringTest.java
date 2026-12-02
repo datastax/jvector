@@ -16,18 +16,21 @@
 
 package io.github.jbellis.jvector.vector;
 
+import io.github.jbellis.jvector.vector.cnative.NativeSimdOps;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import org.junit.jupiter.api.Test;
 
+import java.lang.foreign.MemorySegment;
 import java.util.Random;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * The native bulk kernels (two targets per downcall) must return exactly the bits of the single-pair kernels, for
- * every length (the fused loops, their tails and the short capped paths) and every group size (pairs and an odd
- * last target). Run under JVECTOR_MAX_ISA=avx2 / sse42 as well to cover the narrower tiers.
+ * The native bulk methods must return exactly the bits of the single-pair kernels, for every length (the fused loops,
+ * their tails and the short capped paths) and every group size (pairs and an odd last target), whether they score two
+ * targets per downcall or, for short vectors on AVX-512, one. Run under JVECTOR_MAX_ISA=avx2 / sse42 as well to cover
+ * the narrower tiers.
  */
 class NativeBulkScoringTest {
     private static final int[] LENGTHS = IntStream.concat(IntStream.rangeClosed(1, 80),
@@ -77,6 +80,39 @@ class NativeBulkScoringTest {
                 }
             }
         }
+    }
+
+    /**
+     * Calls the _x2 kernels directly, so that every length is covered on every ISA: on AVX-512 the bulk methods
+     * keep single-pair calls for short vectors and would not reach these kernels there.
+     */
+    @Test
+    void x2KernelsMatchSinglePairBits() {
+        var provider = NativeTestSupport.requireNativeProvider();
+        var support = provider.getVectorUtilSupport();
+        var vts = provider.getVectorTypeSupport();
+        var random = new Random(866);
+        for (int length : LENGTHS) {
+            var q = randomVector(vts, random, length);
+            var t0 = randomVector(vts, random, length);
+            var t1 = randomVector(vts, random, length);
+            float[] qa = array(q), a0 = array(t0), a1 = array(t1);
+            assertPair("dotProduct", length, support.dotProduct(q, t0), support.dotProduct(q, t1),
+                    NativeSimdOps.dot_product_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofArray(a0), MemorySegment.ofArray(a1), length));
+            assertPair("cosine", length, support.cosine(q, t0), support.cosine(q, t1),
+                    NativeSimdOps.cosine_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofArray(a0), MemorySegment.ofArray(a1), length));
+            assertPair("squareDistance", length, support.squareDistance(q, t0), support.squareDistance(q, t1),
+                    NativeSimdOps.euclidean_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofArray(a0), MemorySegment.ofArray(a1), length));
+        }
+    }
+
+    private static void assertPair(String name, int length, float want0, float want1, long packed) {
+        assertEquals(Float.floatToRawIntBits(want0), (int) packed, () -> name + " length " + length + ": first target differs");
+        assertEquals(Float.floatToRawIntBits(want1), (int) (packed >>> 32), () -> name + " length " + length + ": second target differs");
+    }
+
+    private static float[] array(VectorFloat<?> v) {
+        return ((MemorySegmentVectorFloat) v).array();
     }
 
     @Test

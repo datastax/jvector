@@ -423,38 +423,22 @@ HWY_FLATTEN float euclidean_f32(
 //
 // Why two targets, and why the scores come back packed in a uint64_t
 // ------------------------------------------------------------------
-// The cost that decides this is on the Java side of the call. For each signature the JDK generates a downcall stub
-// (Java bytecode that checks and unpacks each MemorySegment argument), and its size grows by roughly 100 bytes per
-// pointer argument. C2 inlines a hot method only up to FreqInlineSize (325 bytes). When the stub inlines, the heap
-// segments the Java side wraps around its float[]s (MemorySegment.ofArray) are scalar-replaced and cost nothing;
-// when it does not, they escape into the call and are allocated on every call. Stub sizes measured on JDK 22:
+// The limit is on the Java side of the call. For each signature the JDK generates a downcall stub (Java bytecode
+// that checks and unpacks each MemorySegment argument), and it grows by roughly 100 bytes per pointer argument. C2
+// inlines a hot method only up to FreqInlineSize (325 bytes). When the stub inlines, the heap segments the Java side
+// wraps around its float[]s (MemorySegment.ofArray) are scalar-replaced and cost nothing; when it does not, they are
+// allocated on every call. Three pointers (q, t0, t1) keep the stub under the limit (319 bytes on JDK 22); an output
+// array would be a fourth (408 bytes), and four targets with an output array need six (600 bytes). Neither inlines,
+// and a four-target kernel measured slower end to end than this one for that reason, though its arithmetic is faster.
+// Eight accumulators fit in 16 vector registers, so these loops run on every x86 tier, AVX2 included.
 //
-//   signature                                                     pointers   stub    inlines
-//   single pair:   (a, aOff, b, bOff, len) -> float                     2       250 B   yes
-//   this kernel:   (q, t0, t1, len) -> uint64_t                         3       319 B   yes
-//   two targets:   (q, t0, t1, len, out, outOff), output array          4       408 B   no
-//   four targets:  (q, t0, t1, t2, t3, len, out, outOff), output array  6       600 B   no
-//
-// A four-target kernel was built and measured first (Xeon 8375C, AVX-512; same bit-identical arithmetic). The
-// kernel itself beat four single-pair calls, but its 600-byte stub did not inline and each call allocated 432
-// bytes. End to end, against single-pair native scoring:
-//   four targets, fresh segments per call:     sift-128 search -14% to -16%, Cohere 1024-d search +14%
-//   four targets, cached per-vector segments:  sift-128 search  -9% to -13%, Cohere 1024-d search  +1%
-// (caching removed the allocation but added a dependent load per target, likely a cache miss in graph search;
-// that cause was not measured directly).
-// This two-target kernel allocates nothing, beats single-pair calls in a microbenchmark at 128 and 1024 dimensions,
-// and end to end against single-pair native scoring gives:
-//   AVX-512: sift-128 search 0.98x to 1.00x, Cohere 1024-d search +11%
-//   AVX2:    sift-128 search +5% to +8%,     Cohere 1024-d search +13%
-// with identical recall. Eight accumulators fit in 16 vector registers, so the fused loops run on every x86 tier,
-// AVX2 included (the four-target loops needed 32 registers, so AVX-512 or ARM only).
-//
-// A C function returns one value, and an output array would be a fourth pointer (408-byte stub), so the two scores
-// travel as one 64-bit integer, returned in a single register (rax / x0) and mapped by FFM to a Java long with no
-// allocation. Returning a struct by value would need a SegmentAllocator and a segment to receive it. An integer
-// rather than a double keeps the value plainly as two bit fields and its bits untouched between C and Java.
+// A C function returns one value, so the two scores travel as one 64-bit integer, returned in a single register
+// (rax / x0) and mapped by FFM to a Java long with no allocation. Returning a struct by value would need a
+// SegmentAllocator and a segment to receive it. An integer rather than a double keeps the value plainly as two bit
+// fields and its bits untouched between C and Java.
 //
 // Vectors of 8 floats or fewer go through the single-pair kernels' narrow capped paths.
+
 // One step of the two-target loops: the slice of q at `at` is loaded once and applied to both targets, each into
 // its own accumulator. The unrolled loops call it once per strided accumulator, in the order the single-pair kernels
 // use. Accumulators are passed by reference rather than kept in an array because Highway vectors are sizeless on
