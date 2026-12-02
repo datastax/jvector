@@ -343,7 +343,7 @@ public class TestGridASHIntegration {
     }
 
     /** Base vectors among their own 10 nearest results, for ordinals before {@code split} and from it on. */
-    private static int[] selfFound(io.github.jbellis.jvector.graph.ImmutableGraphIndex graph, SimpleDataSet data,
+    private static int[] selfFound(io.github.jbellis.jvector.graph.GraphIndex graph, SimpleDataSet data,
                                    int split) {
         var vectors = data.getBaseRavv();
         int[] found = new int[2];
