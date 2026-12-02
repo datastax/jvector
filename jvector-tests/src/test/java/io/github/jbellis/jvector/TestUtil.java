@@ -30,6 +30,7 @@ import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.quantization.KMeansPlusPlusClusterer;
 import io.github.jbellis.jvector.quantization.NVQuantization;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
@@ -658,10 +659,15 @@ public class TestUtil {
     /**
      * Asserts that two PQ codes for {@code vector} pick the same centroid in every subspace, or centroids that are both
      * nearest within {@link #PQ_TIE}: encodings that add in different orders (in blocks, or one vector at a time) may
-     * settle such a near-tie either way.
+     * settle such a near-tie either way. Anisotropic models always encode one vector at a time and do not pick the
+     * nearest centroid by unweighted distance, so their codes must match exactly.
      */
     public static void assertSameOrTiedPQCodes(String where, ProductQuantization pq, VectorFloat<?> vector,
                                                ByteSequence<?> expected, ByteSequence<?> actual) {
+        if (pq.getAnisotropicThreshold() > KMeansPlusPlusClusterer.UNWEIGHTED) {
+            assertEquals(where, expected, actual);
+            return;
+        }
         for (int m = 0, offset = 0; m < pq.getSubspaceCount(); offset += pq.getSubvectorSize(m), m++) {
             int a = Byte.toUnsignedInt(expected.get(m)), b = Byte.toUnsignedInt(actual.get(m));
             if (a == b) continue;
