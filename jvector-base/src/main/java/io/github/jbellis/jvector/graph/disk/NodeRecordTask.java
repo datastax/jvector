@@ -23,11 +23,10 @@ import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.AsynchronousFileChannel;
+import java.nio.channels.FileChannel;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutionException;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntFunction;
 
@@ -38,7 +37,7 @@ import java.util.function.IntFunction;
  * owning its own ImmutableGraphIndex.View for thread-safe neighbor iteration.
  * Each task processes a contiguous range of ordinals to reduce task creation overhead.
  * <p>
- * This writes directly to the AsynchronousFileChannel using position-based writes with writeFully
+ * This writes directly to the FileChannel using positional writes on the worker thread, with writeFully
  * to ensure each write completes before its buffer is reused. Durability is handled by
  * the caller's final channel.force(true).
  */
@@ -53,7 +52,7 @@ class NodeRecordTask implements Callable<Void> {
     private final int recordSize;
     private final L0Layout layout;
     private final long baseOffset;   // Base file offset for L0 (offsets calculated per-ordinal)
-    private final AsynchronousFileChannel channel;
+    private final FileChannel channel;
     private final ByteBuffer buffer; // Thread-local buffer for building record components
     private final BooleanSupplier stopRequested;
 
@@ -66,7 +65,7 @@ class NodeRecordTask implements Callable<Void> {
                    Map<FeatureId, IntFunction<Feature.State>> featureStateSuppliers,
                    int recordSize,
                    long baseOffset,
-                   AsynchronousFileChannel channel,
+                   FileChannel channel,
                    ByteBuffer buffer) {
         this(startOrdinal, endOrdinal, ordinalMapper, graph, view, inlineFeatures, featureStateSuppliers,
                 recordSize, baseOffset, channel, buffer, () -> false);
@@ -84,7 +83,7 @@ class NodeRecordTask implements Callable<Void> {
                    Map<FeatureId, IntFunction<Feature.State>> featureStateSuppliers,
                    int recordSize,
                    long baseOffset,
-                   AsynchronousFileChannel channel,
+                   FileChannel channel,
                    ByteBuffer buffer,
                    BooleanSupplier stopRequested) {
         this(startOrdinal, endOrdinal, ordinalMapper, graph, view, inlineFeatures, featureStateSuppliers,
@@ -101,7 +100,7 @@ class NodeRecordTask implements Callable<Void> {
                    Map<FeatureId, IntFunction<Feature.State>> featureStateSuppliers,
                    L0Layout layout,
                    long baseOffset,
-                   AsynchronousFileChannel channel,
+                   FileChannel channel,
                    ByteBuffer buffer,
                    BooleanSupplier stopRequested) {
         this.startOrdinal = startOrdinal;
@@ -122,20 +121,18 @@ class NodeRecordTask implements Callable<Void> {
     /**
      * Writes a buffer fully to the channel at the specified position.
      * Ensures all bytes are written by looping until the buffer is empty.
-     * This is critical for correctness as AsynchronousFileChannel.write() may not write all bytes in one call.
+     * This is critical for correctness as FileChannel.write() may not write all bytes in one call.
      *
      * @param channel the channel to write to
      * @param buffer the buffer to write (will be fully consumed)
      * @param position the file position to write at
      * @throws IOException if an I/O error occurs
-     * @throws ExecutionException if the write operation fails
-     * @throws InterruptedException if interrupted while waiting for write completion
      */
-    private static void writeFully(AsynchronousFileChannel channel, ByteBuffer buffer, long position)
-            throws IOException, ExecutionException, InterruptedException {
+    private static void writeFully(FileChannel channel, ByteBuffer buffer, long position)
+            throws IOException {
         long currentPosition = position;
         while (buffer.hasRemaining()) {
-            int written = channel.write(buffer, currentPosition).get();
+            int written = channel.write(buffer, currentPosition);
             if (written <= 0) {
                 throw new IOException("Channel made no progress while writing");
             }

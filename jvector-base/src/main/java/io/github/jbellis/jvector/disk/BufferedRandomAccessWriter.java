@@ -94,7 +94,7 @@ public class BufferedRandomAccessWriter implements RandomAccessWriter {
 
     /**
      * Invalidates any buffered read cache by seeking to the current position.
-     * This is necessary when external writes (e.g., via AsynchronousFileChannel)
+     * This is necessary when external writes (e.g., positional writes through another FileChannel)
      * have modified the file, bypassing this writer's buffer.
      * <p>
      * This method flushes any pending writes and then seeks to the current position,

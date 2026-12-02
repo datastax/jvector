@@ -137,7 +137,7 @@ public abstract class RandomAccessOnDiskGraphIndexWriter extends AbstractGraphIn
      *
      * <p>Reads {@link GraphIndexBuilderConfig#isParallelBuild()} at {@link #build()} time to decide
      * whether to instantiate an {@link OnDiskParallelGraphIndexWriter} (parallel L0 serialisation
-     * via {@code AsynchronousFileChannel}) or an {@link OnDiskGraphIndexWriter} (sequential).
+     * via positional {@code FileChannel} writes) or an {@link OnDiskGraphIndexWriter} (sequential).
      * Both produce an identical on-disk format.
      *
      * <p>Parallel-specific options ({@link #withParallelWorkerThreads}, {@link #withParallelDirectBuffers},

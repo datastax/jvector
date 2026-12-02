@@ -150,9 +150,9 @@ public class OnDiskParallelGraphIndexWriter extends RandomAccessOnDiskGraphIndex
     }
 
     /**
-     * Writes L0 records using parallel workers with asynchronous file I/O.
+     * Writes L0 records using parallel workers with positional file writes.
      * <p>
-     * Records are written asynchronously using AsynchronousFileChannel for improved throughput
+     * Records are written by the workers with positional FileChannel writes for improved throughput
      * while maintaining correct ordering. This method parallelizes record building across
      * multiple threads and writes results in sequential order.
      * <p>
@@ -165,8 +165,8 @@ public class OnDiskParallelGraphIndexWriter extends RandomAccessOnDiskGraphIndex
     @Override
     protected void writeL0Records(ImmutableGraphIndex.View view,
                                 Map<FeatureId, IntFunction<Feature.State>> featureStateSuppliers) throws IOException {
-        // Flush writer before async writes to ensure buffered data is on disk
-        // This is critical when using AsynchronousFileChannel in parallel with BufferedRandomAccessWriter
+        // Flush writer before the positional writes to ensure buffered data is on disk
+        // This is critical when writing through a separate FileChannel in parallel with BufferedRandomAccessWriter
         out.flush();
         long baseOffset = out.position();
 
@@ -199,7 +199,7 @@ public class OnDiskParallelGraphIndexWriter extends RandomAccessOnDiskGraphIndex
             // Calculate end offset
             long endOffset = baseOffset + l0Layout.totalBytes(ordinalMapper.maxOrdinal() + 1L);
             
-            // CRITICAL: After parallel writes via AsynchronousFileChannel, we must invalidate
+            // CRITICAL: After parallel writes via a separate FileChannel, we must invalidate
             // the BufferedRandomAccessWriter's buffer cache. The parallel writes bypassed the
             // writer's buffer, so any subsequent reads through the writer would see stale data.
             // This prevents reading zeros from the buffer cache instead of the actual written data.

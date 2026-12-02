@@ -41,10 +41,10 @@ public enum GraphIndexWriterTypes {
     RANDOM_ACCESS,
 
     /**
-     * Parallel on-disk writer that uses asynchronous I/O for improved throughput.
+     * Parallel on-disk writer for improved throughput.
      * Builds records in parallel across multiple threads and writes them
-     * asynchronously using AsynchronousFileChannel.
-     * Requires a Path to be provided for async file channel access.
+     * with positional FileChannel writes.
+     * Requires a Path to be provided for the file channel.
      */
     RANDOM_ACCESS_PARALLEL
 }

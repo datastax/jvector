@@ -34,7 +34,7 @@ import static org.junit.Assert.assertEquals;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.channels.AsynchronousFileChannel;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
@@ -80,7 +80,7 @@ public class TestNodeRecordTask extends LuceneTestCase {
                                 : ByteBuffer.allocate(stride * 64);
                         buffer.order(ByteOrder.BIG_ENDIAN);
                         try (var view = graph.getView();
-                             var channel = AsynchronousFileChannel.open(target, StandardOpenOption.WRITE)) {
+                             var channel = FileChannel.open(target, StandardOpenOption.WRITE)) {
                             var task = new NodeRecordTask(0, count, mapper, graph, view, List.of(feature),
                                     Feature.singleStateFactory(FeatureId.INLINE_VECTORS,
                                             n -> new InlineVectors.State(values.get(n))),

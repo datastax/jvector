@@ -24,7 +24,7 @@ import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.AsynchronousFileChannel;
+import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 
@@ -44,15 +44,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntFunction;
 
 /**
- * Orchestrates parallel writing of L0 node records to disk using asynchronous file I/O.
+ * Orchestrates parallel writing of L0 node records to disk using positional file writes.
  * <p>
  * This class manages:
  * - A thread pool for building node records in parallel
  * - Per-thread ImmutableGraphIndex.View instances for thread-safe neighbor iteration
  * - A buffer pool to avoid excessive allocation
- * - Asynchronous file channel writes using position-based writes
+ * - Positional FileChannel writes, made on the worker threads themselves
  * <p>
- * The new architecture writes directly to the AsynchronousFileChannel using position-based
+ * The new architecture writes directly to a FileChannel using position-based
  * writes, which allows it to handle pre-written features the same way as the sequential
  * writer: by checking for null suppliers and skipping those features.
  * <p>
@@ -209,7 +209,7 @@ class ParallelGraphWriter implements AutoCloseable {
     }
 
     /**
-     * Writes all L0 node records in parallel using asynchronous file I/O with range-based task batching.
+     * Writes all L0 node records in parallel using positional file writes with range-based task batching.
      * Records are written using position-based writes to maintain index correctness. The implementation
      * divides the ordinal space into ranges that are processed by a fixed number of tasks, reducing
      * overhead compared to per-ordinal task creation.
@@ -240,15 +240,10 @@ class ParallelGraphWriter implements AutoCloseable {
         // Calculate ordinals per task (ceiling division to cover all ordinals)
         int ordinalsPerTask = (totalOrdinals + numTasks - 1) / numTasks;
 
-        // Open the async file channel for position-based writes
-        // Important: Don't pass our executor to the channel - it would cause deadlock since
-        // worker threads would block waiting for writes that need threads from the same pool.
-        // Using the default system thread pool for I/O operations avoids this issue.
-        var opts = new java.util.HashSet<java.nio.file.OpenOption>();
-        opts.add(StandardOpenOption.WRITE);
-        opts.add(StandardOpenOption.READ);
-
-        try (var channel = AsynchronousFileChannel.open(filePath, opts, null)) {
+        // Positional writes run on the calling worker and don't move the channel position, so the
+        // workers share one channel and no other thread pool is involved. Interrupting a worker
+        // closes the channel, which fails the remaining writes of this file only.
+        try (var channel = FileChannel.open(filePath, StandardOpenOption.WRITE, StandardOpenOption.READ)) {
             List<Future<Void>> taskFutures = new ArrayList<>(numTasks);
             // Set on interruption or the first failure, so remaining ranges stop instead of running to completion.
             var stop = new AtomicBoolean();
@@ -285,7 +280,7 @@ class ParallelGraphWriter implements AutoCloseable {
                                     featureStateSuppliers,
                                     layout,
                                     baseOffset,               // Base offset (task calculates per-ordinal offsets)
-                                    channel,                  // Async file channel for position-based writes
+                                    channel,                  // File channel for positional writes
                                     buffer,                   // Thread-local buffer
                                     stop::get
                             );

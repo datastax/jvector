@@ -93,8 +93,8 @@ public interface GraphIndexBuilderSettings {
      * ({@link io.github.jbellis.jvector.graph.disk.OnDiskParallelGraphIndexWriter}) or the
      * sequential writer ({@link io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexWriter}).
      *
-     * <p>The parallel writer serialises level-0 records concurrently via an
-     * {@code AsynchronousFileChannel}, which substantially reduces wall-clock write time for
+     * <p>The parallel writer serialises level-0 records concurrently with positional
+     * {@code FileChannel} writes, which substantially reduces wall-clock write time for
      * large indexes.  Both writers produce an identical on-disk format; switching this flag
      * does not require re-reading or re-indexing existing data.
      */
