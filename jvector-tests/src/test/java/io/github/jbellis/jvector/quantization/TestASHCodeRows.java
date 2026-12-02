@@ -82,6 +82,7 @@ public class TestASHCodeRows extends RandomizedTest {
             var preparer = new ASHCodeRows.QueryPreparer(ash);
             var query = preparer.newQuery();
             var scores = new float[n];
+            var one = new float[1];
             var cell = run.scorer();
             for (int q = 0; q < 5; q++) {
                 preparer.prepare(vectors.get(q), query);
@@ -91,7 +92,7 @@ public class TestASHCodeRows extends RandomizedTest {
                 for (int i = 0; i < n; i++) {
                     assertEquals("asymmetric " + q + " vs " + i, reference.similarityTo(i), scores[i], 1e-5f);
                     assertEquals("row vs in-memory " + q + " vs " + i, inMemory.similarityTo(i), scores[i], 0.02f * Math.abs(inMemory.similarityTo(i)) + 1e-3f);
-                    assertEquals(scores[i], cell.score(query, i), 1e-6f);
+                    assertEquals(scores[i], cell.score(query, i, one), 1e-6f);
                 }
             }
             // symmetric: the run's stored centered offsets give the same pair scores as offsets computed from the rows' codes

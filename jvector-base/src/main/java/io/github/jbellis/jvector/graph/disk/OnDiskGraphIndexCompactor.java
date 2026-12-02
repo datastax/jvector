@@ -1088,13 +1088,14 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             throw new RuntimeException(e);
         }
         try {
+        // the walk's ASH model first: the hub map, built with the ordinals, encodes its hubs with the same model
+        if (walkCodeBits > 0 && mergedSrc != null && mergedSrc.length > 1 && mergedSrc[1].length > 0) {
+            ashWalk = shared != null ? shared.ash.get() : trainWalkAsh();
+        }
         remappers = buildRegionOrdinalMappers(pq);
         if (cellMap != null) {
             log.info("Level-0 candidates are scanned and scored on the vectors themselves ({} B per node in scratch)",
                      4 * dimension);
-            if (walkCodeBits > 0) {
-                ashWalk = shared != null ? shared.ash.get() : trainWalkAsh();
-            }
             if (ashWalk != null) {
                 vectorStore.setSecondaryCompressor(ASHCodeRows.compressor(ashWalk));
                 ashQueryBytes = new ASHCodeRows.QueryPreparer(ashWalk).queryBytes();
@@ -1740,8 +1741,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         }
         log.info("Merged cells: hub map from the merged upper layers (levels 1..{}, {} level-1 nodes, {} MB of level-1 vectors mapped) in {} ms",
                  topLevel, h.nodes[1].length, ((long) h.nodes[1].length * 4 * dimension) >> 20, (System.nanoTime() - t0) / 1_000_000);
-        if (hubCodeBits > 0 && h.nodes[1].length > 0) {
-            h.encodeHubs(hubCodeBits, executor);
+        if ((hubCodeBits > 0 || ashWalk != null) && h.nodes[1].length > 0) {
+            h.encodeHubs(ashWalk, hubCodeBits, executor);   // the walk's model when there is one, else a hub model at hubCodeBits
         }
         return h;
     }
@@ -1915,6 +1916,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     ) {
         int candSize = 0;
         Arrays.fill(scratch.candHasVec, false);
+        Arrays.fill(scratch.candScored, false);
 
         for (int ss = 0; ss < sources.size(); ss++) {
             var searchView = (OnDiskGraphIndex.View) scratch.gs[ss].getView();
@@ -2042,11 +2044,13 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 scratch.candVec[kept] = scratch.candVec[i];
                 scratch.candVec[i] = v;
                 scratch.candHasVec[kept] = scratch.candHasVec[i];
+                scratch.candScored[kept] = scratch.candScored[i];
             }
             kept++;
         }
         for (int i = kept; i < candSize; i++) {
             scratch.candHasVec[i] = false;   // the slots past the kept candidates are free again
+            scratch.candScored[i] = false;
         }
         return kept;
     }
@@ -2072,6 +2076,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     scratch.candHasVec[candSize] = true;
                 }
                 scratch.candScore[candSize] = NumericUtils.sortableIntToFloat((int) (key >>> 32));
+                scratch.candScored[candSize] = true;   // the sweep scored it with this node's query already
                 candSize++;
             }
         return candSize;
@@ -2479,7 +2484,15 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 run.add(rowBuf, 0);
             }
             final ASHVectors codes = run.vectors();
-            run.scorer().score(scratch.nodeQuery, scratch.candScore);
+            // the join's survivors keep the scores the sweep gave them (the same query, the same kernel); the retained
+            // neighbours and the offers are scored here, with the node's query
+            final ASHCodeRows.CellScorer rows = run.scorer();
+            int[] toScore = scratch.bulkIds(candSize);
+            float[] scored = scratch.bulkScores(candSize);
+            int unscored = 0;
+            for (int ci = 0; ci < candSize; ci++) if (!scratch.candScored[ci]) toScore[unscored++] = ci;
+            rows.score(scratch.nodeQuery, toScore, unscored, scored);
+            for (int i = 0; i < unscored; i++) scratch.candScore[toScore[i]] = scored[i];
             final var symmetric = new ASHSymmetricScorer(codes);   // the rows carry their centered offsets: no per-code work
             var provider = new VamanaDiversityProvider(ci -> symmetric.scoreFunctionFor(ci), DIVERSITY_ALPHA);
             int k = scratch.diversity.select(scratch.candSrc, scratch.candNode, scratch.candScore, null, provider, candSize, maxDegree, scratch.chosen);
@@ -2912,19 +2925,24 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     } else {
                         sc.rows.read(newOrd, q);
                     }
-                    if (ashWalkMode) {
-                        ASHCodeRows.Query pq = preparer.newQuery();
-                        preparer.prepare(q, pq);
-                        prepared[i] = pq;
-                    } else {
+                    if (!ashWalkMode) {
                         queries[i] = q;
                         queryNorm2[i] = needNorms ? VectorUtil.dotProduct(q, q) : 0f;
                     }
                     int ownCell = cellOf(src, newOrd);
-                    if (ownCell < 0) continue;
+                    if (ownCell < 0) {
+                        if (ashWalkMode) { prepared[i] = preparer.newQuery(); preparer.prepare(q, prepared[i]); }
+                        continue;
+                    }
                     sc.cellScorer.setQuery(q);
                     sc.probeCount = 0;
                     selectCellsByBeam(sc, sc.cellScorer, cellToPosition[ownCell]);
+                    if (ashWalkMode) {
+                        // the hub map rotated the node with the walk's model for the beam: that query serves the sweep too
+                        ASHCodeRows.Query pq = cellMap.ash == ashWalk ? sc.cellScorer.detachQuery() : null;
+                        if (pq == null) { pq = preparer.newQuery(); preparer.prepare(q, pq); }
+                        prepared[i] = pq;
+                    }
                     sc.probeNode = -1;
                     for (int target = 0; target < sources.size(); target++) {
                         int ti = j.targetIndex[target];
@@ -3215,6 +3233,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         StoreRowReader rows;            // reads the scan store's rows (the vectors themselves) for the walk
         final VectorFloat<?>[] candVec; // per-candidate vector (decoded from the wide code at level 0), for scoring and diversity
         final boolean[] candHasVec;
+        final boolean[] candScored;     // ASH walk: the candidate's score is final (the sweep's), not to be recomputed
         byte[] wideCodeBytes;           // one wide code read from the cache, and the provider's sequence over it
         private ByteSequence<?> wideCode;
         // ASH walk: a cell's rows and their scores for the sweep, the node's candidates' rows for the node pass, the
@@ -3262,6 +3281,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 candVec[i] = vectorTypeSupport.createFloatVector(dimension);
             }
             this.candHasVec = new boolean[maxCandidateSize];
+            this.candScored = new boolean[maxCandidateSize];
             this.chosen = new int[maxCandidateSize];
             this.diversity = new DiversitySelection(vsf, DIVERSITY_ALPHA, candVec);
             this.selectedCache = new SelectedVecCache(maxDegree, dimension);
@@ -3288,7 +3308,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         /** Heap the scratch holds from construction (the cell-walk arrays allocated on first use are not counted). */
         long ramBytesUsed() {
             long size = RamUsageEstimator.shallowSizeOf(this) + sizeOfInts(candSrc) + sizeOfInts(candNode) + sizeOfInts(chosen)
-                    + RamUsageEstimator.sizeOf(candScore) + RamUsageEstimator.sizeOf(candHasVec)
+                    + RamUsageEstimator.sizeOf(candScore) + RamUsageEstimator.sizeOf(candHasVec) + RamUsageEstimator.sizeOf(candScored)
                     + RamUsageEstimator.shallowSizeOf(candVec) + (candVec.length + 2) * tmpVec.ramBytesUsed()
                     + selectedCache.ramBytesUsed() + diversity.ramBytesUsed() + RamUsageEstimator.shallowSizeOf(gs);
             if (pqCode != null) size += RamUsageEstimator.NUM_BYTES_OBJECT_HEADER + RamUsageEstimator.sizeOfArray(pqCode.length(), 1);

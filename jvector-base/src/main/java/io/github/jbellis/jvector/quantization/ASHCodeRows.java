@@ -344,6 +344,12 @@ public final class ASHCodeRows {
             return size;
         }
 
+        public long ramBytesUsed() {
+            long bytes = RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.shallowSizeOf(blocks) + codes.ramBytesUsed();
+            for (byte[] b : blocks) bytes += RamUsageEstimator.sizeOf(b);
+            return bytes;
+        }
+
         /** The similarity of {@code query}'s vector to every row, into {@code out[0..size)}. */
         public void score(Query query, float[] out) {
             final float[] lut = query.lut, dotQMu = query.prepared.dotQMuByLandmark;
@@ -358,11 +364,15 @@ public final class ASHCodeRows {
             }
         }
 
-        /** The similarity of {@code query}'s vector to one row. */
-        public float score(Query query, int row) {
-            float[] one = new float[1];
+        /** The similarity of {@code query}'s vector to one row; {@code one} is the caller's scratch of at least one float. */
+        public float score(Query query, int row, float[] one) {
             kernel.score(blocks[row / BLOCK], 0, groups, BLOCK, row % BLOCK, 1, query.lut, one, 0);
             return scale.similarity(codes.scales[row] * one[0] + query.prepared.dotQMuByLandmark[codes.landmarks[row] & 255] + codes.offsets[row]);
+        }
+
+        /** Scores rows {@code rows[0..count)} against {@code query} into {@code out}. */
+        public void score(Query query, int[] rows, int count, float[] out) {
+            for (int i = 0; i < count; i++) out[i] = score(query, rows[i], out);
         }
     }
 }
