@@ -597,8 +597,9 @@ public class GraphSearcher implements Closeable {
     }
 
     private void searchLayer0(int topK, int rerankK, float threshold) {
-        // A node evicted by the last call was expanded by it on this view, unless that call's threshold let its score
-        // tracker skip expansions. On a view whose neighbor lists cannot change, expanding it again scores nothing.
+        // A node evicted by the last call was expanded by it, unless that call's threshold let its score tracker
+        // skip expansions. On a view whose neighbor lists cannot change, expanding it again scores nothing.
+        // The call must also have completed on this view (see evictedExpandedOnView).
         if (evictedExpandedOnView && evictedResults.size() > 0 && resumeThreshold <= 0 && view.neighborsAreFixed()) {
             for (int i = 0; i < evictedResults.size(); i++) {
                 expandedEvicted.add(evictedResults.node[i]);
