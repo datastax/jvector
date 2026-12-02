@@ -61,8 +61,8 @@ public class GraphSearcher implements Closeable {
     // Nodes that a call of this search expanded at layer 0 and then evicted, on a view whose neighbor lists cannot
     // change. All their neighbors are visited, so expanding them again would score nothing (see searchLayer0).
     private final IntHashSet expandedEvicted = new IntHashSet();
-    // The nodes in evictedResults were expanded on the current view by a layer-0 call that completed. A call that
-    // throws, a new search, or a new view leaves this false, so the next resume expands them again.
+    // Set when a layer-0 call completes; cleared by setView, a new search and each call's start. While it is set,
+    // the nodes in evictedResults were expanded on the current view.
     private boolean evictedExpandedOnView;
     // Scored nodes that the current layer search can no longer expand (see searchOneLayer); they return to the
     // candidates at the next layer search, so a later layer or resume() sees the same candidates as before.
@@ -597,7 +597,7 @@ public class GraphSearcher implements Closeable {
     }
 
     private void searchLayer0(int topK, int rerankK, float threshold) {
-        // A node evicted by the last call was expanded by it, unless that call's threshold let its score tracker
+        // A node evicted by the last call was expanded earlier, unless that call's threshold let its score tracker
         // skip expansions. On a view whose neighbor lists cannot change, expanding it again scores nothing.
         // The call must also have completed on this view (see evictedExpandedOnView).
         if (evictedExpandedOnView && evictedResults.size() > 0 && resumeThreshold <= 0 && view.neighborsAreFixed()) {
