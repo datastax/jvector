@@ -522,6 +522,11 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     }
 
     @Override
+    public void encodeTo(VectorFloat<?>[] vectors, int count, ByteSequence<?>[] codes) {
+        encodeBlock(vectors, count, codes);
+    }
+
+    @Override
     public void encodeTo(VectorFloat<?> vector, ByteSequence<?> dest) {
         if (globalCentroid != null) {
             vector = sub(vector, globalCentroid);

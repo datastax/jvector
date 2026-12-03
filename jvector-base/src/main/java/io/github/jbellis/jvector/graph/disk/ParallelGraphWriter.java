@@ -18,6 +18,7 @@ package io.github.jbellis.jvector.graph.disk;
 
 import io.github.jbellis.jvector.disk.RandomAccessWriter;
 import io.github.jbellis.jvector.util.ExplicitThreadLocal;
+import io.github.jbellis.jvector.util.TaskWindow;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
@@ -38,7 +39,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntFunction;
@@ -249,64 +249,56 @@ class ParallelGraphWriter implements AutoCloseable {
         opts.add(StandardOpenOption.READ);
 
         try (var channel = AsynchronousFileChannel.open(filePath, opts, null)) {
-            List<Future<Void>> taskFutures = new ArrayList<>(numTasks);
+            var ranges = new ArrayList<int[]>(numTasks);
+            for (int i = 0; i < numTasks; i++) {
+                int startOrdinal = i * ordinalsPerTask;
+                if (startOrdinal >= totalOrdinals) break;   // the last range can be empty
+                ranges.add(new int[] {startOrdinal, Math.min(startOrdinal + ordinalsPerTask, totalOrdinals)});
+            }
             // Set on interruption or the first failure, so remaining ranges stop instead of running to completion.
             var stop = new AtomicBoolean();
-            boolean submitted = false;
-
-            // Always join submitted tasks before closing the channel or supplier resources.
+            // Every submitted range is joined before the channel or the supplier resources close.
             try {
-                // Submit range-based tasks
-                for (int i = 0; i < numTasks; i++) {
-                    int startOrdinal = i * ordinalsPerTask;
-                    int endOrdinal = Math.min(startOrdinal + ordinalsPerTask, totalOrdinals);
+                TaskWindow.run(ranges, ranges.size(), executor, stop, range -> () -> {
+                    if (stop.get()) return null;
+                    try {
+                        var view = viewPerThread.get();
+                        var buffer = bufferPerThread.get();
 
-                    // Skip if range is empty (can happen with final task)
-                    if (startOrdinal >= totalOrdinals) {
-                        break;
+                        var task = new NodeRecordTask(
+                                range[0],                 // Start of range (inclusive)
+                                range[1],                 // End of range (exclusive)
+                                ordinalMapper,
+                                graph,
+                                view,
+                                inlineFeatures,
+                                featureStateSuppliers,
+                                layout,
+                                baseOffset,               // Base offset (task calculates per-ordinal offsets)
+                                channel,                  // Async file channel for position-based writes
+                                buffer,                   // Thread-local buffer
+                                stop::get
+                        );
+
+                        return task.call();
+                    } catch (Exception | Error failure) {
+                        // Signal immediately: the join may still be waiting on an earlier range.
+                        stop.set(true);
+                        throw failure;
+                    } finally {
+                        // External executor threads must not retain this writer's graph views.
+                        viewPerThread.remove();
                     }
-
-                    final int start = startOrdinal;
-                    final int end = endOrdinal;
-
-                    Future<Void> future = executor.submit(() -> {
-                        if (stop.get()) return null;
-                        try {
-                            var view = viewPerThread.get();
-                            var buffer = bufferPerThread.get();
-
-                            var task = new NodeRecordTask(
-                                    start,                    // Start of range (inclusive)
-                                    end,                      // End of range (exclusive)
-                                    ordinalMapper,
-                                    graph,
-                                    view,
-                                    inlineFeatures,
-                                    featureStateSuppliers,
-                                    layout,
-                                    baseOffset,               // Base offset (task calculates per-ordinal offsets)
-                                    channel,                  // Async file channel for position-based writes
-                                    buffer,                   // Thread-local buffer
-                                    stop::get
-                            );
-
-                            return task.call();
-                        } catch (Exception | Error failure) {
-                            // Signal immediately: awaitTasks may still be joining an earlier range.
-                            stop.set(true);
-                            throw failure;
-                        } finally {
-                            // External executor threads must not retain this writer's graph views.
-                            viewPerThread.remove();
-                        }
-                    });
-
-                    taskFutures.add(future);
-                }
-                submitted = true;
-            } finally {
-                if (!submitted) stop.set(true);
-                awaitTasks(taskFutures, stop);
+                }, ignored -> {});
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while writing records", e);
+            } catch (ExecutionException e) {
+                Throwable failure = e.getCause();
+                if (failure instanceof IOException) throw (IOException) failure;
+                if (failure instanceof RuntimeException) throw (RuntimeException) failure;
+                if (failure instanceof Error) throw (Error) failure;
+                throw new IOException("Error building node record", failure);
             }
 
             // Force all writes to disk before closing the channel.
@@ -316,37 +308,6 @@ class ParallelGraphWriter implements AutoCloseable {
             // subsequent reads might see stale data or zeros.
             channel.force(true);
         }
-    }
-
-    /// Join every task, so no worker still uses the channel or suppliers when this returns. On
-    /// interruption or the first task failure, set `stop` so the remaining tasks skip or abandon
-    /// their ranges rather than writing them, then rethrow the first failure.
-    private void awaitTasks(List<Future<Void>> futures, AtomicBoolean stop) throws IOException {
-        Throwable failure = null;
-        boolean interrupted = false;
-        for (var future : futures) {
-            boolean done = false;
-            while (!done) {
-                try {
-                    future.get();
-                    done = true;
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                    stop.set(true);
-                    if (failure == null) failure = new IOException("Interrupted while writing records", e);
-                } catch (ExecutionException e) {
-                    stop.set(true);
-                    if (failure == null) failure = e.getCause();
-                    else if (failure != e.getCause()) failure.addSuppressed(e.getCause());
-                    done = true;
-                }
-            }
-        }
-        if (interrupted) Thread.currentThread().interrupt();
-        if (failure instanceof IOException) throw (IOException) failure;
-        if (failure instanceof RuntimeException) throw (RuntimeException) failure;
-        if (failure instanceof Error) throw (Error) failure;
-        if (failure != null) throw new IOException("Error building node record", failure);
     }
 
     /**

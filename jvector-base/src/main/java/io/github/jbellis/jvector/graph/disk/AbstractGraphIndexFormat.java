@@ -191,11 +191,15 @@ abstract class AbstractGraphIndexFormat implements GraphIndexFormat {
             entryNode = en == null ? ImmutableGraphIndex.ENTRY_NODE_ABSENT : ctx.ordinalMapper.oldToNew(en.node);
         }
         var commonHeader = new CommonHeader(getVersion(), ctx.dimension, entryNode, layerInfo, ctx.ordinalMapper.maxOrdinal() + 1);
-        var header = new Header(commonHeader, ctx.featureMap);
+        writeFooter(new Header(commonHeader, ctx.featureMap), ctx.headerSize, headerOffset, out);
+    }
+
+    /** Writes the footer at {@code out}'s position, {@code headerOffset}: a copy of the header, its offset, the magic. */
+    static void writeFooter(Header header, long headerSize, long headerOffset, IndexWriter out) throws IOException {
         header.write(out);
         out.writeLong(headerOffset);
         out.writeInt(FOOTER_MAGIC);
-        final long expectedPosition = headerOffset + ctx.headerSize + FOOTER_SIZE;
+        final long expectedPosition = headerOffset + headerSize + FOOTER_SIZE;
         assert out.position() == expectedPosition : String.format("%d != %d", out.position(), expectedPosition);
     }
 
