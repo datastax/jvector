@@ -2119,12 +2119,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         System.arraycopy(scores, 0, scratch.candScore, from, cnt);
     }
 
-    private static void writeFully(FileChannel fc, ByteBuffer b, long pos) throws IOException {
-        while (b.hasRemaining()) {
-            pos += fc.write(b, pos);
-        }
-    }
-
     /// Executes batches with controlled concurrency using a sliding window approach. Prevents
     /// overwhelming memory by limiting the number of in-flight tasks while maintaining high
     /// throughput via the completion service.
@@ -2184,6 +2178,12 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             if (interrupted) {
                 Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    private static void writeFully(FileChannel fc, ByteBuffer b, long pos) throws IOException {
+        while (b.hasRemaining()) {
+            pos += fc.write(b, pos);
         }
     }
 

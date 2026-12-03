@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.StandardOpenOption;
+import java.util.function.ObjIntConsumer;
 import java.util.ArrayList;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
@@ -263,6 +264,53 @@ public abstract class QuantizationCompactionStrategy {
         return (c instanceof ProductQuantization) ? (ProductQuantization) c : null;
     }
 
+    /** Most vectors a pre-encode task encodes per bulk call ({@link VectorCompressor#encodeTo(VectorFloat[], int, Object[])}). */
+    static final int ENCODE_BLOCK = 2048;
+    /** Most bytes of vectors a task holds for one bulk call; bounds the block for wide vectors. */
+    static final int ENCODE_BLOCK_BYTES = 8 << 20;
+
+    /** Vectors per bulk call for {@code span} vectors of {@code dimension}: the block, bounded by its bytes. */
+    static int encodeBlockSize(int dimension, int span) {
+        return Math.max(1, Math.min(span, Math.min(ENCODE_BLOCK, ENCODE_BLOCK_BYTES / (Float.BYTES * dimension))));
+    }
+
+    /** A task's block of vectors awaiting encoding, with their output ordinals and the codes they encode into. */
+    static final class EncodeBlock {
+        final VectorFloat<?>[] vectors;
+        final ByteSequence<?>[] codes, codes2;
+        final int[] ordinals;
+        int n;
+
+        EncodeBlock(int size, int dimension, int codeSize, int secondarySize) {
+            vectors = new VectorFloat<?>[size];
+            codes = new ByteSequence<?>[size];
+            codes2 = secondarySize == 0 ? null : new ByteSequence<?>[size];
+            ordinals = new int[size];
+            for (int i = 0; i < size; i++) {
+                vectors[i] = vectorTypeSupport.createFloatVector(dimension);
+                codes[i] = vectorTypeSupport.createByteSequence(codeSize);
+                if (codes2 != null) codes2[i] = vectorTypeSupport.createByteSequence(secondarySize);
+            }
+        }
+
+        /** Encodes the block's vectors in one call per compressor and hands each code with its ordinal to the sink. */
+        int flush(VectorCompressor<ByteSequence<?>> enc, ObjIntConsumer<ByteSequence<?>> sink,
+                  VectorCompressor<ByteSequence<?>> enc2, ObjIntConsumer<ByteSequence<?>> sink2) {
+            int count = n;
+            if (count == 0) return 0;
+            for (int i = 0; i < count; i++) codes[i].zero();
+            enc.encodeTo(vectors, count, codes);
+            for (int i = 0; i < count; i++) sink.accept(codes[i], ordinals[i]);
+            if (enc2 != null) {
+                for (int i = 0; i < count; i++) codes2[i].zero();
+                enc2.encodeTo(vectors, count, codes2);
+                for (int i = 0; i < count; i++) sink2.accept(codes2[i], ordinals[i]);
+            }
+            n = 0;
+            return count;
+        }
+    }
+
     /**
      * Encodes every live node with {@code compressor} into a code cache keyed by new ordinal,
      * memory-mapped past the projected end of the output file (the caller truncates the file back
@@ -323,9 +371,8 @@ public abstract class QuantizationCompactionStrategy {
                 final int cStart = chunkStart;
                 final int cEnd = Math.min(chunkStart + chunkSize, hi0);
                 tasks.add(() -> {
-                    ByteSequence<?> code = vectorTypeSupport.createByteSequence(codeSize);
-                    ByteSequence<?> code2 = enc2 == null ? null : vectorTypeSupport.createByteSequence(secondarySize);
-                    VectorFloat<?> vec = vectorTypeSupport.createFloatVector(ctx.dimension);
+                    EncodeBlock block = new EncodeBlock(encodeBlockSize(ctx.dimension, cEnd - cStart), ctx.dimension, codeSize, secondarySize);
+                    ObjIntConsumer<ByteSequence<?>> sink = (code, ord) -> cache.put(ord, code), sink2 = cache2 == null ? null : (code, ord) -> cache2.put(ord, code);
                     long count = 0;
                     // the source is read at random (new-ordinal order), so each record is announced a fixed
                     // number of nodes ahead of its read instead of being faulted in when the read reaches it
@@ -339,17 +386,11 @@ public abstract class QuantizationCompactionStrategy {
                             }
                             int oldOrd = mapper.newToOld(newOrd);
                             if (oldOrd < 0 || !alive.get(oldOrd)) continue;
-                            view.getVectorInto(oldOrd, vec, 0);
-                            code.zero();
-                            enc.encodeTo(vec, code);
-                            cache.put(newOrd, code);
-                            if (enc2 != null) {
-                                code2.zero();
-                                enc2.encodeTo(vec, code2);
-                                cache2.put(newOrd, code2);
-                            }
-                            count++;
+                            view.getVectorInto(oldOrd, block.vectors[block.n], 0);
+                            block.ordinals[block.n++] = newOrd;
+                            if (block.n == block.vectors.length) count += block.flush(enc, sink, enc2, sink2);
                         }
+                        count += block.flush(enc, sink, enc2, sink2);
                     }
                     return count;
                 });
@@ -367,25 +408,17 @@ public abstract class QuantizationCompactionStrategy {
                 tasks.add(() -> {
                     // stream the chunk's records into the page cache before the encode loop
                     source.prefetchL0Records(cStart, cEnd - 1);
-                    ByteSequence<?> code = vectorTypeSupport.createByteSequence(codeSize);
-                    ByteSequence<?> code2 = enc2 == null ? null : vectorTypeSupport.createByteSequence(secondarySize);
-                    VectorFloat<?> vec = vectorTypeSupport.createFloatVector(ctx.dimension);
+                    EncodeBlock block = new EncodeBlock(encodeBlockSize(ctx.dimension, cEnd - cStart), ctx.dimension, codeSize, secondarySize);
+                    ObjIntConsumer<ByteSequence<?>> sink = (code, ord) -> cache.put(ord, code), sink2 = cache2 == null ? null : (code, ord) -> cache2.put(ord, code);
                     long count = 0;
                     try (var view = source.getView()) {
                         for (int oldOrd = cStart; oldOrd < cEnd; oldOrd++) {
                             if (!alive.get(oldOrd)) continue;
-                            view.getVectorInto(oldOrd, vec, 0);
-                            int newOrd = ctx.remappers.get(sIdx).oldToNew(oldOrd);
-                            code.zero();
-                            enc.encodeTo(vec, code);
-                            cache.put(newOrd, code);
-                            if (enc2 != null) {
-                                code2.zero();
-                                enc2.encodeTo(vec, code2);
-                                cache2.put(newOrd, code2);
-                            }
-                            count++;
+                            view.getVectorInto(oldOrd, block.vectors[block.n], 0);
+                            block.ordinals[block.n++] = ctx.remappers.get(sIdx).oldToNew(oldOrd);
+                            if (block.n == block.vectors.length) count += block.flush(enc, sink, enc2, sink2);
                         }
+                        count += block.flush(enc, sink, enc2, sink2);
                     }
                     return count;
                 });

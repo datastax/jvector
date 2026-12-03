@@ -114,7 +114,6 @@ final class HubMap implements AutoCloseable {
         private float[][] bulkRows;
         private VectorFloat<?>[] bulkTargets;
         private final float[] bulkScores = new float[BULK];
-        // the descent's neighbour block
 
         private void readRow(int position, float[] dst) {
             if (views == null) {
