@@ -30,6 +30,7 @@ import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
+import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.agrona.collections.IntHashSet;
@@ -65,9 +66,13 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     public static final int K_MEANS_ITERATIONS = 6;
     public static final int MAX_PQ_TRAINING_SET_SIZE = 128000;
 
-    final VectorFloat<?>[] codebooks; // array of codebooks, where each codebook is a VectorFloat consisting of k contiguous subvectors each of length M
-    final int M; // codebooks.length, redundantly reproduced for convenience
-    private final int clusterCount; // codebooks[0].length, redundantly reproduced for convenience
+    // The codebooks, transposed: subspace m starts at clusterCount * offset(m), and dimension t of its centroid c is at
+    // t * clusterCount + c from there, so one vector load covers the same dimension of consecutive centroids. The only
+    // copy the model keeps: query tables and encoding read it directly, and callers that need a subspace's centroids
+    // one after another (row-major) copy that subspace (see copyCodebook).
+    final VectorFloat<?> transposedCodebooks;
+    final int M; // number of subspaces
+    private final int clusterCount; // centroids per subspace
     final int originalDimension;
     final VectorFloat<?> globalCentroid;
     final int[][] subvectorSizesAndOffsets;
@@ -86,7 +91,6 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     private final boolean scoresPairsByTable;
     // The narrowest and widest subspace, in floats.
     private final int minSubspaceWidth, maxSubspaceWidth;
-    private final AtomicReference<VectorFloat<?>> transposedCodebooks = new AtomicReference<>();
     private final int[] subspaceSizes, subspaceOffsets; // subvectorSizesAndOffsets as two flat arrays, for query tables
     private final VectorFloat<?> zeroCenter; // the table kernels' center for queries that are already centered
 
@@ -216,7 +220,7 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         Callable<VectorFloat<?>[]> callable = () -> IntStream.range(0, M).parallel().mapToObj(m -> {
             var blocks = subvectorBlocks(vectors, m, subvectorSizesAndOffsets, globalCentroid);
             var clusterer = KMeansPlusPlusClusterer.ofBlocks(blocks, vectors.size(), subvectorSizesAndOffsets[m][0],
-                                                             codebooks[m], anisotropicThreshold);
+                                                             getCodebookVector(m), anisotropicThreshold);
             return clusterer.cluster(anisotropicThreshold == UNWEIGHTED ? lloydsRounds : 0,
                                      anisotropicThreshold == UNWEIGHTED ? 0 : lloydsRounds);
         }).toArray(VectorFloat<?>[]::new);
@@ -225,12 +229,20 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         return new ProductQuantization(refinedCodebooks, clusterCount, subvectorSizesAndOffsets, globalCentroid, anisotropicThreshold);
     }
 
+    /** A model from row-major codebooks: subspace m's centroid c at {@code c * width(m)} of {@code codebooks[m]}. */
     ProductQuantization(VectorFloat<?>[] codebooks, int clusterCount, int[][] subvectorSizesAndOffsets, VectorFloat<?> globalCentroid, float anisotropicThreshold) {
+        this(transpose(codebooks, clusterCount, subvectorSizesAndOffsets),
+             centroidNormsSquared(codebooks, clusterCount, subvectorSizesAndOffsets), clusterCount, subvectorSizesAndOffsets, globalCentroid, anisotropicThreshold);
+    }
+
+    private ProductQuantization(VectorFloat<?> transposedCodebooks, float[][] centroidNormsSquared, int clusterCount,
+                                int[][] subvectorSizesAndOffsets, VectorFloat<?> globalCentroid, float anisotropicThreshold) {
         checkClusterCount(clusterCount);
 
-        this.codebooks = codebooks;
+        this.transposedCodebooks = transposedCodebooks;
+        this.centroidNormsSquared = centroidNormsSquared;
         this.globalCentroid = globalCentroid;
-        this.M = codebooks.length;
+        this.M = subvectorSizesAndOffsets.length;
         this.clusterCount = clusterCount;
         this.subvectorSizesAndOffsets = subvectorSizesAndOffsets;
         this.originalDimension = Arrays.stream(subvectorSizesAndOffsets).mapToInt(m -> m[0]).sum();
@@ -247,15 +259,92 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         this.minSubspaceWidth = Arrays.stream(subvectorSizesAndOffsets).mapToInt(m -> m[0]).min().orElse(0);
         this.maxSubspaceWidth = Arrays.stream(subvectorSizesAndOffsets).mapToInt(m -> m[0]).max().orElse(0);
         this.scoresPairsByTable = usesPairTable(GraphIndexBuilderConfig.getInstance().getPqPairScoring(), minSubspaceWidth);
+    }
 
-        centroidNormsSquared = new float[M][clusterCount];
-        for (int i = 0; i < M; i++) {
-            for (int j = 0; j < clusterCount; j++) {
-                centroidNormsSquared[i][j] = dotProduct(codebooks[i], j * subvectorSizesAndOffsets[i][0],
-                                                        codebooks[i], j * subvectorSizesAndOffsets[i][0],
-                                                        subvectorSizesAndOffsets[i][0]);
+    /** Row-major codebooks transposed into one vector, laid out as {@link #transposedCodebooks}. */
+    private static VectorFloat<?> transpose(VectorFloat<?>[] codebooks, int k, int[][] subvectorSizesAndOffsets) {
+        int dimension = 0;
+        for (int[] sizeAndOffset : subvectorSizesAndOffsets) dimension += sizeAndOffset[0];
+        VectorFloat<?> transposed = vectorTypeSupport.createFloatVector(k * dimension);
+        for (int m = 0; m < subvectorSizesAndOffsets.length; m++) {
+            transposeInto(codebooks[m], k, subvectorSizesAndOffsets[m][0], transposed, k * subvectorSizesAndOffsets[m][1]);
+        }
+        return transposed;
+    }
+
+    /** Copies one subspace's row-major codebook of {@code k} centroids into its transposed place at {@code base}. */
+    private static void transposeInto(VectorFloat<?> codebook, int k, int width, VectorFloat<?> transposed, int base) {
+        float[] from = arrayOf(codebook), to = arrayOf(transposed);
+        // dimension by dimension: writes are contiguous, reads step by the (small) subvector width
+        if (from != null && to != null) {
+            for (int t = 0; t < width; t++) {
+                int at = base + t * k;
+                for (int c = 0; c < k; c++) {
+                    to[at + c] = from[c * width + t];
+                }
+            }
+            return;
+        }
+        for (int t = 0; t < width; t++) {
+            for (int c = 0; c < k; c++) {
+                transposed.set(base + t * k + c, codebook.get(c * width + t));
             }
         }
+    }
+
+    /** Each centroid's squared norm, {@code [m][c]}, from row-major codebooks. */
+    private static float[][] centroidNormsSquared(VectorFloat<?>[] codebooks, int k, int[][] subvectorSizesAndOffsets) {
+        float[][] norms = new float[subvectorSizesAndOffsets.length][];
+        for (int m = 0; m < norms.length; m++) {
+            norms[m] = centroidNormsSquared(codebooks[m], k, subvectorSizesAndOffsets[m][0]);
+        }
+        return norms;
+    }
+
+    private static float[] centroidNormsSquared(VectorFloat<?> codebook, int k, int width) {
+        float[] norms = new float[k];
+        for (int j = 0; j < k; j++) {
+            norms[j] = dotProduct(codebook, j * width, codebook, j * width, width);
+        }
+        return norms;
+    }
+
+    /**
+     * Copies subspace {@code m}'s codebook into {@code dest} row-major, centroid {@code c} at {@code c * width(m)}, for
+     * code that reads one centroid's dimensions together.
+     */
+    void copyCodebook(int m, VectorFloat<?> dest) {
+        int width = subspaceSizes[m], base = clusterCount * subspaceOffsets[m];
+        float[] to = arrayOf(dest);
+        if (to != null) {
+            copyCodebook(m, to);
+            return;
+        }
+        for (int t = 0; t < width; t++) {
+            for (int c = 0; c < clusterCount; c++) {
+                dest.set(c * width + t, transposedCodebooks.get(base + t * clusterCount + c));
+            }
+        }
+    }
+
+    /** As {@link #copyCodebook(int, VectorFloat)}, into an array. */
+    private void copyCodebook(int m, float[] dest) {
+        int width = subspaceSizes[m], base = clusterCount * subspaceOffsets[m];
+        float[] from = arrayOf(transposedCodebooks);
+        // dimension by dimension: reads are contiguous, writes step by the (small) subvector width
+        for (int t = 0; t < width; t++) {
+            int at = base + t * clusterCount;
+            if (from != null) {
+                for (int c = 0; c < clusterCount; c++) dest[c * width + t] = from[at + c];
+            } else {
+                for (int c = 0; c < clusterCount; c++) dest[c * width + t] = transposedCodebooks.get(at + c);
+            }
+        }
+    }
+
+    /** A vector's backing array, for the copy loops, or null if it has none (the loops then go element by element). */
+    private static float[] arrayOf(VectorFloat<?> v) {
+        return v instanceof FloatArray ? ((FloatArray) v).array() : null;
     }
 
     @Override
@@ -392,16 +481,19 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
      * @return the parallel-cost residuals for each subspace and cluster
      */
     private Residual[][] computeResiduals(VectorFloat<?> vector) {
-        Residual[][] residuals = new Residual[codebooks.length][];
+        Residual[][] residuals = new Residual[M][];
+        // every centroid's dot product with the vector's slice, in one table call
+        VectorFloat<?> centroidDots = vectorTypeSupport.createFloatVector(M * clusterCount);
+        calculatePartialSums(vector, VectorSimilarityFunction.DOT_PRODUCT, centroidDots);
 
         float inverseNorm = (float) (1.0 / sqrt(dotProduct(vector, vector)));
-        for (int i = 0; i < codebooks.length; i++) {
-            var x = getSubVector(vector, i, subvectorSizesAndOffsets);
-            float xNormSquared = dotProduct(x, x);
+        for (int i = 0; i < M; i++) {
+            float xNormSquared = dotProduct(vector, subspaceOffsets[i], vector, subspaceOffsets[i], subspaceSizes[i]);
             residuals[i] = new Residual[clusterCount];
 
             for (int j = 0; j < clusterCount; j++) {
-                residuals[i][j] = computeResidual(x, codebooks[i], j, centroidNormsSquared[i][j], xNormSquared, inverseNorm);
+                residuals[i][j] = computeResidual(centroidDots.get(i * clusterCount + j), centroidNormsSquared[i][j],
+                                                  xNormSquared, inverseNorm);
             }
         }
 
@@ -421,18 +513,17 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         }
     }
 
-    private Residual computeResidual(VectorFloat<?> x, VectorFloat<?> centroids, int centroid, float cNormSquared, float xNormSquared, float inverseNorm) {
-        float cDotX = VectorUtil.dotProduct(centroids, centroid * x.length(), x, 0, x.length());
+    private static Residual computeResidual(float cDotX, float cNormSquared, float xNormSquared, float inverseNorm) {
         float residualNormSquared = cNormSquared - 2 * cDotX + xNormSquared;
         float parallelErrorSubtotal = cDotX - xNormSquared;
         float parallelResidualComponent = square(parallelErrorSubtotal) * inverseNorm;
         return new Residual(residualNormSquared, parallelResidualComponent);
     }
 
+    /** Writes each subspace's nearest centroid to {@code dest}, for a vector not yet centered (the kernel centers it). */
     private void encodeUnweighted(VectorFloat<?> vector, ByteSequence<?> dest) {
-        for (int m = 0; m < M; m++) {
-            dest.set(m, (byte) closestCentroidIndex(vector, m, codebooks[m]));
-        }
+        VectorUtil.closestCentroidsTransposed(transposedCodebooks, subspaceSizes, subspaceOffsets, clusterCount, vector,
+                                                     globalCentroid == null ? zeroCenter : globalCentroid, dest);
     }
 
     /** Vectors per block in bulk encoding (see {@link #encodeBlock}). */
@@ -441,10 +532,11 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     /**
      * Encodes {@code count} vectors at once into {@code codes}, as {@link #encodeTo} would encode each one; a null
      * vector gets a zero code. Unweighted codes take one subspace at a time with the vectors in SIMD lanes, using the
-     * same block kernel as k-means training. Anisotropic codes, or a provider without that kernel, use encodeTo.
+     * same block kernel as k-means training, which reads {@code codebooks} ({@link #rowMajorCodebooks}). Anisotropic
+     * codes, or a provider without that kernel, use encodeTo.
      */
-    void encodeBlock(VectorFloat<?>[] vectors, int count, ByteSequence<?>[] codes) {
-        if (anisotropicThreshold > UNWEIGHTED || !encodeBlockUnweighted(vectors, count, codes)) {
+    void encodeBlock(VectorFloat<?>[] vectors, int count, ByteSequence<?>[] codes, VectorFloat<?>[] codebooks) {
+        if (anisotropicThreshold > UNWEIGHTED || !encodeBlockUnweighted(vectors, count, codes, codebooks)) {
             for (int i = 0; i < count; i++) {
                 if (vectors[i] == null) {
                     codes[i].zero();
@@ -456,7 +548,8 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     }
 
     /** Returns false, leaving codes to be overwritten, when the provider has no block kernel. */
-    private boolean encodeBlockUnweighted(VectorFloat<?>[] vectors, int count, ByteSequence<?>[] codes) {
+    private boolean encodeBlockUnweighted(VectorFloat<?>[] vectors, int count, ByteSequence<?>[] codes,
+                                          VectorFloat<?>[] codebooks) {
         int maxWidth = 0;
         for (int[] sizeAndOffset : subvectorSizesAndOffsets) {
             maxWidth = Math.max(maxWidth, sizeAndOffset[0]);
@@ -465,7 +558,7 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         VectorFloat<?> block = vectorTypeSupport.createFloatVector(maxWidth * count);
         int[] nearest = new int[count];
         for (int m = 0; m < M; m++) {
-            if (!encodeSubspace(m, vectors, count, block, nearest, codes)) {
+            if (!encodeSubspace(m, vectors, count, block, codebooks, nearest, codes)) {
                 return false;
             }
         }
@@ -485,8 +578,8 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
      * JIT compiles it from whole calls; as a loop inside encodeBlockUnweighted, it was compiled on stack mid-call with
      * the subspace loop's exit unseen, and every thread deoptimized when it left that loop.
      */
-    private boolean encodeSubspace(int m, VectorFloat<?>[] vectors, int count, VectorFloat<?> block, int[] nearest,
-                                   ByteSequence<?>[] codes) {
+    private boolean encodeSubspace(int m, VectorFloat<?>[] vectors, int count, VectorFloat<?> block,
+                                   VectorFloat<?>[] codebooks, int[] nearest, ByteSequence<?>[] codes) {
         int width = subvectorSizesAndOffsets[m][0], offset = subvectorSizesAndOffsets[m][1];
         for (int i = 0; i < count; i++) {
             VectorFloat<?> vector = vectors[i];
@@ -523,19 +616,15 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
 
     @Override
     public void encodeTo(VectorFloat<?> vector, ByteSequence<?> dest) {
-        if (globalCentroid != null) {
-            vector = sub(vector, globalCentroid);
-        }
-
         if (anisotropicThreshold > UNWEIGHTED)
-            encodeAnisotropic(vector, dest);
+            encodeAnisotropic(globalCentroid == null ? vector : sub(vector, globalCentroid), dest);
         else
             encodeUnweighted(vector, dest);
         recordCode(dest, 0);
     }
 
     /**
-     * Codebooks back to back for code-pair scoring. If the provider asks for a stride
+     * Codebooks back to back, row-major, for code-pair scoring (and decoding while a build holds them). If the provider asks for a stride
      * ({@link VectorUtil#pqCodePairStride}), each centroid is zero-padded to it, so every subspace has one width;
      * the zeros do not change dot products or squared distances.
      */
@@ -543,9 +632,13 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         final VectorFloat<?> codebooks;
         final int[] subspaceOffsets, subspaceWidths, dimBase;
         final int minWidth, maxWidth;
+        private final int clusterCount;
 
         CodebookLayout(ProductQuantization pq) {
             int dim = pq.originalDimension, k = pq.clusterCount;
+            clusterCount = k;
+            // one subspace's codebook at a time, row-major
+            VectorFloat<?> codebook = vectorTypeSupport.createFloatVector(k * pq.maxSubspaceWidth);
             int narrowest = pq.minSubspaceWidth, widest = pq.maxSubspaceWidth;
             int stride = VectorUtil.pqCodePairStride(narrowest, widest);
             subspaceOffsets = new int[pq.M];
@@ -557,8 +650,9 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
                     int width = pq.subvectorSizesAndOffsets[m][0];
                     subspaceOffsets[m] = m * stride;
                     subspaceWidths[m] = stride;
+                    pq.copyCodebook(m, codebook);
                     for (int c = 0; c < k; c++) {
-                        codebooks.copyFrom(pq.codebooks[m], c * width, (m * k + c) * stride, width);
+                        codebooks.copyFrom(codebook, c * width, (m * k + c) * stride, width);
                     }
                 }
                 minWidth = maxWidth = stride;
@@ -570,11 +664,17 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
                 int width = pq.subvectorSizesAndOffsets[m][0], off = pq.subvectorSizesAndOffsets[m][1];
                 subspaceOffsets[m] = off;
                 subspaceWidths[m] = width;
-                codebooks.copyFrom(pq.codebooks[m], 0, k * off, k * width);
+                pq.copyCodebook(m, codebook);
+                codebooks.copyFrom(codebook, 0, k * off, k * width);
                 for (int t = 0; t < width; t++) dimBase[off + t] = k * off + t;
             }
             minWidth = narrowest;
             maxWidth = widest;
+        }
+
+        /** Where subspace {@code m}'s centroid {@code c} starts in {@link #codebooks}: its floats follow, in order. */
+        int centroidStart(int m, int c) {
+            return clusterCount * subspaceOffsets[m] + c * subspaceWidths[m];
         }
 
         long ramBytesUsed() {
@@ -585,8 +685,9 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     }
 
     /**
-     * Drops the padded codebook copy that only diversity scoring in builds reads ({@link #codebookLayout}), so a model
-     * kept for search does not hold it. Scorers already made keep their copy; the next one makes it again.
+     * Drops the padded codebook copy that diversity scoring in builds reads ({@link #codebookLayout}), so a model kept
+     * for search does not hold it. Scorers already made keep their copy; the next one makes it again. Decoding reads the
+     * copy while it is live, and never makes one.
      */
     void releaseBuildCaches() {
         codebookLayout.set(null);
@@ -624,42 +725,12 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     }
 
     /**
-     * The codebooks with each subspace's centroids transposed, for building query tables: subspace {@code m} starts at
-     * {@code clusterCount * offset(m)}, and dimension {@code t} of its centroid {@code c} is at
-     * {@code t * clusterCount + c} from there, so one vector load covers the same dimension of consecutive centroids.
-     * Created from the codebooks when first needed and kept with the model, since searches use it.
-     */
-    VectorFloat<?> transposedCodebooks() {
-        VectorFloat<?> transposed = transposedCodebooks.get();
-        if (transposed != null) return transposed;
-        int k = clusterCount;
-        transposed = vectorTypeSupport.createFloatVector(k * originalDimension);
-        for (int m = 0; m < M; m++) {
-            int width = subvectorSizesAndOffsets[m][0], base = k * subvectorSizesAndOffsets[m][1];
-            VectorFloat<?> codebook = codebooks[m];
-            for (int c = 0; c < k; c++) {
-                for (int t = 0; t < width; t++) {
-                    transposed.set(base + t * k + c, codebook.get(c * width + t));
-                }
-            }
-        }
-        // About the size of the codebooks; a racing duplicate is cheap and only the first is kept.
-        transposedCodebooks.compareAndSet(null, transposed);
-        return transposedCodebooks.get();
-    }
-
-    /**
      * Fills the query table: for subspace {@code m} and centroid {@code c}, {@code partialSums[m * clusterCount + c]}
-     * is the dot product (DOT_PRODUCT) or squared distance (EUCLIDEAN) of the centroid and the query's slice. Uses
-     * the transposed codebooks where the vectorization provider builds tables faster from them.
+     * is the dot product (DOT_PRODUCT) or squared distance (EUCLIDEAN) of the centroid and the query's slice.
      */
     public void calculatePartialSums(VectorFloat<?> query, VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
-        if (VectorUtil.supportsTransposedPartialSums()) {
-            VectorUtil.calculatePartialSumsTransposed(transposedCodebooks(), subspaceSizes, subspaceOffsets, clusterCount, query,
-                                                      zeroCenter, vsf, partialSums);
-            return;
-        }
-        calculatePartialSumsBySubspace(query, vsf, partialSums);
+        VectorUtil.calculatePartialSumsTransposed(transposedCodebooks, subspaceSizes, subspaceOffsets, clusterCount, query,
+                                                  zeroCenter, vsf, partialSums);
     }
 
     /**
@@ -668,19 +739,8 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
      * arithmetic as subtracting first, so the query is not copied.
      */
     public void calculateCenteredPartialSums(VectorFloat<?> query, VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
-        if (VectorUtil.supportsTransposedPartialSums()) {
-            VectorUtil.calculatePartialSumsTransposed(transposedCodebooks(), subspaceSizes, subspaceOffsets, clusterCount, query,
-                                                      globalCentroid == null ? zeroCenter : globalCentroid, vsf, partialSums);
-            return;
-        }
-        calculatePartialSumsBySubspace(globalCentroid == null ? query : VectorUtil.sub(query, globalCentroid), vsf, partialSums);
-    }
-
-    private void calculatePartialSumsBySubspace(VectorFloat<?> query, VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
-        for (int m = 0; m < M; m++) {
-            VectorUtil.calculatePartialSums(codebooks[m], m, subvectorSizesAndOffsets[m][0], clusterCount, query,
-                                            subvectorSizesAndOffsets[m][1], vsf, partialSums);
-        }
+        VectorUtil.calculatePartialSumsTransposed(transposedCodebooks, subspaceSizes, subspaceOffsets, clusterCount, query,
+                                                  globalCentroid == null ? zeroCenter : globalCentroid, vsf, partialSums);
     }
 
     /** The squared length of the reconstruction of the code at {@code offset}, relative to the global centroid. */
@@ -723,10 +783,73 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
      * Decodes the quantized representation (ByteSequence) to its approximate original vector, relative to the global centroid.
      */
     void decodeCentered(ByteSequence<?> encoded, VectorFloat<?> target) {
-        for (int m = 0; m < M; m++) {
-            int centroidIndex = Byte.toUnsignedInt(encoded.get(m));
-            target.copyFrom(codebooks[m], centroidIndex * subvectorSizesAndOffsets[m][0], subvectorSizesAndOffsets[m][1], subvectorSizesAndOffsets[m][0]);
+        // A build's row-major copy, when one is live, holds each centroid in one piece; otherwise gather it.
+        CodebookLayout layout = codebookLayout.get();
+        if (layout != null) {
+            for (int m = 0; m < M; m++) {
+                int centroidIndex = Byte.toUnsignedInt(encoded.get(m));
+                target.copyFrom(layout.codebooks, layout.centroidStart(m, centroidIndex), subvectorSizesAndOffsets[m][1], subvectorSizesAndOffsets[m][0]);
+            }
+            return;
         }
+        float[] from = arrayOf(transposedCodebooks), to = arrayOf(target);
+        for (int m = 0; m < M; m++) {
+            int width = subspaceSizes[m], offset = subspaceOffsets[m];
+            int at = clusterCount * offset + Byte.toUnsignedInt(encoded.get(m));
+            for (int t = 0; t < width; t++, at += clusterCount) {
+                if (from != null && to != null) to[offset + t] = from[at];
+                else target.set(offset + t, transposedCodebooks.get(at));
+            }
+        }
+    }
+
+    /**
+     * The row-major codebook copy a build holds ({@link #codebookLayout}), or null when none is live; never makes one,
+     * so reads outside a build do not keep a second copy of the codebooks.
+     */
+    CodebookLayout liveCodebookLayout() {
+        return codebookLayout.get();
+    }
+
+    /**
+     * The live build copy's backing array when it holds every subspace unpadded, at {@code clusterCount * offset(m)}
+     * in the order {@link #write} stores it; otherwise null. Never makes a copy.
+     */
+    private float[] unpaddedLiveLayout() {
+        CodebookLayout layout = codebookLayout.get();
+        if (layout == null) return null;
+        for (int m = 0; m < M; m++) {
+            if (layout.subspaceWidths[m] != subspaceSizes[m] || layout.subspaceOffsets[m] != subspaceOffsets[m]) return null;
+        }
+        return arrayOf(layout.codebooks);
+    }
+
+    /** The dot product of subspace {@code m}'s centroid {@code c} and {@code v}'s slice, from {@code layout} if live. */
+    float centroidDotProduct(CodebookLayout layout, int m, int c, VectorFloat<?> v) {
+        int width = subspaceSizes[m], offset = subspaceOffsets[m];
+        if (layout != null) return VectorUtil.dotProduct(layout.codebooks, layout.centroidStart(m, c), v, offset, width);
+        float sum = 0;
+        for (int t = 0, at = clusterCount * offset + c; t < width; t++, at += clusterCount) {
+            sum += transposedCodebooks.get(at) * v.get(offset + t);
+        }
+        return sum;
+    }
+
+    /** The squared distance of subspace {@code m}'s centroid {@code c} and {@code v}'s slice, from {@code layout} if live. */
+    float centroidSquareDistance(CodebookLayout layout, int m, int c, VectorFloat<?> v) {
+        int width = subspaceSizes[m], offset = subspaceOffsets[m];
+        if (layout != null) return VectorUtil.squareL2Distance(layout.codebooks, layout.centroidStart(m, c), v, offset, width);
+        float sum = 0;
+        for (int t = 0, at = clusterCount * offset + c; t < width; t++, at += clusterCount) {
+            float diff = transposedCodebooks.get(at) - v.get(offset + t);
+            sum += diff * diff;
+        }
+        return sum;
+    }
+
+    /** The squared norm of subspace {@code m}'s centroid {@code c}. */
+    float centroidNormSquared(int m, int c) {
+        return centroidNormsSquared[m][c];
     }
 
     /**
@@ -755,9 +878,24 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         return subvectorSizesAndOffsets[m][0];
     }
 
-    /** Subspace {@code m}'s codebook: {@code clusterCount} contiguous subvectors. Read-only use. */
+    /**
+     * Every subspace's codebook, row-major, as {@link #encodeBlock} reads them: a copy made for one bulk encode and
+     * dropped after it, so the model keeps only the transposed codebooks.
+     */
+    VectorFloat<?>[] rowMajorCodebooks() {
+        VectorFloat<?>[] codebooks = new VectorFloat<?>[M];
+        for (int m = 0; m < M; m++) codebooks[m] = getCodebookVector(m);
+        return codebooks;
+    }
+
+    /**
+     * A copy of subspace {@code m}'s codebook: {@code clusterCount} contiguous subvectors. The model keeps its codebooks
+     * transposed, so each call allocates and fills a new vector; copy once rather than calling this per vector.
+     */
     public VectorFloat<?> getCodebookVector(int m) {
-        return codebooks[m];
+        VectorFloat<?> codebook = vectorTypeSupport.createFloatVector(clusterCount * subspaceSizes[m]);
+        copyCodebook(m, codebook);
+        return codebook;
     }
 
     /** The global centroid subtracted before encoding, or {@code null} when not center-adjusted. */
@@ -786,25 +924,6 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
                                                     VectorFloat<?> globalCentroid) {
         return KMeansPlusPlusClusterer.blocks(vectors::get, vectors.size(), subvectorSizeAndOffset[m][1],
                                               subvectorSizeAndOffset[m][0], globalCentroid);
-    }
-
-    int closestCentroidIndex(VectorFloat<?> subvector, int m, VectorFloat<?> codebook) {
-        int index = 0;
-        float minDist = Float.MAX_VALUE;
-        int subvectorSize = subvectorSizesAndOffsets[m][0];
-        int subvectorOffset = subvectorSizesAndOffsets[m][1];
-        int bulkNearest = VectorUtil.tryClosestCentroid(subvector, subvectorOffset, codebook, clusterCount, subvectorSize);
-        if (bulkNearest >= 0) {
-            return bulkNearest;
-        }
-        for (int i = 0; i < clusterCount; i++) {
-            float dist = VectorUtil.squareL2Distance(subvector, subvectorOffset, codebook, i * subvectorSize, subvectorSize);
-            if (dist < minDist) {
-                minDist = dist;
-                index = i;
-            }
-        }
-        return index;
     }
 
     /**
@@ -841,8 +960,17 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         return partialSums.get();
     }
 
-    AtomicReference<VectorFloat<?>> partialSquaredMagnitudes() {
-        return partialSquaredMagnitudes;
+    /** Every centroid's squared norm, at {@code m * clusterCount + c}, for cosine scoring; made on first use. */
+    VectorFloat<?> partialSquaredMagnitudes() {
+        VectorFloat<?> magnitudes = partialSquaredMagnitudes.get();
+        if (magnitudes != null) return magnitudes;
+        magnitudes = vectorTypeSupport.createFloatVector(M * clusterCount);
+        for (int m = 0; m < M; m++) {
+            for (int c = 0; c < clusterCount; c++) magnitudes.set(m * clusterCount + c, centroidNormsSquared[m][c]);
+        }
+        // small; a racing duplicate is cheap and only the first is kept
+        partialSquaredMagnitudes.compareAndSet(null, magnitudes);
+        return partialSquaredMagnitudes.get();
     }
 
     public void write(IndexWriter out, int version) throws IOException
@@ -877,12 +1005,19 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
             out.writeFloat(anisotropicThreshold);
         }
 
-        assert codebooks.length == M;
         out.writeInt(clusterCount);
-        for (int i = 0; i < M; i++) {
-            var codebook = codebooks[i];
-            assert codebook.length() == clusterCount * subvectorSizesAndOffsets[i][0];
-            vectorTypeSupport.writeFloatVector(out, codebook);
+        // each subspace's codebook row-major, written in bulk: straight from a build's unpadded row-major copy while
+        // one is live (a build writing its index), otherwise transposed through one buffer
+        float[] rowMajor = unpaddedLiveLayout();
+        float[] codebook = rowMajor != null ? null : new float[clusterCount * maxSubspaceWidth];
+        for (int m = 0; m < M; m++) {
+            int width = subspaceSizes[m];
+            if (rowMajor != null) {
+                out.writeFloats(rowMajor, clusterCount * subspaceOffsets[m], clusterCount * width);
+                continue;
+            }
+            copyCodebook(m, codebook);
+            out.writeFloats(codebook, 0, clusterCount * width);
         }
 
         if (version >= MAX_NORM_VERSION) {
@@ -901,9 +1036,11 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     public VectorFloat<?> createCodebookPartialSums(VectorSimilarityFunction vectorSimilarityFunction) {
         VectorFloat<?> partialSums = vectorTypeSupport.createFloatVector(getSubspaceCount() * getClusterCount() * (getClusterCount() + 1) / 2);
         int index = 0;
+        // one subspace's codebook at a time, row-major
+        VectorFloat<?> codebook = vectorTypeSupport.createFloatVector(clusterCount * maxSubspaceWidth);
         for (int m = 0; m < M; m++) {
             int size = subvectorSizesAndOffsets[m][0];
-            var codebook = codebooks[m];
+            copyCodebook(m, codebook);
             for (int i = 0; i < clusterCount; i++) {
                 for (int j = i; j < clusterCount; j++) {
 
@@ -937,9 +1074,7 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         size += Integer.BYTES * M; // subvectorSizesAndOffsets (only the sizes are written)
         size += Float.BYTES; // anisotropicThreshold
         size += Integer.BYTES; // clusterCount
-        for (int i = 0; i < M; i++) {
-            size += Float.BYTES * codebooks[i].length();
-        }
+        size += Float.BYTES * clusterCount * originalDimension; // codebooks
         return size;
     }
 
@@ -980,13 +1115,21 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         }
 
         int clusters = in.readInt();
-        VectorFloat<?>[] codebooks = new VectorFloat<?>[M];
+        // Each subspace's codebook is read into one reusable buffer and transposed into place, so loading never holds
+        // a second full copy of the codebooks.
+        int widest = 0;
+        for (int[] sizeAndOffset : subvectorSizes) widest = Math.max(widest, sizeAndOffset[0]);
+        VectorFloat<?> codebook = vectorTypeSupport.createFloatVector(clusters * widest);
+        VectorFloat<?> transposed = vectorTypeSupport.createFloatVector(clusters * offset);
+        float[][] centroidNormsSquared = new float[M][];
         for (int m = 0; m < M; m++) {
-            VectorFloat<?> codebook = vectorTypeSupport.readFloatVector(in, clusters * subvectorSizes[m][0]);
-            codebooks[m] = codebook;
+            int width = subvectorSizes[m][0];
+            vectorTypeSupport.readFloatVector(in, clusters * width, codebook, 0);
+            centroidNormsSquared[m] = centroidNormsSquared(codebook, clusters, width);
+            transposeInto(codebook, clusters, width, transposed, clusters * subvectorSizes[m][1]);
         }
 
-        var pq = new ProductQuantization(codebooks, clusters, subvectorSizes, globalCentroid, anisotropicThreshold);
+        var pq = new ProductQuantization(transposed, centroidNormsSquared, clusters, subvectorSizes, globalCentroid, anisotropicThreshold);
         if (version >= MAX_NORM_VERSION) {
             pq.maxEncoded.restore(in.readFloat());
         } else {
@@ -1005,14 +1148,14 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
                 && originalDimension == that.originalDimension
                 && Objects.equals(globalCentroid, that.globalCentroid)
                 && Arrays.deepEquals(subvectorSizesAndOffsets, that.subvectorSizesAndOffsets)
-                && Arrays.deepEquals(codebooks, that.codebooks)
+                && transposedCodebooks.equals(that.transposedCodebooks)
                 && anisotropicThreshold == that.anisotropicThreshold;
     }
 
     @Override
     public int hashCode() {
         int result = Objects.hash(M, originalDimension);
-        result = 31 * result + Arrays.deepHashCode(codebooks);
+        result = 31 * result + transposedCodebooks.hashCode();
         result = 31 * result + Objects.hashCode(globalCentroid);
         result = 31 * result + Arrays.deepHashCode(subvectorSizesAndOffsets);
         return result;
@@ -1028,17 +1171,11 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
 
         // typically we only precompute the centroid for Euclidean similarity
         var centroid = vectorTypeSupport.createFloatVector(originalDimension);
-        for (int m = 0; m < M; m++) {
-            for (int i = 0; i < clusterCount; i++) {
-                var subspaceSize = subvectorSizesAndOffsets[m][0];
-                var subCentroid = vectorTypeSupport.createFloatVector(subspaceSize);
-                subCentroid.copyFrom(codebooks[m], i * subspaceSize, 0, subspaceSize);
-                // we don't have addInPlace for vectors of different length, so do it by hand
-                for (int j = 0; j < subspaceSize; j++) {
-                    var k = subvectorSizesAndOffsets[m][1] + j;
-                    centroid.set(k, centroid.get(k) + subCentroid.get(j));
-                }
-            }
+        // dimension j of every centroid is contiguous in the transposed codebooks; summed in centroid order
+        for (int j = 0; j < originalDimension; j++) {
+            float sum = 0;
+            for (int c = 0, at = clusterCount * j; c < clusterCount; c++) sum += transposedCodebooks.get(at + c);
+            centroid.set(j, sum);
         }
         VectorUtil.scale(centroid, 1.0f / M);
         return centroid;
@@ -1046,21 +1183,19 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
 
     @Override
     public int compressedVectorSize() {
-        return codebooks.length;
+        return M;
     }
 
     /**
      * Retained model storage: codebooks, centroid, subspace layout, centroid norms and, once created, the cosine
-     * magnitudes, codebook layout and transposed codebooks. Per-thread scratch is excluded. Reading this allocates
-     * nothing.
+     * magnitudes and codebook layout. Per-thread scratch is excluded. Reading this allocates nothing.
      */
     @Override
     public long ramBytesUsed() {
-        long size = RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.shallowSizeOf(codebooks)
+        long size = RamUsageEstimator.shallowSizeOf(this) + transposedCodebooks.ramBytesUsed()
                 + RamUsageEstimator.shallowSizeOf(subvectorSizesAndOffsets)
                 + RamUsageEstimator.shallowSizeOf(centroidNormsSquared)
                 + RamUsageEstimator.shallowSizeOf(partialSquaredMagnitudes);
-        for (VectorFloat<?> codebook : codebooks) size += codebook.ramBytesUsed();
         for (int[] subvector : subvectorSizesAndOffsets) size += RamUsageEstimator.sizeOf(subvector);
         for (float[] norms : centroidNormsSquared) size += RamUsageEstimator.sizeOf(norms);
         if (globalCentroid != null) size += globalCentroid.ramBytesUsed();
@@ -1070,10 +1205,7 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         size += RamUsageEstimator.shallowSizeOf(codebookLayout);
         CodebookLayout layout = codebookLayout.get();
         if (layout != null) size += layout.ramBytesUsed();
-        size += RamUsageEstimator.shallowSizeOf(transposedCodebooks)
-                + RamUsageEstimator.sizeOf(subspaceSizes) + RamUsageEstimator.sizeOf(subspaceOffsets);
-        VectorFloat<?> transposed = transposedCodebooks.get();
-        if (transposed != null) size += transposed.ramBytesUsed();
+        size += RamUsageEstimator.sizeOf(subspaceSizes) + RamUsageEstimator.sizeOf(subspaceOffsets);
         size += maxEncoded.ramBytesUsed();
         return size;
     }
@@ -1107,22 +1239,17 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     @Override
     public double reconstructionError(VectorFloat<?> vector) {
         var code = vectorTypeSupport.createByteSequence(M);
-
-        if (globalCentroid != null) {
-            vector = sub(vector, globalCentroid);
-        }
+        var centered = globalCentroid == null ? vector : sub(vector, globalCentroid);
 
         if (anisotropicThreshold > UNWEIGHTED)
-            encodeAnisotropic(vector, code);
+            encodeAnisotropic(centered, code);
         else
             encodeUnweighted(vector, code);
 
+        CodebookLayout layout = codebookLayout.get();
         float sum = 0;
         for (int m = 0; m < M; m++) {
-            int centroidIndex = Byte.toUnsignedInt(code.get(m));
-            int centroidLength = subvectorSizesAndOffsets[m][0];
-            int centroidOffset = subvectorSizesAndOffsets[m][1];
-            sum += VectorUtil.squareL2Distance(codebooks[m], centroidIndex * centroidLength, vector, centroidOffset, centroidLength);
+            sum += centroidSquareDistance(layout, m, Byte.toUnsignedInt(code.get(m)), centered);
         }
 
         return sum / vector.length();

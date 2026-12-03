@@ -57,7 +57,7 @@ class PanamaNoBoxingTest {
      * and descriptor (that overload).
      */
     private static final String[] BULK_KERNELS = {
-            "transposedDotSums", "transposedSquareSums", "dotProduct4", "squareDistance4", "cosine4", "dotProductPreferred",
+            "transposedDotSums", "transposedSquareSums", "transposedClosestCentroids", "transposedClosestCentroidsWide", "dotProduct4", "squareDistance4", "cosine4", "dotProductPreferred",
             "dotProductMulti", "tryClosestCentroid", "tryUpdateKMeansDistances", "lutScore", "ashMaskedAdd8",
             "projectRows", "packedBatch", "projectTile", "halfRows", "ashInt8NeighborhoodEstimates", "ashInt8NeighborhoodWords",
             "lutNeighborhoodEstimates", "canonicalLutDot", "ashSymmetricTwoBitRows", "ashSymmetricFourBitRows",

@@ -18,16 +18,13 @@ package io.github.jbellis.jvector.quantization;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
-import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
-import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 /**
  * Performs similarity comparisons with compressed vectors without decoding them
  */
 abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
-    private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
 
     protected final PQVectors cv;
 
@@ -96,20 +93,8 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
             super(cv);
             var pq = this.cv.pq;
 
-            // this part is not query-dependent, so we can cache it
-            aMagnitude = cv.partialSquaredMagnitudes().updateAndGet(current -> {
-                if (current != null) {
-                    return current;
-                }
-
-                var partialMagnitudes = vts.createFloatVector(pq.getSubspaceCount() * pq.getClusterCount());
-                for (int m = 0; m < pq.getSubspaceCount(); ++m) {
-                    int size = pq.subvectorSizesAndOffsets[m][0];
-                    var codebook = pq.codebooks[m];
-                    VectorUtil.calculatePartialSelfMagnitudes(codebook, m, size, pq.getClusterCount(), partialMagnitudes);
-                }
-                return partialMagnitudes;
-            });
+            // this part is not query-dependent: the model keeps it
+            aMagnitude = cv.partialSquaredMagnitudes();
 
 
             // Compute and cache partial sums and magnitudes for query vector
