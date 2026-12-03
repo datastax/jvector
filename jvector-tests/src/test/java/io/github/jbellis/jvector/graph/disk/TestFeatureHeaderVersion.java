@@ -29,6 +29,7 @@ import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
+import io.github.jbellis.jvector.graph.disk.feature.SeparatedByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedNVQ;
@@ -91,6 +92,10 @@ public class TestFeatureHeaderVersion extends RandomizedTest {
                 }),
                 // Int8 vectors arrive at version 7 and store their largest length like full-precision vectors.
                 new Case(FeatureId.INLINE_BYTE_VECTORS, new InlineByteVectors(DIMENSION), (out, v) -> {
+                    if (v >= 7) out.writeFloat(Float.NaN);
+                }),
+                new Case(FeatureId.SEPARATED_BYTE_VECTORS, new SeparatedByteVectors(DIMENSION, 4321L), (out, v) -> {
+                    out.writeLong(4321L);
                     if (v >= 7) out.writeFloat(Float.NaN);
                 }));
 

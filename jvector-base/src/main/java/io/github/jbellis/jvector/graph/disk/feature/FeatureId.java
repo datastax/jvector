@@ -36,7 +36,8 @@ public enum FeatureId {
     SEPARATED_NVQ(SeparatedNVQ::load),
     FUSED_ASH(FusedASH::load),
     PAGE_ALIGNMENT(PageAlignment::load),
-    INLINE_BYTE_VECTORS(InlineByteVectors::load);
+    INLINE_BYTE_VECTORS(InlineByteVectors::load),
+    SEPARATED_BYTE_VECTORS(SeparatedByteVectors::load);
 
     private final BiFunction<CommonHeader, RandomAccessReader, Feature> loader;
 
