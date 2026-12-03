@@ -1649,55 +1649,6 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         return squareDistance(v1, 0, v2, 0, v1.length());
     }
 
-    @Override
-    public void dotProductMulti(VectorFloat<?> vector, VectorFloat<?>[] queries, int count, float[] out) {
-        if (!(vector instanceof FloatArray)) {
-            VectorUtilSupport.super.dotProductMulti(vector, queries, count, out);
-            return;
-        }
-        final float[] v = ((FloatArray) vector).array();
-        final int dim = vector.length();
-        final int bound = FloatVector.SPECIES_PREFERRED.loopBound(dim);
-        int i = 0;
-        // eight queries per pass: one vector chunk load feeds eight FMAs into eight accumulators
-        for (; i + 8 <= count; i += 8) {
-            boolean heap = true;
-            for (int j = 0; j < 8; j++) heap &= queries[i + j] instanceof FloatArray;
-            if (!heap) break;
-            final float[] q0 = ((FloatArray) queries[i]).array(), q1 = ((FloatArray) queries[i + 1]).array();
-            final float[] q2 = ((FloatArray) queries[i + 2]).array(), q3 = ((FloatArray) queries[i + 3]).array();
-            final float[] q4 = ((FloatArray) queries[i + 4]).array(), q5 = ((FloatArray) queries[i + 5]).array();
-            final float[] q6 = ((FloatArray) queries[i + 6]).array(), q7 = ((FloatArray) queries[i + 7]).array();
-            FloatVector a0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
-            int k = 0;
-            for (; k < bound; k += FloatVector.SPECIES_PREFERRED.length()) {
-                FloatVector vv = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, v, k);
-                a0 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q0, k).lanewise(VectorOperators.FMA, vv, a0);
-                a1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q1, k).lanewise(VectorOperators.FMA, vv, a1);
-                a2 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q2, k).lanewise(VectorOperators.FMA, vv, a2);
-                a3 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q3, k).lanewise(VectorOperators.FMA, vv, a3);
-                a4 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q4, k).lanewise(VectorOperators.FMA, vv, a4);
-                a5 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q5, k).lanewise(VectorOperators.FMA, vv, a5);
-                a6 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q6, k).lanewise(VectorOperators.FMA, vv, a6);
-                a7 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, q7, k).lanewise(VectorOperators.FMA, vv, a7);
-            }
-            float s0 = a0.reduceLanes(VectorOperators.ADD), s1 = a1.reduceLanes(VectorOperators.ADD);
-            float s2 = a2.reduceLanes(VectorOperators.ADD), s3 = a3.reduceLanes(VectorOperators.ADD);
-            float s4 = a4.reduceLanes(VectorOperators.ADD), s5 = a5.reduceLanes(VectorOperators.ADD);
-            float s6 = a6.reduceLanes(VectorOperators.ADD), s7 = a7.reduceLanes(VectorOperators.ADD);
-            for (; k < dim; k++) {
-                float x = v[k];
-                s0 += x * q0[k]; s1 += x * q1[k]; s2 += x * q2[k]; s3 += x * q3[k];
-                s4 += x * q4[k]; s5 += x * q5[k]; s6 += x * q6[k]; s7 += x * q7[k];
-            }
-            out[i] = s0; out[i + 1] = s1; out[i + 2] = s2; out[i + 3] = s3;
-            out[i + 4] = s4; out[i + 5] = s5; out[i + 6] = s6; out[i + 7] = s7;
-        }
-        for (; i < count; i++) {
-            out[i] = dotProduct(vector, queries[i]);
-        }
-    }
-
     /**
      * Every length's path is written out in this one method: too large to inline, so always compiled on its own. As
      * separate small methods inlined deep in a caller, the vector operations were sometimes left as calls that put

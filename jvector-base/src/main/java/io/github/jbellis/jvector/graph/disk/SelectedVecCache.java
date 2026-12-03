@@ -67,7 +67,7 @@ final class SelectedVecCache {
         views[size] = view;
         nodes[size] = node;
         scores[size] = score;
-        vecs[size].copyFrom(vec, 0, 0, vec.length());
+        if (vec != null) vecs[size].copyFrom(vec, 0, 0, vec.length());   // null when the writer needs no neighbour vectors
         size++;
     }
 }
