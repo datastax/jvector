@@ -46,6 +46,64 @@ class Panama22VectorUtilSupport extends PanamaVectorUtilSupport {
     /** PanamaVectorizationProvider creates this reflectively, from the same package, on JDK 22 and later. */
     Panama22VectorUtilSupport() {}
 
+    // Scoring vectors in place reads native memory through a segment spanning all of it, a restricted operation, so it
+    // is offered only when native access is enabled; otherwise callers keep the copy path and see no warning.
+    private static final boolean IN_PLACE = Panama22VectorUtilSupport.class.getModule().isNativeAccessEnabled();
+
+    @Override
+    public boolean supportsInPlaceScoring() {
+        return IN_PLACE;
+    }
+
+    // Each in-place method picks the kernel copy for the byte order once, at the top; see PanamaInPlaceKernels.
+
+    @Override
+    public float dotProduct(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+        if (!IN_PLACE) throw inPlaceUnavailable();
+        return bOrder == ByteOrder.BIG_ENDIAN ? PanamaInPlaceKernels.dotProductBE(a, aoffset, b, 0, length)
+                : PanamaInPlaceKernels.dotProductLE(a, aoffset, b, 0, length);
+    }
+
+    @Override
+    public float cosine(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+        if (!IN_PLACE) throw inPlaceUnavailable();
+        return bOrder == ByteOrder.BIG_ENDIAN ? PanamaInPlaceKernels.cosineBE(a, aoffset, b, 0, length)
+                : PanamaInPlaceKernels.cosineLE(a, aoffset, b, 0, length);
+    }
+
+    @Override
+    public float squareDistance(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+        if (!IN_PLACE) throw inPlaceUnavailable();
+        return bOrder == ByteOrder.BIG_ENDIAN ? PanamaInPlaceKernels.squareDistanceBE(a, aoffset, b, 0, length)
+                : PanamaInPlaceKernels.squareDistanceLE(a, aoffset, b, 0, length);
+    }
+
+    @Override
+    public void dotProduct(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+        if (!IN_PLACE) throw inPlaceUnavailable();
+        if (targetOrder == ByteOrder.BIG_ENDIAN) PanamaInPlaceKernels.dotProductBE(q, targets, count, results);
+        else PanamaInPlaceKernels.dotProductLE(q, targets, count, results);
+    }
+
+    @Override
+    public void cosine(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+        if (!IN_PLACE) throw inPlaceUnavailable();
+        if (targetOrder == ByteOrder.BIG_ENDIAN) PanamaInPlaceKernels.cosineBE(q, targets, count, results);
+        else PanamaInPlaceKernels.cosineLE(q, targets, count, results);
+    }
+
+    @Override
+    public void squareDistance(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+        if (!IN_PLACE) throw inPlaceUnavailable();
+        if (targetOrder == ByteOrder.BIG_ENDIAN) PanamaInPlaceKernels.squareDistanceBE(q, targets, count, results);
+        else PanamaInPlaceKernels.squareDistanceLE(q, targets, count, results);
+    }
+
+    private static UnsupportedOperationException inPlaceUnavailable() {
+        return new UnsupportedOperationException("Scoring vectors in place needs native access: pass "
+                + "--enable-native-access=ALL-UNNAMED (or the jvector module name)");
+    }
+
     @Override
     public Object pqDecodeScratch(int floats) {
         return Arena.ofAuto().allocate(4L * floats, 64);
