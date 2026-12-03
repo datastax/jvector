@@ -70,9 +70,11 @@ final class ExactJoin {
         return targetIndex[target] * n + (newOrdinal - lo);
     }
 
-    /** Offers (newOrd, score) to the slot's heap; scores are positive, so their bits order like the floats. */
+    /** Offers (newOrd, score) to the slot's heap of the k best; the heap's keys order like the scores, negative ones too. */
     void offer(int slot, int newOrd, float score) {
-        long key = ((long) Float.floatToRawIntBits(score) << 32) | (newOrd & 0xFFFFFFFFL);
+        // the score in the high bits as a sortable int (NumericUtils), so keys order like the floats for negative
+        // scores too (DOT_PRODUCT scores of non-unit vectors can be negative since #848); the ordinal in the low bits
+        long key = ((long) NumericUtils.floatToSortableInt(score) << 32) | (newOrd & 0xFFFFFFFFL);
         synchronized (locks[slot & (locks.length - 1)]) {
             int base = slot * k, size = sizes[slot];
             long[] h = heaps;
@@ -102,7 +104,7 @@ final class ExactJoin {
                 return;
             }
             if (size == k) {
-                thresholds[slot] = Float.intBitsToFloat((int) (h[base] >>> 32));
+                thresholds[slot] = NumericUtils.sortableIntToFloat((int) (h[base] >>> 32));
             }
         }
     }

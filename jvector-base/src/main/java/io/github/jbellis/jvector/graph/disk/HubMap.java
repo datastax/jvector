@@ -93,6 +93,9 @@ final class HubMap implements AutoCloseable {
         this.norms = new float[topLevel + 1][];
     }
 
+    /** Rows scored per bulk call, the search path's batch (see {@code OnDiskGraphIndex.View.similarityTo}). */
+    static final int BULK = 4;
+
     /** Per-thread query state. */
     final class Scorer {
         private final VectorFloat<?> query = vectorTypeSupport.createFloatVector(dimension);
@@ -107,18 +110,63 @@ final class HubMap implements AutoCloseable {
             queryNorm = cosine ? (float) Math.sqrt(VectorUtil.dotProduct(q, q)) : 1f;
         }
 
+        // level-1 rows read for one bulk call, reused (as the on-disk view's bulk scoring reuses its targets)
+        private float[][] bulkRows;
+        private VectorFloat<?>[] bulkTargets;
+        private final float[] bulkScores = new float[BULK];
+        // the descent's neighbour block
+
+        private void readRow(int position, float[] dst) {
+            if (views == null) {
+                views = new FloatBuffer[level1Floats.length];
+                for (int i = 0; i < views.length; i++) views[i] = level1Floats[i].duplicate();
+            }
+            FloatBuffer b = views[position / level1ChunkRows];
+            b.position((position % level1ChunkRows) * dimension);
+            b.get(dst);
+        }
+
+        /**
+         * Scores of {@code count} positions of {@code level} into {@code results}, each equal to
+         * {@link #score(int, int)} of that position. Level-1 rows are scored through the bulk kernels
+         * ({@link VectorUtil#dotProduct(VectorFloat, VectorFloat[], int, float[])} and its siblings),
+         * several rows per pass, as the search path scores an expansion's neighbours.
+         */
+        void scoreBulk(int level, int[] positions, int count, float[] results) {
+            if (level != 1 || level1Floats == null) {
+                for (int i = 0; i < count; i++) results[i] = score(level, positions[i]);
+                return;
+            }
+            if (bulkTargets == null) {
+                bulkRows = new float[BULK][dimension];
+                bulkTargets = new VectorFloat<?>[BULK];
+                for (int j = 0; j < BULK; j++) bulkTargets[j] = vectorTypeSupport.createFloatVector(bulkRows[j]);
+            }
+            for (int i = 0; i < count; i += BULK) {
+                int n = Math.min(BULK, count - i);
+                for (int j = 0; j < n; j++) readRow(positions[i + j], bulkRows[j]);
+                switch (similarityFunction) {
+                    case EUCLIDEAN:
+                        VectorUtil.squareL2Distance(query, bulkTargets, n, bulkScores);
+                        for (int j = 0; j < n; j++) results[i + j] = -bulkScores[j];
+                        break;
+                    case COSINE:
+                        VectorUtil.dotProduct(query, bulkTargets, n, bulkScores);
+                        for (int j = 0; j < n; j++) results[i + j] = bulkScores[j] / Math.max(1e-12f, norms[level][positions[i + j]] * queryNorm);
+                        break;
+                    default:
+                        VectorUtil.dotProduct(query, bulkTargets, n, bulkScores);
+                        System.arraycopy(bulkScores, 0, results, i, n);
+                }
+            }
+        }
+
         /** Higher is closer. */
         float score(int level, int position) {
             VectorFloat<?> v = vectors[level];
             int o = position * dimension;
             if (level == 1 && level1Floats != null) {
-                if (views == null) {
-                    views = new FloatBuffer[level1Floats.length];
-                    for (int i = 0; i < views.length; i++) views[i] = level1Floats[i].duplicate();
-                }
-                FloatBuffer b = views[position / level1ChunkRows];
-                b.position((position % level1ChunkRows) * dimension);
-                b.get(row);
+                readRow(position, row);
                 v = rowVector;
                 o = 0;
             }

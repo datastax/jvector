@@ -46,12 +46,11 @@ import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
+import io.github.jbellis.jvector.quantization.SuppliedPQVectors;
 import io.github.jbellis.jvector.quantization.VectorCompressor;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
-import io.github.jbellis.jvector.vector.types.FloatArray;
-import io.github.jbellis.jvector.util.BoundedLongHeap;
 import io.github.jbellis.jvector.util.NumericUtils;
 import org.agrona.collections.IntHashSet;
 
@@ -182,7 +181,12 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     // Full-precision merge above the memory budget: the compact code the diversity test reads,
     // while the walk keeps reading candidateStore (the vectors themselves).
     private PreEncodedCodeCache diversityCache;
-    private final LongAdder l0WideScores = new LongAdder();
+    // Whether level-0 candidates carry a decoded wide code: a candidate's vector for the diversity test, and a
+    // retained neighbour's score, come from decoding its code (ProductQuantization.decode, the centroid added back)
+    // rather than from reading its vector, so no vector but the node's own is read.
+    private boolean codedDiversity;
+    // the merged sidecar codes as PQVectors, for the searches' approximate scores (read from the mapped cache code by code)
+    private SuppliedPQVectors sidecarCodes;
     /**
      * Dimensions per subspace of the wide code. Four, measured: on cap-6M (1536-d), cohere-10M
      * (1024-d) and dpr-gemma-10m (768-d) the diversity test scored best at four dimensions per
@@ -1111,7 +1115,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         // every worker's scratch is recorded so all of them, not only the calling thread's, are closed at the end
         final List<Scratch> openedScratch = Collections.synchronizedList(new ArrayList<>());
         final ThreadLocal<Scratch> threadLocalScratch = ThreadLocal.withInitial(() -> {
-            Scratch sc = new Scratch(maxCandidateSize, scratchDegree, dimension, sources, pq);
+            Scratch sc = new Scratch(maxCandidateSize, scratchDegree, dimension, sources, pq, similarityFunction);
             openedScratch.add(sc);
             return sc;
         });
@@ -1124,9 +1128,14 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             candidateStore = vectorStore.getCodeCache();
             if (pqWide != null) {
                 diversityCache = vectorStore.getSecondaryCache();
-                log.info("Diversity code cache {}", diversityCache == null ? "unavailable; diversity comparisons fall back to the vectors" : "ready");
+                codedDiversity = diversityCache != null;
+                log.info("Diversity code cache {}", codedDiversity ? "ready" : "unavailable; diversity comparisons fall back to the vectors");
             }
         }
+        // the merged sidecar codes as PQVectors, for the searches' approximate scores (see buildCrossSourceScoreProvider)
+        PreEncodedCodeCache sidecarCache = activeSidecarStrategy.getCodeCache();
+        sidecarCodes = compressedPrecision && pq != null && sidecarCache != null
+                ? new SuppliedPQVectors(pq, maxOrdinal + 1, sidecarCache::get) : null;
 
         for (int level = 0; level < maxDegrees.size(); level++) {
             int searchTopK = searchTopK(maxDegrees.get(level));
@@ -1249,8 +1258,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 reverseCandidates.close();
                 reverseCandidates = null; // consumed entirely within L0; scales with node count
                 if (candidateStore != null) {
-                    log.info("Wide code: {} candidate scores from the wide cache", l0WideScores.sum());
                     candidateStore = null;   // the strategy unmaps it with its own cache
+                    codedDiversity = false;
+                    sidecarCodes = null;
                 }
                 if (cellMap != null) {
                     // the cells served the walk; the upper layers are written from the merged arrays, so the
@@ -1425,7 +1435,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
     private ThreadLocal<Scratch> newScratchLocal(ProductQuantization pq) {
         int maxCandidateSize = maxCandidateSize(), scratchDegree = scratchDegree();
-        return ThreadLocal.withInitial(() -> new Scratch(maxCandidateSize, scratchDegree, dimension, sources, pq));
+        return ThreadLocal.withInitial(() -> new Scratch(maxCandidateSize, scratchDegree, dimension, sources, pq, similarityFunction));
     }
 
     private int maxUpperDegree() {
@@ -1487,12 +1497,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     var sourceView = (OnDiskGraphIndex.View) scratch.gs[bs.sourceIdx].getView();
                     sourceView.getVectorInto(node, scratch.baseVec, 0);
                     int candSize = gatherCandidates(node, lvl, bs.sourceIdx, scratch, scratch.baseVec, params);
-                    int[] order = IntStream.range(0, candSize).toArray();
-                    sortOrderByScoreDesc(order, scratch.candScore, candSize);
-                    var selected = scratch.selectedCache;
-                    new CompactVamanaDiversityProvider(similarityFunction, DIVERSITY_ALPHA).retainDiverse(
-                            scratch.candSrc, scratch.candNode, scratch.candScore, order, candSize,
-                            maxDegrees.get(lvl), selected, scratch.tmpVec, scratch.gs);
+                    var selected = retainDiverse(scratch, candSize, maxDegrees.get(lvl), false);
                     out.add(new RawUpper(bs.sourceIdx, node, selected));
                 }
                 return out;
@@ -1692,42 +1697,12 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
         var sourceView = (OnDiskGraphIndex.View) scratch.gs[sourceIdx].getView();
         sourceView.getVectorInto(node, scratch.baseVec, 0);
-        if (candidateStore != null && scratch.wide == null) {
-            scratch.wide = new WideDecoder(candidateStore, exactMode, pqWide, dimension);
-        }
-        // Guarded separately from `wide`: the cell walk creates `wide` on its own threads, so a
-        // shared guard would leave those threads without a diversity decoder.
-        if (scratch.wide != null && scratch.div == null) {
-            // candidate vectors for the diversity test come from the compact code,
-            // never from the vector store; every score the merge uses is still exact.
-            scratch.div = diversityCache != null ? new WideDecoder(diversityCache, false, pqWide, dimension) : scratch.wide;
-        }
+        int newOrdinal = remappers.get(sourceIdx).oldToNew(node);
 
         int candSize = gatherCandidates(node, 0, sourceIdx, scratch, scratch.baseVec, params);
 
-        int[] order = IntStream.range(0, candSize).toArray();
-        sortOrderByScoreDesc(order, scratch.candScore, candSize);
-
-        var selected = scratch.selectedCache;
-
-        var provider = new CompactVamanaDiversityProvider(similarityFunction, DIVERSITY_ALPHA);
-        if (candidateStore != null) {
-            provider.withCandidateVectors(scratch.candVec, scratch.candHasVec);
-            if (diversityCache != null) {
-                provider.withCodedCandidateVectors(scratch.baseVec);
-            }
-        }
-        provider.retainDiverse(
-                scratch.candSrc,
-                scratch.candNode,
-                scratch.candScore,
-                order,
-                candSize,
-                maxDegrees.get(0),
-                selected,
-                scratch.tmpVec,
-                scratch.gs
-        );
+        // candidates decoded from the wide code are thresholded with their decoded score (see DiversitySelection)
+        var selected = retainDiverse(scratch, candSize, maxDegrees.get(0), codedDiversity);
 
         // Reverse-edge propagation (as in single-graph Vamana insertion): this node offers
         // itself only to the cross-source neighbors its own selection KEPT, not to everything
@@ -1750,8 +1725,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     remappers.get(selected.sourceIdx[k])
                             .oldToNew(selected.nodes[k]);
         }
-
-        int newOrdinal = remappers.get(sourceIdx).oldToNew(node);
 
         return writer.writeInlineNodeRecord(
                 newOrdinal,
@@ -1781,16 +1754,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         while (it.hasNext()) {
             int nb = it.nextInt();
             if (!alive.get(nb)) continue;
-            if (needVecs) {
-                view.getVectorInto(nb, scratch.tmpVec, 0);
-                selected.add(sourceIdx, view, nb, 0f, scratch.tmpVec);
-            } else {
-                selected.sourceIdx[selected.size] = sourceIdx;
-                selected.views[selected.size] = view;
-                selected.nodes[selected.size] = nb;
-                selected.scores[selected.size] = 0f;
-                selected.size++;
-            }
+            if (needVecs) view.getVectorInto(nb, scratch.tmpVec, 0);
+            selected.add(sourceIdx, view, nb, 0f, needVecs ? scratch.tmpVec : null);
         }
         for (int k = 0; k < selected.size; k++) {
             selected.nodes[k] = mapper.oldToNew(selected.nodes[k]);
@@ -1857,12 +1822,11 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             int offersStart = candSize;
             candSize = reverseCandidates.appendTo(sourceIdx, remappers.get(sourceIdx).oldToNew(node),
                     scratch.candSrc, scratch.candNode, scratch.candScore, candSize);
-            // Offers carry the exact score their offerer computed; their pairwise diversity checks
-            // run on codes, so their vectors are never read here.
-            if (exactMode && candidateStore != null) {
-                // full-precision merge: the offerer's vector comes from the vector store
+            // Offers carry the exact score their offerer computed; for the diversity test their vectors are decoded
+            // from the wide code, never read
+            if (codedDiversity) {
                 for (int i = offersStart; i < candSize; i++) {
-                    scratch.div.decode(remappers.get(scratch.candSrc[i]).oldToNew(scratch.candNode[i]), scratch.candVec[i]);
+                    decodeWide(scratch, remappers.get(scratch.candSrc[i]).oldToNew(scratch.candNode[i]), scratch.candVec[i]);
                     scratch.candHasVec[i] = true;
                 }
             }
@@ -1879,25 +1843,37 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                                      OnDiskGraphIndex.View searchView, FixedBitSet indexAlive,
                                      VectorFloat<?> baseVec, Scratch scratch, int candSize) {
         var it = searchView.getNeighborsIterator(level, node);
-        final boolean wide = level == 0 && candidateStore != null;
-        final OrdinalMapper mapper = wide ? remappers.get(sourceIdx) : null;
+        final boolean coded = level == 0 && codedDiversity;
+        final OrdinalMapper mapper = coded ? remappers.get(sourceIdx) : null;
+        final int from = candSize;
         while (it.hasNext()) {
             int nb = it.nextInt();
             if (!indexAlive.get(nb)) continue;
-
-            if (wide) {
-                VectorFloat<?> v = scratch.candVec[candSize];
-                scratch.div.decode(mapper.oldToNew(nb), v);
+            if (coded) {
+                decodeWide(scratch, mapper.oldToNew(nb), scratch.candVec[candSize]);
                 scratch.candHasVec[candSize] = true;
-                scratch.candScore[candSize] = similarityFunction.compare(baseVec, v);
-                l0WideScores.increment();
-            } else {
-                searchView.getVectorInto(nb, scratch.tmpVec, 0);
-                scratch.candScore[candSize] = similarityFunction.compare(baseVec, scratch.tmpVec);
             }
             scratch.candSrc[candSize] = sourceIdx;
             scratch.candNode[candSize] = nb;
             candSize++;
+        }
+        // At level 0 with a wide code, a retained neighbour is scored against its decoded vector (the code's
+        // reconstruction, centroid included: the similarity's own scale, so it sorts with the exact scores of the
+        // other candidates), and no neighbour vector is read; otherwise through the view's bulk read-and-score, as the
+        // search path scores an expansion's neighbours (same value per pair as one at a time, by its contract).
+        final int cnt = candSize - from;
+        if (cnt > 0) {
+            float[] scores = scratch.bulkScores(cnt);
+            if (coded) {
+                VectorFloat<?>[] vecs = scratch.bulkVecs(cnt);
+                for (int i = 0; i < cnt; i++) vecs[i] = scratch.candVec[from + i];
+                similarityFunction.compare(baseVec, vecs, cnt, scores);
+            } else {
+                int[] ids = scratch.bulkIds(cnt);
+                for (int i = 0; i < cnt; i++) ids[i] = scratch.candNode[from + i];
+                searchView.similarityTo(baseVec, similarityFunction, ids, cnt, scores);
+            }
+            System.arraycopy(scores, 0, scratch.candScore, from, cnt);
         }
         return candSize;
     }
@@ -1967,10 +1943,11 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 int newOrd = (int) key;
                 scratch.candSrc[candSize] = targetIdx;
                 scratch.candNode[candSize] = mapper.newToOld(newOrd);
-                scratch.div.decode(newOrd, scratch.candVec[candSize]);
-                scratch.candHasVec[candSize] = true;
-                scratch.candScore[candSize] = Float.intBitsToFloat((int) (key >>> 32));
-                l0WideScores.increment();
+                if (codedDiversity) {
+                    decodeWide(scratch, newOrd, scratch.candVec[candSize]);
+                    scratch.candHasVec[candSize] = true;
+                }
+                scratch.candScore[candSize] = NumericUtils.sortableIntToFloat((int) (key >>> 32));
                 candSize++;
             }
         return candSize;
@@ -1992,10 +1969,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 sources.get(sourceIdx),
                 sourceIdx,
                 searchView,
-                baseVec,
-                scratch.tmpVec,
-                similarityFunction,
-                params.pq
+                baseVec
         );
 
         if (level == 0) {
@@ -2008,15 +1982,14 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     ssp, params.searchTopK, params.searchTopK,
                     Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, indexAlive
             );
+            int from = candSize;
             for (var r : results.getNodes()) {
                 scratch.candSrc[candSize] = sourceIdx;
                 scratch.candNode[candSize] = r.node;
-                scratch.candScore[candSize] =
-                        params.compressedPrecision
-                                ? rescore(searchView, r.node, baseVec, scratch.tmpVec)
-                                : r.score;
+                scratch.candScore[candSize] = r.score;
                 candSize++;
             }
+            if (params.compressedPrecision) rescoreExact(searchView, baseVec, scratch, from, candSize);
         } else {
             var entry = searchView.entryNode();
             if (level > entry.level) return candSize;
@@ -2042,16 +2015,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     candSize
             );
 
-            if (params.compressedPrecision) {
-                for (int i = prev_candSize; i < candSize; i++) {
-                    scratch.candScore[i] = rescore(
-                            searchView,
-                            scratch.candNode[i],
-                            baseVec,
-                            scratch.tmpVec
-                    );
-                }
-            }
+            if (params.compressedPrecision) rescoreExact(searchView, baseVec, scratch, prev_candSize, candSize);
         }
 
         return candSize;
@@ -2113,12 +2077,14 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         final float[] sc;
         final boolean[] expanded;
         final int[] nbPos;
+        final float[] nbScores;
 
         BeamState(int ef, int stride) {
             pos = new int[ef];
             sc = new float[ef];
             expanded = new boolean[ef];
             nbPos = new int[stride];
+            nbScores = new float[stride];
         }
     }
 
@@ -2129,6 +2095,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         final float[] sc = state.sc;
         final boolean[] expanded = state.expanded;
         final int[] nbPos = state.nbPos;
+        final float[] nbScores = state.nbScores;
         visited.clear();
         int size = 0, scoredCount = 0;
         int worst = -1;                      // index of the beam's worst entry once the beam is full; -1 = unknown
@@ -2144,15 +2111,17 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             if (bi < 0) break;
             expanded[bi] = true;
             int p = pos[bi];
-            // score the unvisited neighbours in one tight loop first (their cache misses overlap)
+            // gather the unvisited neighbours, then score them in one bulk call (several per pass, their
+            // memory loads overlapped), as the search path scores an expansion's neighbours
             int cnt = 0;
             for (int j = 0; j < stride; j++) {
                 int np = adj[p * stride + j];
                 if (np < 0) break;
                 if (visited.add(np)) nbPos[cnt++] = np;
             }
+            scorer.scoreBulk(level, nbPos, cnt, nbScores);
             for (int j = 0; j < cnt; j++) {
-                scored[scoredCount + j] = packScored(scorer.score(level, nbPos[j]), nbPos[j]);
+                scored[scoredCount + j] = packScored(nbScores[j], nbPos[j]);
             }
             for (int j = 0; j < cnt; j++) {
                 long key = scored[scoredCount + j];
@@ -2192,15 +2161,17 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     }
 
     /**
-     * Recomputes the exact similarity between the base vector and a node's vector, used to
-     * rerank approximate PQ-scored search results.
+     * Replaces the approximate scores of candidates {@code [from, to)} with exact ones, read and scored in
+     * bulk through the view (the same value per pair as one read-and-compare at a time, by its contract).
      */
-    private float rescore(OnDiskGraphIndex.View view,
-                         int node,
-                         VectorFloat<?> base,
-                         VectorFloat<?> tmp) {
-        view.getVectorInto(node, tmp, 0);
-        return similarityFunction.compare(base, tmp);
+    private void rescoreExact(OnDiskGraphIndex.View view, VectorFloat<?> base, Scratch scratch, int from, int to) {
+        int cnt = to - from;
+        if (cnt <= 0) return;
+        int[] ids = scratch.bulkIds(cnt);
+        float[] scores = scratch.bulkScores(cnt);
+        System.arraycopy(scratch.candNode, from, ids, 0, cnt);
+        view.similarityTo(base, similarityFunction, ids, cnt, scores);
+        System.arraycopy(scores, 0, scratch.candScore, from, cnt);
     }
 
     private static void writeFully(FileChannel fc, ByteBuffer b, long pos) throws IOException {
@@ -2330,103 +2301,39 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                                                               OnDiskGraphIndex searchSource,
                                                               int searchSourceIdx,
                                                               OnDiskGraphIndex.View searchView,
-                                                              VectorFloat<?> baseVec,
-                                                              VectorFloat<?> tmpVec,
-                                                              VectorSimilarityFunction similarityFunction,
-                                                              ProductQuantization mergedPq) {
+                                                              VectorFloat<?> baseVec) {
+        // Exact scores come from the search path's own score function over the source's view, so the
+        // searcher scores a node's neighbours in bulk (RandomAccessVectorValues.similarityTo) as it does
+        // for any other on-disk search, and any change to that path reaches the merge unchanged.
+        var exact = (ScoreFunction.ExactScoreFunction) DefaultSearchScoreProvider.exact(baseVec, similarityFunction, searchView).scoreFunction();
         if (compressedPrecision && searchSource.getFeatures().containsKey(FeatureId.FUSED_PQ)) {
-            ScoreFunction.ExactScoreFunction reranker =
-                node2 -> {
-                    searchView.getVectorInto(node2, tmpVec, 0);
-                    return similarityFunction.compare(baseVec, tmpVec);
-                };
-            var asf = ((FusedPQ) searchSource.getFeatures().get(FeatureId.FUSED_PQ)).approximateScoreFunctionFor(baseVec, similarityFunction, searchView, reranker);
+            var asf = ((FusedPQ) searchSource.getFeatures().get(FeatureId.FUSED_PQ)).approximateScoreFunctionFor(baseVec, similarityFunction, searchView, exact);
 
             return new DefaultSearchScoreProvider(asf);
         }
-        // Sidecar parity: no fused feature, but the merged code cache exists (built by the
-        // sidecar strategy's pre-encode pass). Score approximately from the cache via a per-query
-        // PQ lookup table, rerank exactly from inline vectors — same economics as fused mode
-        // without touching the fused code path.
-        PreEncodedCodeCache sidecarCache = activeSidecarStrategy.getCodeCache();
-        if (compressedPrecision && sidecarCache != null && mergedPq != null
-                && lutSupported(similarityFunction)) {
-            // Single-arg provider, mirroring the fused branch: candidates are exact-rescored
-            // downstream (compressedPrecision gates), and an in-search reranker would consume
-            // the approximate-results queue those collection paths read.
-            var asf = cacheLutScoreFunction(baseVec, similarityFunction, mergedPq, sidecarCache,
-                    remappers.get(searchSourceIdx), liveNodes.get(searchSourceIdx));
-            return new DefaultSearchScoreProvider(asf);
+        // Sidecar parity: no fused feature, but the merged code cache exists (built by the sidecar strategy's
+        // pre-encode pass). Score approximately from the cache through PQVectors' per-query lookup table, the search
+        // path's own decoder, and rerank exactly from inline vectors downstream (compressedPrecision gates) -- same
+        // economics as fused mode. Single-arg provider, mirroring the fused branch: an in-search reranker would
+        // consume the approximate-results queue the collection paths read.
+        if (compressedPrecision && sidecarCodes != null) {
+            var codeScores = sidecarCodes.precomputedScoreFunctionFor(baseVec, similarityFunction);
+            OrdinalMapper mapper = remappers.get(searchSourceIdx);
+            FixedBitSet alive = liveNodes.get(searchSourceIdx);
+            // Dead nodes have no merged ordinal (and no cached code); the search may still traverse them. Score them
+            // at the floor: they are excluded from results by the alive filter, and candidates are exact-rescored
+            // before diversity regardless (below every live node: scores may be negative since #848).
+            return new DefaultSearchScoreProvider((ScoreFunction.ApproximateScoreFunction) node ->
+                    alive.get(node) ? codeScores.similarityTo(mapper.oldToNew(node)) : Float.NEGATIVE_INFINITY);
         }
 
-        var sf = new ScoreFunction.ExactScoreFunction() {
-            @Override
-            public float similarityTo(int node2) {
-                searchView.getVectorInto(node2, tmpVec, 0);
-                return similarityFunction.compare(baseVec, tmpVec);
-            }
-        };
-        return new DefaultSearchScoreProvider(sf);
-    }
-
-    private static boolean lutSupported(VectorSimilarityFunction f) {
-        return f == VectorSimilarityFunction.DOT_PRODUCT || f == VectorSimilarityFunction.EUCLIDEAN;
+        return new DefaultSearchScoreProvider(exact);
     }
 
     /**
-     * Per-query PQ lookup-table scorer over the merged pre-encode cache: the query's partial sums
-     * over the codebooks ({@link ProductQuantization#calculatePartialSums}), assembled per source-graph
-     * node from its cached code. Similarity conversion mirrors {@link VectorSimilarityFunction}:
-     * DOT_PRODUCT (1+dot)/2, EUCLIDEAN 1/(1+d^2).
-     */
-    private ScoreFunction.ApproximateScoreFunction cacheLutScoreFunction(VectorFloat<?> query,
-                                                                         VectorSimilarityFunction f,
-                                                                         ProductQuantization pq,
-                                                                         PreEncodedCodeCache cache,
-                                                                         OrdinalMapper mapper,
-                                                                         FixedBitSet alive) {
-        final int msub = pq.getSubspaceCount();
-        final int clusters = pq.getClusterCount();
-        // Center-adjusted PQ encodes (v - globalCentroid). For EUCLIDEAN, center the query so
-        // per-subspace distances compose; for DOT, score subspaces against the raw query and add
-        // the constant dot(query, centroid) term.
-        final VectorFloat<?> center = pq.getGlobalCentroid();
-        final boolean dot = f == VectorSimilarityFunction.DOT_PRODUCT;
-        VectorFloat<?> q = query;
-        float dotConstant = 0;
-        if (center != null) {
-            if (dot) {
-                dotConstant = VectorUtil.dotProduct(query, center);
-            } else {
-                q = VectorUtil.sub(query, center);
-            }
-        }
-        final VectorFloat<?> partialSums = vectorTypeSupport.createFloatVector(msub * clusters);
-        pq.calculatePartialSums(q, f, partialSums);
-        final ByteSequence<?> code = vectorTypeSupport.createByteSequence(cache.codeSize());
-        final byte[] codeBytes = code.get() instanceof byte[] ? (byte[]) code.get() : new byte[cache.codeSize()];
-        final int[] gatherScratch = VectorUtil.gatherScratch(); // this thread's, as the search using it
-        final float constant = dotConstant;
-        return node -> {
-            // Dead nodes have no merged ordinal (and no cached code); the search may still
-            // traverse them. Score them at the floor: they are excluded from results by the
-            // alive filter, and candidates are exact-rescored before diversity regardless.
-            if (!alive.get(node)) {
-                return 0f;
-            }
-            cache.get(mapper.oldToNew(node), codeBytes);
-            if (codeBytes != code.get()) {
-                for (int m = 0; m < msub; m++) code.set(m, codeBytes[m]);
-            }
-            float sum = VectorUtil.assembleAndSum(partialSums, clusters, code, 0, msub, gatherScratch);
-            return dot ? (1 + sum + constant) / 2 : 1 / (1 + sum);
-        };
-    }
-
-    /**
-     * Estimates the RAM usage of this compactor instance.
-     * Accounts for data structures used during compaction including bitsets, remappers,
-     * executor overhead, and per-thread scratch space.
+     * Heap the compactor holds: the inputs' live-node bitsets and ordinal tables, and, while a compaction runs, the
+     * merged upper layers and cell tables, the reverse-candidate buffer, the exact join, and the worker threads'
+     * scratch. Each component reports its own arrays; memory-mapped stores count only their on-heap handles.
      */
     @Override
     public long ramBytesUsed() {
@@ -2545,47 +2452,41 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     }
 
     /**
-     * Sorts an index array by descending score values using quicksort.
+     * Diversity selection over the scratch's gathered candidates through the builder's provider (see
+     * {@link DiversitySelection}): every candidate's vector is made present first (the decoded ones are; the others
+     * are read from their source), then the selected candidates fill the scratch's selected cache in score order.
+     * With {@code coded}, a decoded candidate is thresholded with its decoded score.
      */
-    private static void sortOrderByScoreDesc(int[] order, float[] score, int size) {
-        quicksort(order, score, 0, size - 1);
-    }
-
-    /**
-     * Tail-recursive quicksort implementation for sorting by score in descending order.
-     */
-    private static void quicksort(int[] order, float[] score, int lo, int hi) {
-        while (lo < hi) {
-            int p = partition(order, score, lo, hi);
-            // recurse smaller side first (limits stack)
-            if (p - lo < hi - p) {
-                quicksort(order, score, lo, p - 1);
-                lo = p + 1;
-            } else {
-                quicksort(order, score, p + 1, hi);
-                hi = p - 1;
+    private SelectedVecCache retainDiverse(Scratch scratch, int candSize, int maxDegree, boolean coded) {
+        SelectedVecCache selected = scratch.selectedCache;
+        selected.reset();
+        if (candSize == 0) return selected;
+        for (int ci = 0; ci < candSize; ci++) {
+            if (!scratch.candHasVec[ci]) {
+                if (candidateStore != null && exactMode) {
+                    // the vector store, in merged order, rather than a random read of the source
+                    if (scratch.rows == null) scratch.rows = new StoreRowReader(candidateStore, dimension);
+                    scratch.rows.read(remappers.get(scratch.candSrc[ci]).oldToNew(scratch.candNode[ci]), scratch.candVec[ci]);
+                } else {
+                    ((OnDiskGraphIndex.View) scratch.gs[scratch.candSrc[ci]].getView()).getVectorInto(scratch.candNode[ci], scratch.candVec[ci], 0);
+                }
             }
         }
+        int k = scratch.diversity.select(scratch.candSrc, scratch.candNode, scratch.candScore, coded ? scratch.candHasVec : null,
+                                         scratch.baseVec, candSize, maxDegree, scratch.chosen);
+        for (int i = 0; i < k; i++) {
+            int ci = scratch.chosen[i];
+            selected.add(scratch.candSrc[ci], (OnDiskGraphIndex.View) scratch.gs[scratch.candSrc[ci]].getView(),
+                         scratch.candNode[ci], scratch.candScore[ci], scratch.candVec[ci]);
+        }
+        return selected;
     }
 
-    /**
-     * Partitions the order array for quicksort using descending score comparison.
-     */
-    private static int partition(int[] order, float[] score, int lo, int hi) {
-        float pivot = score[order[hi]];
-        int i = lo;
-        for (int j = lo; j < hi; j++) {
-            if (score[order[j]] > pivot) { // DESC
-                int t = order[i];
-                order[i] = order[j];
-                order[j] = t;
-                i++;
-            }
-        }
-        int t = order[i];
-        order[i] = order[hi];
-        order[hi] = t;
-        return i;
+    /** Decodes the wide code of merged ordinal {@code newOrd} into {@code dst}: the reconstruction, centroid added back. */
+    private void decodeWide(Scratch scratch, int newOrd, VectorFloat<?> dst) {
+        ByteSequence<?> code = scratch.wideCode(pqWide.getSubspaceCount());
+        diversityCache.get(newOrd, scratch.wideCodeBytes);
+        pqWide.decode(code, dst);
     }
 
     static final class WriteResult {
@@ -2614,41 +2515,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             this.pqCode = pqCode == null ? null : pqCode.copy();
         }
     };
-
-    /** Array-backed OrdinalMapper for one source of the compactor-assigned similarity mapping. */
-    private static final class ArrayOrdinalMapper implements OrdinalMapper {
-        private final int src;
-        private final int[] oldToNew;      // per-source, indexed by old ordinal
-        private final int[] newToOldAll;   // global, indexed by new ordinal
-        private final int[] newToSrcAll;   // global, indexed by new ordinal
-        private final int maxOrdinal;
-
-        ArrayOrdinalMapper(int src, int[] oldToNew, int[] newToOldAll, int[] newToSrcAll, int maxOrdinal) {
-            this.src = src;
-            this.oldToNew = oldToNew;
-            this.newToOldAll = newToOldAll;
-            this.newToSrcAll = newToSrcAll;
-            this.maxOrdinal = maxOrdinal;
-        }
-
-        @Override
-        public int maxOrdinal() {
-            return maxOrdinal;
-        }
-
-        @Override
-        public int oldToNew(int oldOrdinal) {
-            return oldToNew[oldOrdinal];
-        }
-
-        @Override
-        public int newToOld(int newOrdinal) {
-            if (newOrdinal < 0 || newOrdinal >= newToSrcAll.length || newToSrcAll[newOrdinal] != src) {
-                return OMITTED;
-            }
-            return newToOldAll[newOrdinal];
-        }
-    }
 
     /**
      * Builds the compactor-assigned ordinal mapping. Live nodes are numbered source by source in
@@ -2825,7 +2691,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         this.maxOrdinal = next - 1;
         List<OrdinalMapper> mappers = new ArrayList<>(numSources);
         for (int s = 0; s < numSources; s++) {
-            mappers.add(new ArrayOrdinalMapper(s, oldToNewPerSource[s], newToOldAll, newToSrcAll, maxOrdinal));
+            mappers.add(new OrdinalMapper.ArrayMapper(s, oldToNewPerSource[s], newToOldAll, newToSrcAll, maxOrdinal));
         }
         log.info("Region ordinals assigned ({}): {} ordinals across {} sources in {} ms", regionMode ? "region order" : "PQ-prefix order",
                 next, numSources, (System.nanoTime() - t0) / 1_000_000);
@@ -2982,7 +2848,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     sc.cellScorer = cellMap.scorer();
                     sc.probeCells = new int[beamScoredCapacity(CELL_PROBE_EF, cellMap.degree[1])];
                 }
-                if (sc.wide == null) sc.wide = new WideDecoder(candidateStore, exactMode, pqWide, dimension);
+                if (sc.rows == null) sc.rows = new StoreRowReader(candidateStore, dimension);
                 long[][] pairs = pairsByTask[task];
                 int[] count = countByTask[task];
                 for (int t = 0; t < j.targets; t++) pairs[t] = new long[Math.max(64, (to - from) * 6)];
@@ -2999,9 +2865,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                             bufHi = newOrd + rows;
                             directBytes.add((long) rows * readRowBytes);
                         }
-                        sc.wide.decode(buf, bufBase + (newOrd - bufLo) * readRowBytes, q);
+                        sc.rows.read(buf, bufBase + (newOrd - bufLo) * readRowBytes, q);
                     } else {
-                        sc.wide.decode(newOrd, q);
+                        sc.rows.read(newOrd, q);
                     }
                     queries[i] = q;
                     queryNorm2[i] = needNorms ? VectorUtil.dotProduct(q, q) : 0f;
@@ -3041,6 +2907,18 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             if (ti < 0) continue;
             int total = 0;
             for (int c = 0; c < tasks1; c++) total += countByTask[c][ti];
+            if (total == 0) { for (int c = 0; c < tasks1; c++) pairsByTask[c][ti] = null; continue; }
+            // Each task's pairs are sorted in place, in parallel, and the sorted runs merged by cell partition into the
+            // target's table: the table exists at most twice (runs + merged), never with a concatenation copy or a
+            // parallel sort's scratch on top, which is what the walk's pair budget accounts for.
+            final long[][] runs = new long[tasks1][]; final int[] runCounts = new int[tasks1];
+            List<Callable<Void>> sorts = new ArrayList<>();
+            for (int c = 0; c < tasks1; c++) {
+                runs[c] = pairsByTask[c][ti]; runCounts[c] = countByTask[c][ti];
+                final int rc = c;
+                if (runCounts[c] > 0) sorts.add(() -> { Arrays.sort(runs[rc], 0, runCounts[rc]); return null; });
+            }
+            joinAll(sorts);
             final long[] pairs = new long[total];
             int at = 0;
             for (int c = 0; c < tasks1; c++) {
@@ -3068,7 +2946,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 p = q;
                 phase2.add(() -> {
                     Scratch sc = scratchLocal.get();
-                    if (sc.wide == null) sc.wide = new WideDecoder(candidateStore, exactMode, pqWide, dimension);
+                    if (sc.rows == null) sc.rows = new StoreRowReader(candidateStore, dimension);
                     final VectorFloat<?> tmp = sc.tmpVec;
                     final VectorFloat<?>[] chunkQueries = new VectorFloat<?>[EXACT_QUERY_CHUNK];
                     final float[] chunkScores = new float[EXACT_QUERY_CHUNK];
@@ -3115,9 +2993,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                                         bufHi = newOrd + rows;
                                         read += (long) rows * readRowBytes;
                                     }
-                                    sc.wide.decode(buf, bufBase + (newOrd - bufLo) * readRowBytes, tmp);
+                                    sc.rows.read(buf, bufBase + (newOrd - bufLo) * readRowBytes, tmp);
                                 } else {
-                                    sc.wide.decode(newOrd, tmp);
+                                    sc.rows.read(newOrd, tmp);
                                 }
                                 VectorUtil.dotProductMulti(tmp, chunkQueries, cn, chunkScores);
                                 float vNorm2 = needNorms ? VectorUtil.dotProduct(tmp, tmp) : 0f;
@@ -3175,10 +3053,11 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         final VectorFloat<?> tmpVec, baseVec;
         final GraphSearcher[] gs;
         final ByteSequence<?> pqCode;
-        WideDecoder wide;               // decodes the scan store (raw vectors in exact mode) for the walk
-        WideDecoder div;                // decodes the diversity representation into candVec slots
-        final VectorFloat<?>[] candVec; // per-candidate decoded vector (wide code), used for scoring and diversity
+        StoreRowReader rows;            // reads the scan store's rows (the vectors themselves) for the walk
+        final VectorFloat<?>[] candVec; // per-candidate vector (decoded from the wide code at level 0), for scoring and diversity
         final boolean[] candHasVec;
+        byte[] wideCodeBytes;           // one wide code read from the cache, and the provider's sequence over it
+        private ByteSequence<?> wideCode;
         // cell join state (allocated on first use)
         HubMap.Scorer cellScorer;
         int[] probeCells;
@@ -3188,11 +3067,23 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         BeamState beamState;    // the probe beam's working arrays
         int probeNode = -1, probeSrc = -1;
         int[] finalizeOrds;     // full-precision merge: the batch's candidate rows, for the ordered prefetch
+        // diversity through the builder's provider (see DiversitySelection) and the chosen indexes
+        final DiversitySelection diversity;
+        final int[] chosen;
+        // buffers for scoring a node's retained neighbours in bulk (sized to the largest request so far)
+        private float[] bulkScores; private int[] bulkIds; private VectorFloat<?>[] bulkVecs;
+        VectorFloat<?>[] bulkVecs(int n) { if (bulkVecs == null || bulkVecs.length < n) bulkVecs = new VectorFloat<?>[Math.max(n, 64)]; return bulkVecs; }
+        ByteSequence<?> wideCode(int size) {
+            if (wideCode == null) { wideCodeBytes = new byte[size]; wideCode = vectorTypeSupport.createByteSequence(wideCodeBytes); }
+            return wideCode;
+        }
+        float[] bulkScores(int n) { if (bulkScores == null || bulkScores.length < n) bulkScores = new float[Math.max(n, 64)]; return bulkScores; }
+        int[] bulkIds(int n) { if (bulkIds == null || bulkIds.length < n) bulkIds = new int[Math.max(n, 64)]; return bulkIds; }
 
         /**
          * Constructs scratch space with buffers sized for the maximum expected candidates and degree.
          */
-        Scratch(int maxCandidateSize, int maxDegree, int dimension, List<OnDiskGraphIndex> sources, ProductQuantization pq) {
+        Scratch(int maxCandidateSize, int maxDegree, int dimension, List<OnDiskGraphIndex> sources, ProductQuantization pq, VectorSimilarityFunction vsf) {
             this.candSrc = new int[maxCandidateSize];
             this.candNode = new int[maxCandidateSize];
             this.candScore = new float[maxCandidateSize];
@@ -3201,6 +3092,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 candVec[i] = vectorTypeSupport.createFloatVector(dimension);
             }
             this.candHasVec = new boolean[maxCandidateSize];
+            this.chosen = new int[maxCandidateSize];
+            this.diversity = new DiversitySelection(vsf, DIVERSITY_ALPHA, candVec);
             this.selectedCache = new SelectedVecCache(maxDegree, dimension);
             this.tmpVec = vectorTypeSupport.createFloatVector(dimension);
             this.baseVec = vectorTypeSupport.createFloatVector(dimension);
