@@ -268,6 +268,7 @@ public final class PanamaAllocationProbe {
             var sf = pqv.precomputedScoreFunctionFor(queries[i & 15], vsf);
             float sum = 0;
             for (int node = 0; node < 16; node++) sum += sf.similarityTo((i * 31 + node * 97) % count);
+            sf.release(); // gives the query table back, as a search's end does
             return sum;
         };
         // The decoder and its centered copy of the query (header, array, wrapper), with room to spare.

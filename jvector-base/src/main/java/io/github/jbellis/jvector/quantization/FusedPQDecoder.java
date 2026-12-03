@@ -19,6 +19,7 @@ package io.github.jbellis.jvector.quantization;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.disk.feature.FusedFeature;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.util.ScratchBuffers;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
@@ -36,10 +37,11 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
     protected final ExactScoreFunction esf;
     // connected to the Graph View by caller
     protected final FusedPQ.PackedNeighbors packedNeighbors;
-    // caller passes this to us for re-use across calls
-    protected final ByteSequence<?> neighborCodes;
-    // decoder state
-    protected final VectorFloat<?> partialSums;
+    // the caller's buffer, or one borrowed for this search when the caller passes none; null once released
+    protected ByteSequence<?> neighborCodes;
+    private final boolean borrowedNeighborCodes;
+    // decoder state; borrowed for this search, null once released
+    protected VectorFloat<?> partialSums;
     protected final VectorSimilarityFunction vsf;
     protected int origin;
     // this thread's gather scratch, taken once like partialSums (see VectorUtil.gatherScratch)
@@ -55,17 +57,31 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
         this.query = query;
         this.esf = esf;
         this.packedNeighbors = packedNeighbors;
-        this.neighborCodes = neighborCodes;
+        this.borrowedNeighborCodes = neighborCodes == null;
+        this.neighborCodes = neighborCodes != null ? neighborCodes
+                             : ScratchBuffers.borrowBytes(pq.compressedVectorSize() * packedNeighbors.maxDegree());
         this.vsf = vsf;
         this.origin = -1;
 
         // compute partialSums
         // cosine similarity is a special case where we need to compute the squared magnitude of the query
         // in the same loop, so we skip this and compute it in the cosine constructor
-        partialSums = pq.reusablePartialSums();
+        partialSums = pq.borrowPartialSums();
         if (vsf != VectorSimilarityFunction.COSINE) {
             pq.calculateCenteredPartialSums(query, vsf, partialSums);
         }
+    }
+
+    @Override
+    public void release() {
+        VectorFloat<?> table = partialSums;
+        if (table == null) return;
+        partialSums = null;
+        ByteSequence<?> codes = neighborCodes;
+        neighborCodes = null;
+        origin = -1;
+        ScratchBuffers.giveBack(table);
+        if (borrowedNeighborCodes) ScratchBuffers.giveBack(codes);
     }
 
     @Override

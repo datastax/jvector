@@ -16,6 +16,7 @@
 package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.util.ScratchBuffers;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
@@ -27,20 +28,28 @@ import io.github.jbellis.jvector.vector.types.VectorFloat;
 abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
 
     protected final PQVectors cv;
+    protected VectorFloat<?> partialSums; // the query table, borrowed for this search; null once released
 
     protected PQDecoder(PQVectors cv) {
         this.cv = cv;
     }
 
+    @Override
+    public void release() {
+        VectorFloat<?> table = partialSums;
+        if (table == null) return;
+        partialSums = null;
+        ScratchBuffers.giveBack(table);
+    }
+
     protected static abstract class CachingDecoder extends PQDecoder {
-        protected final VectorFloat<?> partialSums;
         // this thread's gather scratch, taken once like partialSums (see VectorUtil.gatherScratch)
         protected final int[] gatherScratch = VectorUtil.gatherScratch();
 
         protected CachingDecoder(PQVectors cv, VectorFloat<?> query, VectorSimilarityFunction vsf) {
             super(cv);
             var pq = this.cv.pq;
-            partialSums = cv.reusablePartialSums();
+            partialSums = cv.borrowPartialSums();
 
             pq.calculateCenteredPartialSums(query, vsf, partialSums);
         }
@@ -87,7 +96,6 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
     }
 
     static class CosineDecoder extends PQDecoder {
-        protected final VectorFloat<?> partialSums;
         protected final VectorFloat<?> aMagnitude;
         protected final float bMagnitude;
         // this thread's gather scratch, taken once like partialSums (see VectorUtil.gatherScratch)
@@ -102,7 +110,7 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
 
 
             // Compute and cache partial sums and magnitudes for query vector
-            partialSums = cv.reusablePartialSums();
+            partialSums = cv.borrowPartialSums();
 
             // As the other decoders: the table and the magnitude of query - globalCentroid, without a centered copy
             VectorFloat<?> center = pq.globalCentroid;
