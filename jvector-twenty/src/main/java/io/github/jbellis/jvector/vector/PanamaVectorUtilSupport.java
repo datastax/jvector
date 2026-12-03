@@ -4058,11 +4058,6 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     // deep below the decoder, where C2 can leave them as calls that put every centroid's vectors on the heap.
 
     @Override
-    public boolean supportsTransposedPartialSums() {
-        return true;
-    }
-
-    @Override
     public void calculatePartialSumsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
                                                int clusterCount, VectorFloat<?> query, VectorFloat<?> center,
                                                VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
@@ -4192,6 +4187,226 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                 ((FloatVector) PREFERRED_FLOAT_CLASS.cast(acc)).intoArray(out, outBase + c, mask);
             }
         }
+    }
+
+    @Override
+    public float closestCentroidsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
+                                            int clusterCount, VectorFloat<?> point, VectorFloat<?> center,
+                                            ByteSequence<?> codes) {
+        if (!(codes.get() instanceof byte[])) {
+            return VectorUtilSupport.super.closestCentroidsTransposed(transposed, subspaceSizes, subspaceOffsets, clusterCount, point,
+                                                    center, codes);
+        }
+        float[] t = arr(transposed), q = arr(point), mu = arr(center);
+        byte[] out = (byte[]) codes.get();
+        int subspaces = subspaceSizes.length, dimension = 0;
+        if (subspaceOffsets.length != subspaces) throw new IllegalArgumentException("subspace sizes and offsets differ in length");
+        if (clusterCount <= 0 || clusterCount > 256) throw new IllegalArgumentException("clusterCount must be in [1, 256]");
+        int widest = 0;
+        for (int m = 0; m < subspaces; m++) {
+            dimension = Math.max(dimension, subspaceSizes[m] + subspaceOffsets[m]);
+            widest = Math.max(widest, subspaceSizes[m]);
+        }
+        Objects.checkFromIndexSize(0, dimension, q.length);
+        Objects.checkFromIndexSize(0, dimension, mu.length);
+        Objects.checkFromIndexSize(0, Math.multiplyExact(clusterCount, dimension), t.length);
+        Objects.checkFromIndexSize(0, subspaces, codes.length());
+        if (ENCODE_WIDE && widest >= ENCODE_WIDE_SPECIES.length() && widest < 2 * ENCODE_WIDE_SPECIES.length())
+            return transposedClosestCentroidsWide(t, subspaceSizes, subspaceOffsets, clusterCount, q, mu, out, codes.offset());
+        return transposedClosestCentroids(t, subspaceSizes, subspaceOffsets, clusterCount, q, mu, out, codes.offset());
+    }
+
+    // The encode kernels' widths (see transposedClosestCentroids), with their classes for the casts at intrinsic sites.
+    private static final VectorSpecies<Float> ENCODE_SPECIES = FloatVector.SPECIES_128;
+    private static final Class<?> ENCODE_FLOAT_CLASS = ENCODE_SPECIES.vectorType();
+    private static final VectorSpecies<Float> ENCODE_WIDE_SPECIES = FloatVector.SPECIES_256;
+    private static final Class<?> ENCODE_WIDE_FLOAT_CLASS = ENCODE_WIDE_SPECIES.vectorType();
+    private static final boolean ENCODE_WIDE = FloatVector.SPECIES_PREFERRED.length() >= ENCODE_WIDE_SPECIES.length();
+    // Centroid numbers per lane and the step between groups, loaded as vectors: the scalar forms (addIndex, lanewise
+    // with a scalar) go through methods every vector shape shares, which some JVMs compile into their allocating
+    // fallback once other shapes have used them.
+    private static final float[] ENCODE_LANE_NUMBERS = {0, 1, 2, 3, 4, 5, 6, 7};
+    private static final float[] ENCODE_STEP = filled(ENCODE_SPECIES.length(), ENCODE_SPECIES.length());
+    private static final float[] ENCODE_WIDE_STEP = filled(ENCODE_WIDE_SPECIES.length(), ENCODE_WIDE_SPECIES.length());
+
+    private static float[] filled(int length, float value) {
+        float[] a = new float[length];
+        java.util.Arrays.fill(a, value);
+        return a;
+    }
+
+    /**
+     * The nearest centroid of each subspace from transposed codebooks, with the squared distances of
+     * {@link #transposedSquareSums} kept in registers instead of a table: four vectors of centroids are in flight, and
+     * each lane keeps its smallest distance and that centroid's index (a float, exact up to 2^24), updated only on a
+     * strictly smaller distance so it holds the lane's first nearest centroid. The subspace's nearest is the smallest
+     * index among the lanes holding the minimum. The last centroids use a masked vector. Compiled on its own (above
+     * C2's inline limit), with the species named directly, as the table bodies. It runs at 128 bits on every CPU, apart
+     * from the subspace widths that {@link #transposedClosestCentroidsWide} covers: an encode runs between other work on
+     * the same core, as in a graph insert, and dense wider multiply-adds there lower the core's clock for the code that
+     * follows.
+     */
+    private static float transposedClosestCentroids(float[] t, int[] subspaceSizes, int[] subspaceOffsets, int k,
+                                                    float[] q, float[] mu, byte[] out, int outOffset) {
+        final int lanes = ENCODE_SPECIES.length();
+        final FloatVector step = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_SPECIES, ENCODE_STEP, 0));
+        float total = 0;
+        for (int m = 0; m < subspaceSizes.length; m++) {
+            int size = subspaceSizes[m], offset = subspaceOffsets[m];
+            int base = k * offset;
+            FloatVector best = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.broadcast(ENCODE_SPECIES, Float.POSITIVE_INFINITY));
+            FloatVector bestIndex = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.zero(ENCODE_SPECIES));
+            FloatVector index = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_SPECIES, ENCODE_LANE_NUMBERS, 0));
+            int c = 0;
+            for (; c + 4 * lanes <= k; c += 4 * lanes) {
+                int row = base + c;
+                FloatVector x = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.broadcast(ENCODE_SPECIES, q[offset] - mu[offset]));
+                FloatVector d0 = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_SPECIES, t, row).lanewise(VectorOperators.SUB, x));
+                FloatVector d1 = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_SPECIES, t, row + lanes).lanewise(VectorOperators.SUB, x));
+                FloatVector d2 = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_SPECIES, t, row + 2 * lanes).lanewise(VectorOperators.SUB, x));
+                FloatVector d3 = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_SPECIES, t, row + 3 * lanes).lanewise(VectorOperators.SUB, x));
+                FloatVector acc0 = (FloatVector) ENCODE_FLOAT_CLASS.cast(d0.lanewise(VectorOperators.MUL, d0));
+                FloatVector acc1 = (FloatVector) ENCODE_FLOAT_CLASS.cast(d1.lanewise(VectorOperators.MUL, d1));
+                FloatVector acc2 = (FloatVector) ENCODE_FLOAT_CLASS.cast(d2.lanewise(VectorOperators.MUL, d2));
+                FloatVector acc3 = (FloatVector) ENCODE_FLOAT_CLASS.cast(d3.lanewise(VectorOperators.MUL, d3));
+                for (int d = 1; d < size; d++) {
+                    row += k;
+                    x = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.broadcast(ENCODE_SPECIES, q[offset + d] - mu[offset + d]));
+                    d0 = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_SPECIES, t, row).lanewise(VectorOperators.SUB, x));
+                    d1 = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_SPECIES, t, row + lanes).lanewise(VectorOperators.SUB, x));
+                    d2 = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_SPECIES, t, row + 2 * lanes).lanewise(VectorOperators.SUB, x));
+                    d3 = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_SPECIES, t, row + 3 * lanes).lanewise(VectorOperators.SUB, x));
+                    acc0 = (FloatVector) ENCODE_FLOAT_CLASS.cast(d0.lanewise(VectorOperators.FMA, d0, acc0));
+                    acc1 = (FloatVector) ENCODE_FLOAT_CLASS.cast(d1.lanewise(VectorOperators.FMA, d1, acc1));
+                    acc2 = (FloatVector) ENCODE_FLOAT_CLASS.cast(d2.lanewise(VectorOperators.FMA, d2, acc2));
+                    acc3 = (FloatVector) ENCODE_FLOAT_CLASS.cast(d3.lanewise(VectorOperators.FMA, d3, acc3));
+                }
+                var lt = acc0.compare(VectorOperators.LT, best);
+                best = (FloatVector) ENCODE_FLOAT_CLASS.cast(best.blend(acc0, lt));
+                bestIndex = (FloatVector) ENCODE_FLOAT_CLASS.cast(bestIndex.blend(index, lt));
+                index = (FloatVector) ENCODE_FLOAT_CLASS.cast(index.lanewise(VectorOperators.ADD, step));
+                lt = acc1.compare(VectorOperators.LT, best);
+                best = (FloatVector) ENCODE_FLOAT_CLASS.cast(best.blend(acc1, lt));
+                bestIndex = (FloatVector) ENCODE_FLOAT_CLASS.cast(bestIndex.blend(index, lt));
+                index = (FloatVector) ENCODE_FLOAT_CLASS.cast(index.lanewise(VectorOperators.ADD, step));
+                lt = acc2.compare(VectorOperators.LT, best);
+                best = (FloatVector) ENCODE_FLOAT_CLASS.cast(best.blend(acc2, lt));
+                bestIndex = (FloatVector) ENCODE_FLOAT_CLASS.cast(bestIndex.blend(index, lt));
+                index = (FloatVector) ENCODE_FLOAT_CLASS.cast(index.lanewise(VectorOperators.ADD, step));
+                lt = acc3.compare(VectorOperators.LT, best);
+                best = (FloatVector) ENCODE_FLOAT_CLASS.cast(best.blend(acc3, lt));
+                bestIndex = (FloatVector) ENCODE_FLOAT_CLASS.cast(bestIndex.blend(index, lt));
+                index = (FloatVector) ENCODE_FLOAT_CLASS.cast(index.lanewise(VectorOperators.ADD, step));
+            }
+            for (; c < k; c += lanes) {
+                var mask = ENCODE_SPECIES.indexInRange(c, k);
+                int row = base + c;
+                FloatVector diff = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_SPECIES, t, row, mask)
+                        .lanewise(VectorOperators.SUB, FloatVector.broadcast(ENCODE_SPECIES, q[offset] - mu[offset])));
+                FloatVector acc = (FloatVector) ENCODE_FLOAT_CLASS.cast(diff.lanewise(VectorOperators.MUL, diff));
+                for (int d = 1; d < size; d++) {
+                    row += k;
+                    diff = (FloatVector) ENCODE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_SPECIES, t, row, mask)
+                            .lanewise(VectorOperators.SUB, FloatVector.broadcast(ENCODE_SPECIES, q[offset + d] - mu[offset + d])));
+                    acc = (FloatVector) ENCODE_FLOAT_CLASS.cast(diff.lanewise(VectorOperators.FMA, diff, acc));
+                }
+                var lt = acc.compare(VectorOperators.LT, best, mask);
+                best = (FloatVector) ENCODE_FLOAT_CLASS.cast(best.blend(acc, lt));
+                bestIndex = (FloatVector) ENCODE_FLOAT_CLASS.cast(bestIndex.blend(index, lt));
+                index = (FloatVector) ENCODE_FLOAT_CLASS.cast(index.lanewise(VectorOperators.ADD, step));
+            }
+            float min = best.reduceLanes(VectorOperators.MIN);
+            var ties = best.compare(VectorOperators.EQ, min);
+            float nearest = FloatVector.broadcast(ENCODE_SPECIES, Float.POSITIVE_INFINITY)
+                    .blend(bestIndex, ties).reduceLanes(VectorOperators.MIN);
+            out[outOffset + m] = (byte) (int) nearest;
+            total += min;
+        }
+        return total;
+    }
+
+    /**
+     * {@link #transposedClosestCentroids} at 256 bits, for subspaces of 8 to 15 dimensions. The distance kernels run
+     * those subspaces at 256 bits, and an encode at the same width keeps the JVM to the vector shapes it already
+     * compiles for them: a third shape in the same hot code makes C2 box vectors.
+     */
+    private static float transposedClosestCentroidsWide(float[] t, int[] subspaceSizes, int[] subspaceOffsets, int k,
+                                                        float[] q, float[] mu, byte[] out, int outOffset) {
+        final int lanes = ENCODE_WIDE_SPECIES.length();
+        final FloatVector step = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_WIDE_SPECIES, ENCODE_WIDE_STEP, 0));
+        float total = 0;
+        for (int m = 0; m < subspaceSizes.length; m++) {
+            int size = subspaceSizes[m], offset = subspaceOffsets[m];
+            int base = k * offset;
+            FloatVector best = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.broadcast(ENCODE_WIDE_SPECIES, Float.POSITIVE_INFINITY));
+            FloatVector bestIndex = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.zero(ENCODE_WIDE_SPECIES));
+            FloatVector index = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_WIDE_SPECIES, ENCODE_LANE_NUMBERS, 0));
+            int c = 0;
+            for (; c + 4 * lanes <= k; c += 4 * lanes) {
+                int row = base + c;
+                FloatVector x = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.broadcast(ENCODE_WIDE_SPECIES, q[offset] - mu[offset]));
+                FloatVector d0 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_WIDE_SPECIES, t, row).lanewise(VectorOperators.SUB, x));
+                FloatVector d1 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_WIDE_SPECIES, t, row + lanes).lanewise(VectorOperators.SUB, x));
+                FloatVector d2 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_WIDE_SPECIES, t, row + 2 * lanes).lanewise(VectorOperators.SUB, x));
+                FloatVector d3 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_WIDE_SPECIES, t, row + 3 * lanes).lanewise(VectorOperators.SUB, x));
+                FloatVector acc0 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(d0.lanewise(VectorOperators.MUL, d0));
+                FloatVector acc1 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(d1.lanewise(VectorOperators.MUL, d1));
+                FloatVector acc2 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(d2.lanewise(VectorOperators.MUL, d2));
+                FloatVector acc3 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(d3.lanewise(VectorOperators.MUL, d3));
+                for (int d = 1; d < size; d++) {
+                    row += k;
+                    x = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.broadcast(ENCODE_WIDE_SPECIES, q[offset + d] - mu[offset + d]));
+                    d0 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_WIDE_SPECIES, t, row).lanewise(VectorOperators.SUB, x));
+                    d1 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_WIDE_SPECIES, t, row + lanes).lanewise(VectorOperators.SUB, x));
+                    d2 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_WIDE_SPECIES, t, row + 2 * lanes).lanewise(VectorOperators.SUB, x));
+                    d3 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_WIDE_SPECIES, t, row + 3 * lanes).lanewise(VectorOperators.SUB, x));
+                    acc0 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(d0.lanewise(VectorOperators.FMA, d0, acc0));
+                    acc1 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(d1.lanewise(VectorOperators.FMA, d1, acc1));
+                    acc2 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(d2.lanewise(VectorOperators.FMA, d2, acc2));
+                    acc3 = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(d3.lanewise(VectorOperators.FMA, d3, acc3));
+                }
+                var lt = acc0.compare(VectorOperators.LT, best);
+                best = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(best.blend(acc0, lt));
+                bestIndex = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(bestIndex.blend(index, lt));
+                index = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(index.lanewise(VectorOperators.ADD, step));
+                lt = acc1.compare(VectorOperators.LT, best);
+                best = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(best.blend(acc1, lt));
+                bestIndex = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(bestIndex.blend(index, lt));
+                index = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(index.lanewise(VectorOperators.ADD, step));
+                lt = acc2.compare(VectorOperators.LT, best);
+                best = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(best.blend(acc2, lt));
+                bestIndex = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(bestIndex.blend(index, lt));
+                index = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(index.lanewise(VectorOperators.ADD, step));
+                lt = acc3.compare(VectorOperators.LT, best);
+                best = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(best.blend(acc3, lt));
+                bestIndex = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(bestIndex.blend(index, lt));
+                index = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(index.lanewise(VectorOperators.ADD, step));
+            }
+            for (; c < k; c += lanes) {
+                var mask = ENCODE_WIDE_SPECIES.indexInRange(c, k);
+                int row = base + c;
+                FloatVector diff = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_WIDE_SPECIES, t, row, mask)
+                        .lanewise(VectorOperators.SUB, FloatVector.broadcast(ENCODE_WIDE_SPECIES, q[offset] - mu[offset])));
+                FloatVector acc = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(diff.lanewise(VectorOperators.MUL, diff));
+                for (int d = 1; d < size; d++) {
+                    row += k;
+                    diff = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(FloatVector.fromArray(ENCODE_WIDE_SPECIES, t, row, mask)
+                            .lanewise(VectorOperators.SUB, FloatVector.broadcast(ENCODE_WIDE_SPECIES, q[offset + d] - mu[offset + d])));
+                    acc = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(diff.lanewise(VectorOperators.FMA, diff, acc));
+                }
+                var lt = acc.compare(VectorOperators.LT, best, mask);
+                best = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(best.blend(acc, lt));
+                bestIndex = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(bestIndex.blend(index, lt));
+                index = (FloatVector) ENCODE_WIDE_FLOAT_CLASS.cast(index.lanewise(VectorOperators.ADD, step));
+            }
+            float min = best.reduceLanes(VectorOperators.MIN);
+            var ties = best.compare(VectorOperators.EQ, min);
+            float nearest = FloatVector.broadcast(ENCODE_WIDE_SPECIES, Float.POSITIVE_INFINITY)
+                    .blend(bestIndex, ties).reduceLanes(VectorOperators.MIN);
+            out[outOffset + m] = (byte) (int) nearest;
+            total += min;
+        }
+        return total;
     }
 
     @Override

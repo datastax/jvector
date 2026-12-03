@@ -66,6 +66,10 @@ public final class PanamaAllocationProbe {
             // Widths that score diversity from decoded rows (4 and 8 are above).
             for (int size : new int[]{6, 12}) names.add("pqpair-" + vsf + "-" + size);
         }
+        // Encoding one vector at a time, as inserts and compactions do: uncentered and centered models.
+        for (String centering : new String[]{"plain", "centered"}) {
+            for (int size : PQ_SUBSPACE_SIZES) names.add("pqencode-" + centering + "-" + size);
+        }
         for (String f : new String[]{"dot", "euclidean", "cosine"}) {
             for (int dim : EXACT_DIMS) names.add("exact-" + f + "-" + dim);
         }
@@ -228,6 +232,7 @@ public final class PanamaAllocationProbe {
         switch (parts[0]) {
             case "pq": return pqCase(parts[1], n, random);
             case "pqpair": return pqPairCase(parts[1], n, random);
+            case "pqencode": return pqEncodeCase(parts[1].equals("centered"), n, random);
             case "exact": return exactCase(parts[1], n, random);
             case "exact4": return exact4Case(parts[1], n, random);
             case "nvq": return nvqCase(parts[1], n, random);
@@ -267,6 +272,22 @@ public final class PanamaAllocationProbe {
         };
         // The decoder and its centered copy of the query (header, array, wrapper), with room to spare.
         return new Case(op, 4.0 * dim + 512);
+    }
+
+    /** One vector encoded into an existing code, from the transposed codebooks. */
+    private static Case pqEncodeCase(boolean centered, int subspaceSize, Random random) {
+        int dim = subspaceSize == 8 ? 768 : 96;
+        int count = 2000;
+        List<VectorFloat<?>> data = new ArrayList<>();
+        for (int i = 0; i < count; i++) data.add(randomVector(random, dim));
+        var pq = ProductQuantization.compute(new ListRandomAccessVectorValues(data, dim), dim / subspaceSize, 256, centered);
+        var code = VTS.createByteSequence(pq.getSubspaceCount());
+        Op op = i -> {
+            pq.encodeTo(data.get(i % count), code);
+            return code.get(i % code.length());
+        };
+        // Nothing per call, with room to spare.
+        return new Case(op, 64);
     }
 
     private static Case pqPairCase(String function, int subspaceSize, Random random) {

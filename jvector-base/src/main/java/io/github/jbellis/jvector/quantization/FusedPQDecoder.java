@@ -21,10 +21,8 @@ import io.github.jbellis.jvector.graph.disk.feature.FusedFeature;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
-import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
-import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.agrona.collections.Int2ObjectHashMap;
 
 /**
@@ -32,7 +30,6 @@ import org.agrona.collections.Int2ObjectHashMap;
  * These decoders use vectors fused into a graph.
  */
 public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFunction {
-    private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
     protected final ProductQuantization pq;
     Int2ObjectHashMap<FusedFeature.InlineSource> hierarchyCachedFeatures;
     protected final VectorFloat<?> query;
@@ -157,27 +154,8 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
                                 ExactScoreFunction esf) {
             super(pq, hierarchyCachedFeatures, query, neighbors, neighborCodes, results, esf, VectorSimilarityFunction.COSINE);
 
-            // this part is not query-dependent, so we can cache it
-            partialSquaredMagnitudes = pq.partialSquaredMagnitudes().updateAndGet(current -> {
-                if (current != null) {
-                    return current;
-                }
-
-                var partialSquaredMagnitudes = vts.createFloatVector(pq.getSubspaceCount() * pq.getClusterCount());
-                for (int m = 0; m < pq.getSubspaceCount(); ++m) {
-                    int size = pq.subvectorSizesAndOffsets[m][0];
-                    var codebook = pq.codebooks[m];
-                    float minPartialMagnitude = Float.POSITIVE_INFINITY;
-                    float maxPartialMagnitude = 0;
-                    for (int j = 0; j < pq.getClusterCount(); ++j) {
-                        var partialMagnitude = VectorUtil.dotProduct(codebook, j * size, codebook, j * size, size);
-                        minPartialMagnitude = Math.min(minPartialMagnitude, partialMagnitude);
-                        maxPartialMagnitude = Math.max(maxPartialMagnitude, partialMagnitude);
-                        partialSquaredMagnitudes.set((m * pq.getClusterCount()) + j, partialMagnitude);
-                    }
-                }
-                return partialSquaredMagnitudes;
-            });
+            // this part is not query-dependent: the model keeps it
+            partialSquaredMagnitudes = pq.partialSquaredMagnitudes();
 
             // compute partialSums
             // As the other decoders: the table and the magnitude of query - globalCentroid, without a centered copy

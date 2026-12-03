@@ -719,11 +719,6 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
         return true;
     }
 
-    @Override
-    public boolean supportsTransposedPartialSums() {
-        return true;
-    }
-
     /** The whole table in one downcall, with the same transposed-codebook kernel as Panama's, written in C. */
     @Override
     public void calculatePartialSumsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
@@ -752,6 +747,34 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
                 MemorySegment.ofArray(subspaceSizes), MemorySegment.ofArray(subspaceOffsets), subspaces, clusterCount,
                 ((MemorySegmentVectorFloat) query).get(), ((MemorySegmentVectorFloat) center).get(), dot,
                 ((MemorySegmentVectorFloat) partialSums).get());
+    }
+
+    /** One downcall per point, with the same transposed-codebook kernel as Panama's, written in C. */
+    @Override
+    public float closestCentroidsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
+                                            int clusterCount, VectorFloat<?> point, VectorFloat<?> center,
+                                            ByteSequence<?> codes) {
+        if (!(codes instanceof MemorySegmentByteSequence)) {
+            return super.closestCentroidsTransposed(transposed, subspaceSizes, subspaceOffsets, clusterCount, point,
+                                                    center, codes);
+        }
+        int subspaces = subspaceSizes.length;
+        long dimension = 0; // long, so a huge size plus offset cannot wrap past the checks below
+        if (subspaceOffsets.length != subspaces) throw new IllegalArgumentException("subspace sizes and offsets differ in length");
+        if (clusterCount <= 0 || clusterCount > 256) throw new IllegalArgumentException("clusterCount must be in [1, 256]");
+        for (int m = 0; m < subspaces; m++) {
+            if (subspaceSizes[m] < 0 || subspaceOffsets[m] < 0) throw new IllegalArgumentException("negative subspace size or offset");
+            dimension = Math.max(dimension, (long) subspaceSizes[m] + subspaceOffsets[m]);
+        }
+        Objects.checkFromIndexSize(0, dimension, point.length());
+        Objects.checkFromIndexSize(0, dimension, center.length());
+        Objects.checkFromIndexSize(0, (long) clusterCount * dimension, transposed.length());
+        Objects.checkFromIndexSize(0, subspaces, codes.length());
+        // A critical downcall: clusterCount * dimension multiply-adds per point, far shorter than a GC pause.
+        return NativeSimdOps.closest_centroids_transposed_f32(((MemorySegmentVectorFloat) transposed).get(),
+                MemorySegment.ofArray(subspaceSizes), MemorySegment.ofArray(subspaceOffsets), subspaces, clusterCount,
+                ((MemorySegmentVectorFloat) point).get(), ((MemorySegmentVectorFloat) center).get(),
+                ((MemorySegmentByteSequence) codes).get());
     }
 
     @Override

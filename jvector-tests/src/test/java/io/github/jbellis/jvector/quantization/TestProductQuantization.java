@@ -161,8 +161,8 @@ public class TestProductQuantization extends RandomizedTest {
         var pq2 = pq1.refine(ravv2);
 
         // the refined version should work better
-        var clusterer1 = new KMeansPlusPlusClusterer(half2, pq1.codebooks[0], UNWEIGHTED);
-        var clusterer2 = new KMeansPlusPlusClusterer(half2, pq2.codebooks[0], UNWEIGHTED);
+        var clusterer1 = new KMeansPlusPlusClusterer(half2, pq1.getCodebookVector(0), UNWEIGHTED);
+        var clusterer2 = new KMeansPlusPlusClusterer(half2, pq2.getCodebookVector(0), UNWEIGHTED);
         var loss1 = loss(clusterer1, half2, UNWEIGHTED);
         var loss2 = loss(clusterer2, half2, UNWEIGHTED);
         assertTrue("loss1=" + loss1 + " loss2=" + loss2, loss2 < loss1);
@@ -336,9 +336,9 @@ public class TestProductQuantization extends RandomizedTest {
             assertEquals(2, pq.originalDimension);
             assertNull(pq.globalCentroid);
             assertEquals(1, pq.M);
-            assertEquals(1, pq.codebooks.length);
+            assertEquals(1, pq.getSubspaceCount());
             assertEquals(256, pq.getClusterCount());
-            assertEquals(pq.subvectorSizesAndOffsets[0][0] * pq.getClusterCount(), pq.codebooks[0].length());
+            assertEquals(pq.subvectorSizesAndOffsets[0][0] * pq.getClusterCount(), pq.getCodebookVector(0).length());
             assertEquals(UNWEIGHTED, pq.anisotropicThreshold, 1E-6); // v0 only supported (implicitly) unweighted
         }
     }

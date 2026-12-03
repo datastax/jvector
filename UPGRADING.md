@@ -64,6 +64,9 @@
   overflow, more when many nodes are stranded. To turn it off, set `-Djvector.reconnectOrphans=false`, or call
   `GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)` before creating a builder. This setting is
   experimental.
+- `ProductQuantization` keeps its codebooks only in the transposed layout its query tables read, so a model holds one
+  copy instead of two ([#869](https://github.com/datastax/jvector/pull/869)). `getCodebookVector(m)` now returns a
+  new copy of that subspace's codebook on each call.
 
 # Upgrading from 3.0.x to 4.0.x
 

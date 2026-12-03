@@ -261,7 +261,7 @@ public interface BuildScoreProvider {
             @Override
             public SearchScoreProvider searchProviderFor(int node1) {
                 VectorFloat<?> decoded = reusableVector.get();
-                pqv.getCompressor().decode(pqv.get(node1), decoded);
+                pqv.decodeForBuild(node1, decoded);
                 return searchProviderFor(decoded);
             }
 
