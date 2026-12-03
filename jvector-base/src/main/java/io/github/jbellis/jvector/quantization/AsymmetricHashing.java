@@ -1109,6 +1109,25 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
         return code.scale * dot;
     }
 
+    /**
+     * Exact vectors as the rows of {@link #decodedDotProjected}: each of {@code rows[0, count)}, in this model's input
+     * form (COSINE: normalized), rotated into {@code projected[k]} (length {@link #quantizedDim}), and its landmark
+     * terms {@code <mu_c, r>} into {@code landmarkDots[k][c]}. The dot product of a code {@code q}'s decoded vector
+     * with row {@code k} is then {@code landmarkDots[k][q.landmark] + decodedDotProjected(q, projected[k])}.
+     * {@code inputs[k]} is scratch of length {@link #originalDimension}. DOT_PRODUCT and COSINE models: a EUCLIDEAN
+     * model's scores are distances, not this dot product.
+     */
+    public void prepareRows(VectorFloat<?>[] rows, int count, float[][] inputs, float[][] projected, float[][] landmarkDots) {
+        if (similarityFunction == VectorSimilarityFunction.EUCLIDEAN) {
+            throw new UnsupportedOperationException("prepareRows scores dot products; a EUCLIDEAN model's scores are distances");
+        }
+        for (int k = 0; k < count; k++) {
+            VectorFloat<?> formed = loadQuery(rows[k], inputs[k], null);
+            for (int c = 0; c < landmarkCount; c++) landmarkDots[k][c] = VectorUtil.dotProduct(formed, landmarks[c]);
+        }
+        stiefelTransform.projectBatch(inputs, projected, count);
+    }
+
     /** Scalar projection dot with the code starting at {@code codeOffset}. */
     static float dotProjectionCode(float[] projectedVector, byte[] projectionCode, int codeOffset,
                                    int quantizedDim, int bitsPerDimension) {

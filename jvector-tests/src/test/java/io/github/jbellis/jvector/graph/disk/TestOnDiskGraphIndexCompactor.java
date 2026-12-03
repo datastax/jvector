@@ -1748,8 +1748,11 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
         cellJoinMergeRecall(vsf, fusedSources, c -> c);
     }
 
+    private int cellJoinRuns;   // numbers each run's files: a test's second run with the same similarity and sources must not rewrite the first's
+
     private void cellJoinMergeRecall(VectorSimilarityFunction vsf, boolean fusedSources,
                                      java.util.function.UnaryOperator<OnDiskGraphIndexCompactor> configure) throws Exception {
+        String run = "_run" + cellJoinRuns++;
         int perSource = 3000;
         int nSrc = 3;
         final java.util.Random rnd = new java.util.Random(20260916);              // fixed: the two merges are compared
@@ -1762,8 +1765,8 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
             List<VectorFloat<?>> vecs = seededVectors(rnd, perSource, dimension);
             if (vsf == VectorSimilarityFunction.DOT_PRODUCT) normalizeAll(vecs);
             Path path = fusedSources
-                    ? buildFusedSourceGraph(vecs, vsf, true, "celljoin_" + vsf + "_src_" + sIdx)
-                    : buildPlainSourceGraph(vecs, vsf, true, "celljoin_plain_" + vsf + "_src_" + sIdx);
+                    ? buildFusedSourceGraph(vecs, vsf, true, "celljoin_" + vsf + run + "_src_" + sIdx)
+                    : buildPlainSourceGraph(vecs, vsf, true, "celljoin_plain_" + vsf + run + "_src_" + sIdx);
             rss.add(ReaderSupplierFactory.open(path));
             graphs.add(OnDiskGraphIndex.load(rss.get(sIdx)));
             var lv = new FixedBitSet(perSource);
@@ -1790,7 +1793,7 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
             gt.add(new ArrayList<>(idx.subList(0, topK)));
         }
 
-        String joinName = "celljoin_" + (fusedSources ? "" : "plain_") + vsf + "_join";
+        String joinName = "celljoin_" + (fusedSources ? "" : "plain_") + vsf + run + "_join";
         double joinRecall = mergeAndRecall(graphs, live, perSource, vsf, all, queries, gt, topK, joinName, configure);
         System.out.printf("Cell-join merge recall (%s, %s sources): %.4f%n",
                           vsf, fusedSources ? "fused" : "full-precision", joinRecall);

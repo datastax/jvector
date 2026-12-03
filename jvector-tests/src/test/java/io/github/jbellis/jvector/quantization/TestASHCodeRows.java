@@ -20,6 +20,7 @@ import io.github.jbellis.jvector.disk.ByteBufferIndexWriter;
 import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
 import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -31,6 +32,7 @@ import java.util.List;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * ASH codes as rows: a row holds what {@link AsymmetricHashing.QuantizedVector#write} writes, plus the centered offset;
@@ -110,6 +112,63 @@ public class TestASHCodeRows extends RandomizedTest {
             for (int a = 0; a < 20; a++) {
                 var sa = stored.scoreFunctionFor(a); var sb = recomputed.scoreFunctionFor(a);
                 for (int b = 0; b < n; b += 7) assertEquals("symmetric " + a + " vs " + b, sb.similarityTo(b), sa.similarityTo(b), 1e-5f);
+            }
+        }
+    }
+
+    /**
+     * The roles swapped: the rows' codes as queries against exact vectors. The block kernel over one vector's table
+     * gives each row the dot product of its decoded vector with the exact vector, equal to the per-code kernel's
+     * and close to the exact dot product (COSINE: of the normalized sides).
+     */
+    @Test
+    public void codesAsQueriesScoreTheirDecodedVectors() throws Exception {
+        for (var sim : new VectorSimilarityFunction[] {VectorSimilarityFunction.DOT_PRODUCT, VectorSimilarityFunction.COSINE}) {
+            for (int bits : new int[] {2, 4}) {
+                int dim = 64, n = 200, m = 40;
+                List<VectorFloat<?>> vectors = new ArrayList<>();
+                for (int i = 0; i < n; i++) {
+                    var v = vts.createFloatVector(dim);
+                    for (int d = 0; d < dim; d++) v.set(d, (float) randomGaussian());
+                    if (sim == VectorSimilarityFunction.DOT_PRODUCT) VectorUtil.l2normalize(v);
+                    vectors.add(v);
+                }
+                var ash = AsymmetricHashing.initialize(new ListRandomAccessVectorValues(vectors, dim), sim, AsymmetricHashing.ITQ,
+                                                       AsymmetricHashing.HEADER_BITS + bits * dim, 1, bits, PhysicalCoreExecutor.pool());
+                int rowBytes = ASHCodeRows.rowBytes(ash);
+                var compressor = ASHCodeRows.compressor(ash);
+                byte[] rows = new byte[n * rowBytes];
+                var run = new ASHCodeRows.Run(ash, n);
+                for (int i = 0; i < n; i++) {
+                    var row = vts.createByteSequence(rowBytes);
+                    compressor.encodeTo(vectors.get(i), row);
+                    for (int b = 0; b < rowBytes; b++) rows[i * rowBytes + b] = row.get(b);
+                    run.add(rows, i * rowBytes);
+                }
+                var packed = run.scorer();
+                // the exact side: m of the vectors as rows, rotated once with their landmark terms
+                VectorFloat<?>[] exact = vectors.subList(0, m).toArray(new VectorFloat<?>[0]);
+                float[][] inputs = new float[m][dim], projected = new float[m][ash.quantizedDim], landmarkDots = new float[m][ash.landmarkCount];
+                ash.prepareRows(exact, m, inputs, projected, landmarkDots);
+                float[] table = ASHCodeRows.newVectorTable(ash);
+                float[] out = new float[n];
+                var code = AsymmetricHashing.QuantizedVector.createEmpty(ash.quantizedDim, bits);
+                double error = 0;
+                for (int x = 0; x < m; x++) {
+                    ASHCodeRows.buildVectorTable(ash, projected[x], table);
+                    packed.scoreCodesAsQueries(table, landmarkDots[x], out);
+                    for (int i = 0; i < n; i++) {
+                        ASHCodeRows.read(ash, rows, i * rowBytes, code);
+                        float perCode = landmarkDots[x][code.landmark & 255] + ash.decodedDotProjected(code, projected[x]);
+                        assertEquals(sim + " " + bits + "-bit row " + i + " vs vector " + x, perCode, out[i], 1e-4f * (1 + Math.abs(perCode)));
+                        float truth = sim == VectorSimilarityFunction.COSINE
+                                ? (float) (VectorUtil.dotProduct(vectors.get(i), exact[x]) / Math.sqrt(VectorUtil.dotProduct(vectors.get(i), vectors.get(i)) * VectorUtil.dotProduct(exact[x], exact[x])))
+                                : VectorUtil.dotProduct(vectors.get(i), exact[x]);
+                        error += Math.abs(out[i] - truth);
+                    }
+                }
+                double mean = error / ((double) m * n);
+                assertTrue(sim + " " + bits + "-bit mean error " + mean, mean < (bits == 2 ? 0.12 : 0.04));
             }
         }
     }

@@ -19,7 +19,6 @@ package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
-import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing.QuantizedVector;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
@@ -50,6 +49,16 @@ public final class ASHCodeRows {
     /** Bytes of one row of {@code ash}'s codes: the serialized code and its centered offset. */
     public static int rowBytes(AsymmetricHashing ash) {
         return QuantizedVector.serializedSizeBytes(ash.quantizedDim, ash.bitsPerDimension) + Float.BYTES;
+    }
+
+    /** A lookup table of one exact vector for {@link CellScorer#scoreCodesAsQueries}, in the block kernel's layout. */
+    public static float[] newVectorTable(AsymmetricHashing ash) {
+        return new float[FusedASHLayout.codeGroups(ash.quantizedDim, ash.bitsPerDimension) * 16];
+    }
+
+    /** Fills {@code table} for {@code projected}, a vector rotated by the model (see {@link AsymmetricHashing#prepareRows}). */
+    public static void buildVectorTable(AsymmetricHashing ash, float[] projected, float[] table) {
+        FusedASHLayout.buildQueryLut(projected, ash.quantizedDim, ash.bitsPerDimension, table);
     }
 
     /** Writes {@code code} as a row at {@code dst[off]}, its centered offset last. */
@@ -309,23 +318,6 @@ public final class ASHCodeRows {
             this.lut = new float[Math.multiplyExact(FusedASHLayout.codeGroups(ash.quantizedDim, ash.bitsPerDimension), 16)];
         }
 
-        /**
-         * A query copied from a state the model's {@link ASHQueryPreparer} prepared, so a vector rotated once for the
-         * library's scorers serves the row scorers too: the rotation and landmark terms are copied, the lookup table
-         * copied where the state built one and built here otherwise.
-         */
-        public static Query copyOf(AsymmetricHashing ash, PreparedQuery prepared) {
-            ASHQueryPreparer.State state = ASHQueryPreparer.state(ash, prepared, true);
-            Query q = new Query(ash);
-            System.arraycopy(state.prepared.qProj, 0, q.prepared.qProj, 0, q.prepared.qProj.length);
-            System.arraycopy(state.prepared.dotQMuByLandmark, 0, q.prepared.dotQMuByLandmark, 0, q.prepared.dotQMuByLandmark.length);
-            q.prepared.sumQProj = state.prepared.sumQProj;
-            q.prepared.queryNorm = state.prepared.queryNorm;
-            if (state.lut != null) System.arraycopy(state.lut, 0, q.lut, 0, q.lut.length);
-            else FusedASHLayout.buildQueryLut(q.prepared.qProj, ash.quantizedDim, ash.bitsPerDimension, q.lut);
-            return q;
-        }
-
         public long ramBytesUsed() {
             return RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.shallowSizeOf(prepared)
                     + RamUsageEstimator.sizeOf(prepared.qProj) + RamUsageEstimator.sizeOf(prepared.dotQMuByLandmark) + RamUsageEstimator.sizeOf(lut);
@@ -426,6 +418,25 @@ public final class ASHCodeRows {
         public float score(Query query, int row, float[] one) {
             kernel.score(blocks[row / BLOCK], 0, groups, BLOCK, row % BLOCK, 1, query.lut, one, 0);
             return scale.similarity(codes.scales[row] * one[0] + query.prepared.dotQMuByLandmark[codes.landmarks[row] & 255] + codes.offsets[row]);
+        }
+
+        /**
+         * The roles swapped: the rows stand for queries and one exact vector for the row. {@code table} is the vector's
+         * lookup table ({@link #buildVectorTable}) and {@code landmarkDots[c]} its {@code <mu_c, vector>} (see
+         * {@link AsymmetricHashing#prepareRows}); {@code out[i]} becomes the dot product of row {@code i}'s decoded
+         * vector with the exact vector, {@code landmarkDots[landmark_i] + scale_i * <c_i, A vector>}. One table thus
+         * serves every row in one kernel pass, where each row as a query would need a table of its own.
+         */
+        public void scoreCodesAsQueries(float[] table, float[] landmarkDots, float[] out) {
+            for (int done = 0; done < size;) {
+                int lanes = Math.min(size - done, BLOCK);
+                kernel.score(blocks[done / BLOCK], 0, groups, BLOCK, 0, lanes, table, out, done);
+                for (int i = 0; i < lanes; i++) {
+                    int node = done + i;
+                    out[node] = landmarkDots[codes.landmarks[node] & 255] + codes.scales[node] * out[node];
+                }
+                done += lanes;
+            }
         }
 
     }

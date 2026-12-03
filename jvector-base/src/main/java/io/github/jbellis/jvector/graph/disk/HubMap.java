@@ -20,7 +20,6 @@ import io.github.jbellis.jvector.quantization.ASHVectors;
 import io.github.jbellis.jvector.quantization.ASHQueryPreparer;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
-import io.github.jbellis.jvector.quantization.ASHCodeRows;
 import java.util.concurrent.ForkJoinPool;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.graph.similarity.QueryPreparer;
@@ -116,7 +115,7 @@ final class HubMap implements AutoCloseable {
         private float queryNorm;
         // ASH: the query rotated once per setQuery, and a score function per level over that preparation
         private ASHQueryPreparer preparer;
-        private PreparedQuery prepared;          // the query rotated once per setQuery; walkQuery copies it for the walk
+        private PreparedQuery prepared;          // the query rotated once per setQuery
         private ScoreFunction.ApproximateScoreFunction[] codeScores;
         // a mapped level-1 vector is copied out before scoring (the kernels take heap vectors)
         private final float[] row = new float[dimension];
@@ -138,11 +137,6 @@ final class HubMap implements AutoCloseable {
             }
             query.copyFrom(q, 0, 0, dimension);
             queryNorm = cosine ? (float) Math.sqrt(VectorUtil.dotProduct(q, q)) : 1f;
-        }
-
-        /** The query {@link #setQuery} rotated, as the walk's row scorers take it: the node is rotated once. */
-        ASHCodeRows.Query walkQuery() {
-            return ASHCodeRows.Query.copyOf(ash, prepared);
         }
 
         // level-1 rows read for one bulk call, reused (as the on-disk view's bulk scoring reuses its targets)
