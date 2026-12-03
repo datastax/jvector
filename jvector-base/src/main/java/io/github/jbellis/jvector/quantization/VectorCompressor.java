@@ -55,6 +55,20 @@ public interface VectorCompressor<T> {
     void encodeTo(VectorFloat<?> v, T dest);
 
     /**
+     * Encodes {@code count} vectors into {@code codes}, each as {@link #encodeTo(VectorFloat, Object)} would; a
+     * compressor with a block kernel (product quantization) encodes them together, with the vectors in SIMD lanes.
+     * What a null vector's code holds afterwards is the implementation's (it may zero it or leave it); a caller that
+     * needs it zero zeroes it first.
+     */
+    default void encodeTo(VectorFloat<?>[] vectors, int count, T[] codes) {
+        for (int i = 0; i < count; i++) {
+            if (vectors[i] != null) {
+                encodeTo(vectors[i], codes[i]);
+            }
+        }
+    }
+
+    /**
      * @param out IndexWriter to write to
      * @param version serialization version.  Versions 2 and 3 are supported
      */
