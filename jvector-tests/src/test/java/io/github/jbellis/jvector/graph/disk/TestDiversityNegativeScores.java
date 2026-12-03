@@ -314,21 +314,19 @@ public class TestDiversityNegativeScores extends RandomizedTest {
         }
 
         List<Integer> selectWithCompactorProvider(int base, int[] candidates, int maxDegree, float alpha) {
-            int dimension = vectors.get(0).length();
             int[] candSrc = new int[candidates.length];
             float[] candScore = new float[candidates.length];
-            int[] order = new int[candidates.length];
+            VectorFloat<?>[] candVec = new VectorFloat<?>[candidates.length];
             for (int i = 0; i < candidates.length; i++) {
+                candVec[i] = vectors.get(candidates[i]);
                 candScore[i] = DOT.compare(vectors.get(base), vectors.get(candidates[i]));
-                order[i] = i;
             }
-            var cache = new SelectedVecCache(Math.max(maxDegree, 1), dimension);
-            new CompactVamanaDiversityProvider(DOT, alpha).retainDiverse(
-                    candSrc, candidates, candScore, order, candidates.length, maxDegree, cache,
-                    vts.createFloatVector(dimension), new GraphSearcher[] {searcher});
+            int[] chosen = new int[candidates.length];
+            int k = new DiversitySelection(DOT, alpha, candVec)
+                    .select(candSrc, candidates, candScore, null, vectors.get(base), candidates.length, maxDegree, chosen);
             var result = new ArrayList<Integer>();
-            for (int j = 0; j < cache.size; j++) {
-                result.add(cache.nodes[j]);
+            for (int j = 0; j < k; j++) {
+                result.add(candidates[chosen[j]]);
             }
             return result;
         }
