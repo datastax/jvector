@@ -154,4 +154,125 @@ public class TestASHNativeScoring {
                 () -> backend.ashScoreNeighborhood(codes, 1, 32, 32, shared, 0f, shared));
         assertThrows(NullPointerException.class, () -> backend.ashScoreNeighborhood(null, 1, 32, 32, lut, 0f, out));
     }
+
+    /** The native block kernel scores lane-interleaved codes against one table as the scalar definition does, for every width, tail and lane count. */
+    @Test
+    public void nativeBlockTableScoringMatchesTheScalarDefinition() {
+        var backend = VectorizationProvider.getInstance().getVectorUtilSupport();
+        boolean nativeBackend = backend.getClass().getSimpleName().startsWith("Native") && backend.supportsAshLutScoring();
+        if (Boolean.getBoolean("jvector.test.requireAshSimd")) {
+            assertTrue("Test must execute the native backend: " + backend.getClass(), nativeBackend);
+        }
+        org.junit.Assume.assumeTrue(nativeBackend);
+        var random = new Random(7331);
+        // stride 64 with count 64 puts the widest blocks past MAX_CRITICAL_WORK, so the ordinary downcall runs too
+        for (int groups : new int[] {1, 2, 3, 7, 8, 9, 16, 31, 32, 33, 64, 191, 192, 384, 1536}) {
+            for (int stride : new int[] {32, 48, 64}) {
+                int pairs = (groups + 1) / 2;
+                byte[] codes = new byte[pairs * stride + 3];   // trailing bytes past the last pair must be ignored
+                random.nextBytes(codes);
+                float[] lut = new float[groups * 16 + 5];
+                for (int i = 0; i < lut.length; i++) lut[i] = (float) random.nextGaussian();
+                for (int lane : new int[] {0, 5, 31}) {
+                    for (int count : new int[] {1, 2, 15, 16, 17, 32, 64}) {
+                        if (lane + count > stride) continue;
+                        float[] expected = new float[count + 2], actual = new float[count + 2];
+                        Arrays.fill(expected, 42f); Arrays.fill(actual, 42f);
+                        ASHLutScoring.score(codes, 0, groups, stride, lane, count, lut, expected, 1);
+                        backend.ashLutScore(codes, 0, groups, stride, lane, count, lut, actual, 1);
+                        for (int i = 0; i < expected.length; i++) {
+                            float tolerance = 1e-5f * (1 + Math.abs(expected[i])) * Math.max(1, groups / 64);
+                            assertEquals("groups=" + groups + " stride=" + stride + " lane=" + lane + " count=" + count + " out=" + i, expected[i], actual[i], tolerance);
+                        }
+                    }
+                }
+                // an offset into the code array
+                float[] viaOffset = new float[4], viaZero = new float[4];
+                byte[] shifted = new byte[codes.length + 11];
+                System.arraycopy(codes, 0, shifted, 11, codes.length);
+                backend.ashLutScore(codes, 0, groups, stride, 0, 4, lut, viaZero, 0);
+                backend.ashLutScore(shifted, 11, groups, stride, 0, 4, lut, viaOffset, 0);
+                assertArrayEquals("offset " + groups, viaZero, viaOffset, 0f);
+            }
+        }
+    }
+
+    /** The native table build is bit-identical to the scalar definition for every width, including the sign of zero and specials. */
+    @Test
+    public void nativeQueryTableIsBitIdenticalToTheDefinition() {
+        var backend = VectorizationProvider.getInstance().getVectorUtilSupport();
+        boolean nativeBackend = backend.getClass().getSimpleName().startsWith("Native") && backend.supportsAshQueryLutBuild();
+        if (Boolean.getBoolean("jvector.test.requireAshSimd")) {
+            assertTrue("Test must execute the native backend: " + backend.getClass(), nativeBackend);
+        }
+        org.junit.Assume.assumeTrue(nativeBackend);
+        var random = new Random(99);
+        float[] specials = {0f, -0f, Float.MIN_VALUE, -Float.MIN_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN, 1e-30f, -3.25f};
+        for (int bits : new int[] {1, 2, 4}) {
+            int dimsPerGroup = bits == 4 ? 1 : bits == 2 ? 2 : 4;
+            // 5000 groups is 80,000 table entries, past MAX_CRITICAL_WORK, so the ordinary downcall runs too
+            for (int groups : new int[] {1, 2, 3, 16, 17, 96, 192, 384, 1536, 5000}) {
+                for (int trial = 0; trial < 6; trial++) {
+                    float[] q = new float[groups * dimsPerGroup + 2];
+                    for (int i = 0; i < q.length; i++) q[i] = trial % 3 == 0 ? specials[random.nextInt(specials.length)] : (float) random.nextGaussian();
+                    float[] expected = new float[groups * 16 + 3], actual = new float[groups * 16 + 3];
+                    Arrays.fill(expected, 42f); Arrays.fill(actual, 42f);
+                    scalarTable(q, groups, bits, expected);
+                    backend.ashBuildQueryLut(q, groups, bits, actual);
+                    for (int i = 0; i < expected.length; i++) {
+                        assertTrue("bits=" + bits + " groups=" + groups + " entry=" + i + ": " + expected[i] + " vs " + actual[i],
+                                   Float.floatToRawIntBits(expected[i]) == Float.floatToRawIntBits(actual[i]) || (Float.isNaN(expected[i]) && Float.isNaN(actual[i])));
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * The Panama backend's table build against the same definition. Wherever the native library loads it shadows the
+     * Panama support, so the provider never hands it out and nothing else exercises it; the instance is made directly.
+     */
+    @Test
+    public void panamaQueryTableIsBitIdenticalToTheDefinition() throws Exception {
+        VectorUtilSupport panama = null;
+        try {
+            var ctor = Class.forName("io.github.jbellis.jvector.vector.PanamaVectorUtilSupport").getDeclaredConstructor();
+            ctor.setAccessible(true);
+            panama = (VectorUtilSupport) ctor.newInstance();
+        } catch (Throwable absent) {
+            // not on the classpath, or no Vector API module on this execution
+        }
+        org.junit.Assume.assumeTrue(panama != null && panama.supportsAshQueryLutBuild());
+        var random = new Random(4242);
+        for (int bits : new int[] {1, 2, 4}) {
+            int dimsPerGroup = bits == 4 ? 1 : bits == 2 ? 2 : 4;
+            for (int groups : new int[] {1, 2, 3, 16, 17, 96, 192, 384, 1536}) {
+                float[] q = new float[groups * dimsPerGroup + 2];
+                for (int i = 0; i < q.length; i++) q[i] = (float) random.nextGaussian();
+                float[] expected = new float[groups * 16 + 3], actual = new float[groups * 16 + 3];
+                Arrays.fill(expected, 42f); Arrays.fill(actual, 42f);
+                scalarTable(q, groups, bits, expected);
+                panama.ashBuildQueryLut(q, groups, bits, actual);
+                for (int i = 0; i < expected.length; i++) {
+                    assertTrue("bits=" + bits + " groups=" + groups + " entry=" + i + ": " + expected[i] + " vs " + actual[i],
+                               Float.floatToRawIntBits(expected[i]) == Float.floatToRawIntBits(actual[i]));
+                }
+            }
+        }
+    }
+
+    /** FusedASHLayout.buildQueryLut's definition: 0 + q[d0] * level0 + q[d1] * level1 + ..., products and sums in slot order. */
+    private static void scalarTable(float[] q, int groups, int bits, float[] lut) {
+        int dimsPerGroup = bits == 4 ? 1 : bits == 2 ? 2 : 4;
+        for (int g = 0; g < groups; g++) {
+            for (int nibble = 0; nibble < 16; nibble++) {
+                float sum = 0f;
+                for (int slot = 0; slot < dimsPerGroup; slot++) {
+                    int field = (nibble >>> (slot * bits)) & ((1 << bits) - 1);
+                    sum += q[g * dimsPerGroup + slot] * FusedASHLayout.projectionLevel(field, bits);
+                }
+                lut[g * 16 + nibble] = sum;
+            }
+        }
+    }
 }

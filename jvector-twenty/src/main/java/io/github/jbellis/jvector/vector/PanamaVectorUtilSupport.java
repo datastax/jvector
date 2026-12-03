@@ -17,6 +17,7 @@
 package io.github.jbellis.jvector.vector;
 
 import io.github.jbellis.jvector.quantization.ASHQueryProjection;
+import io.github.jbellis.jvector.quantization.FusedASHLayout;
 import io.github.jbellis.jvector.util.MathUtil;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.FloatArray;
@@ -1192,6 +1193,62 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         laneSum = laneSum.lanewise(VectorOperators.ADD, laneSum.rearrange(ROTATE_1));
         float sum = laneSum.lane(0);
         return sum;
+    }
+
+    // A query's lookup table: 16 entries per group, in chunks of the float species. The constants are the levels the
+    // nibbles' fields decode to, so an entry is 0 + q[d0] * level0 + q[d1] * level1 + ..., the same products and sums in
+    // the same order as the scalar definition, bit-identical (FusedASHLayout.buildQueryLut). Held in a nested class,
+    // initialized on first use: the levels come from the quantization package, which the provider's own
+    // initialization must not re-enter.
+    private static final class LutTables {
+        static final VectorSpecies<Float> FLOATS = ASH_FLOATS.length() <= 16 ? ASH_FLOATS : FloatVector.SPECIES_512;
+        static final int CHUNKS = 16 / FLOATS.length();
+        static final FloatVector[] LEVEL4 = constants(f -> FusedASHLayout.projectionLevel(f, 4));
+        static final FloatVector[] LOW2 = constants(f -> FusedASHLayout.projectionLevel(f & 3, 2));
+        static final FloatVector[] HIGH2 = constants(f -> FusedASHLayout.projectionLevel(f >>> 2, 2));
+        static final FloatVector[][] SIGN1 = {
+                constants(f -> (f & 1) != 0 ? 1f : -1f), constants(f -> (f & 2) != 0 ? 1f : -1f),
+                constants(f -> (f & 4) != 0 ? 1f : -1f), constants(f -> (f & 8) != 0 ? 1f : -1f)};
+
+        private static FloatVector[] constants(java.util.function.IntToDoubleFunction entry) {
+            float[] values = new float[16];
+            for (int f = 0; f < 16; f++) values[f] = (float) entry.applyAsDouble(f);
+            FloatVector[] chunks = new FloatVector[CHUNKS];
+            for (int c = 0; c < CHUNKS; c++) chunks[c] = FloatVector.fromArray(FLOATS, values, c * FLOATS.length());
+            return chunks;
+        }
+    }
+
+    @Override
+    public boolean supportsAshQueryLutBuild() { return ASH_SIMD; }
+
+    @Override
+    public void ashBuildQueryLut(float[] qProj, int groups, int bitsPerDimension, float[] lut) {
+        final VectorSpecies<Float> species = LutTables.FLOATS;
+        final int lanes = species.length(), chunks = LutTables.CHUNKS;
+        final FloatVector zero = FloatVector.zero(species);
+        if (bitsPerDimension == 4) {
+            for (int g = 0; g < groups; g++) {
+                FloatVector q = FloatVector.broadcast(species, qProj[g]);
+                for (int c = 0; c < chunks; c++) zero.add(q.mul(LutTables.LEVEL4[c])).intoArray(lut, (g << 4) + c * lanes);
+            }
+        } else if (bitsPerDimension == 2) {
+            for (int g = 0; g < groups; g++) {
+                FloatVector q0 = FloatVector.broadcast(species, qProj[2 * g]), q1 = FloatVector.broadcast(species, qProj[2 * g + 1]);
+                for (int c = 0; c < chunks; c++) zero.add(q0.mul(LutTables.LOW2[c])).add(q1.mul(LutTables.HIGH2[c])).intoArray(lut, (g << 4) + c * lanes);
+            }
+        } else if (bitsPerDimension == 1) {
+            for (int g = 0; g < groups; g++) {
+                FloatVector q0 = FloatVector.broadcast(species, qProj[4 * g]), q1 = FloatVector.broadcast(species, qProj[4 * g + 1]);
+                FloatVector q2 = FloatVector.broadcast(species, qProj[4 * g + 2]), q3 = FloatVector.broadcast(species, qProj[4 * g + 3]);
+                for (int c = 0; c < chunks; c++) {
+                    zero.add(q0.mul(LutTables.SIGN1[0][c])).add(q1.mul(LutTables.SIGN1[1][c])).add(q2.mul(LutTables.SIGN1[2][c])).add(q3.mul(LutTables.SIGN1[3][c]))
+                        .intoArray(lut, (g << 4) + c * lanes);
+                }
+            }
+        } else {
+            throw new IllegalArgumentException("query tables are built for 1, 2 or 4 bits per dimension, not " + bitsPerDimension);
+        }
     }
 
     @Override

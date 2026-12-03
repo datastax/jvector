@@ -25,6 +25,13 @@ Off by default. `withHubCodes(2|4)` and `withWalkCodes(2|4)` on the compactor, o
 and `-Djvector.compaction.walkAshBits`. Both are experimental. EUCLIDEAN merges keep the exact sweep; their node pass
 scores codes.
 
+The native backend (`-Djvector.vectorization_provider=native`, the default where the native library loads) runs every
+kernel of the coded merge in C++: the per-code and symmetric kernels it already had, and now the sweep's block table
+kernel and the query table build (`ash_lut_score_f32`, `ash_build_query_lut_f32`). The Panama backend's versions of
+the latter two are Vector API code, fast once C2 has compiled them with their intrinsics; under tiered compilation on
+JDK 25 that has taken most of a merge in some runs, so a merge on Panama is best measured with
+`-XX:-TieredCompilation`.
+
 **Notes**
 
 New public API: `AsymmetricHashing.decodedDotProjected` and `landmarkTermsOfProjected` (a code as the query against an

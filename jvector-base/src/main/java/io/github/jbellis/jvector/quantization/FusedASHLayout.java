@@ -17,6 +17,7 @@
 package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.annotations.Experimental;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
 
 /**
  * Layout and scalar reference helpers for FusedASH neighborhood blocks.
@@ -399,7 +400,10 @@ public final class FusedASHLayout {
         // is formed once per dimension instead of once per entry, and the field
         // decode is a constant table rather than a branch per term.
         int complete = quantizedDim / groupDims;
-        if (bitsPerDimension == 2) {
+        var support = VectorizationProvider.getInstance().getVectorUtilSupport();
+        if (complete > 0 && support.supportsAshQueryLutBuild()) {
+            support.ashBuildQueryLut(qProj, complete, bitsPerDimension, lut);   // the same sums in the same order, in SIMD
+        } else if (bitsPerDimension == 2) {
             for (int group = 0; group < complete; group++) lut2(qProj, group << 1, lut, group << 4);
         } else if (bitsPerDimension == 1) {
             for (int group = 0; group < complete; group++) lut1(qProj, group << 2, lut, group << 4);
@@ -455,6 +459,11 @@ public final class FusedASHLayout {
             lut[at] = base;
             for (int n = 1; n < 16; n++) lut[at + n] = lut[at + (n & (n - 1))] + weight[Integer.numberOfTrailingZeros(n)];
         }
+    }
+
+    /** The level a field of a 1-, 2- or 4-bit canonical projection code decodes to (the table's multiplier). */
+    public static float projectionLevel(int field, int bitsPerDimension) {
+        return AsymmetricHashing.decodeProjectionComponent(field, bitsPerDimension);
     }
 
     private static final float[] DECODE_4BIT = new float[16];

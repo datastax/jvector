@@ -321,6 +321,25 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
         return NativeASHKernels.isAvailable();
     }
 
+    /** The block table kernel and the table build in C++: the compactor's coded sweep, free of the JIT's tiers. */
+    @Override
+    public boolean supportsAshLutScoring() { return NativeASHLutKernels.hasScoreKernel() || super.supportsAshLutScoring(); }
+
+    @Override
+    public void ashLutScore(byte[] codes, int offset, int groups, int stride, int lane, int count, float[] lut, float[] out, int outOffset) {
+        if (NativeASHLutKernels.hasScoreKernel()) NativeASHLutKernels.score(codes, offset, groups, stride, lane, count, lut, out, outOffset);
+        else super.ashLutScore(codes, offset, groups, stride, lane, count, lut, out, outOffset);
+    }
+
+    @Override
+    public boolean supportsAshQueryLutBuild() { return NativeASHLutKernels.hasBuildKernel() || super.supportsAshQueryLutBuild(); }
+
+    @Override
+    public void ashBuildQueryLut(float[] qProj, int groups, int bitsPerDimension, float[] lut) {
+        if (NativeASHLutKernels.hasBuildKernel()) NativeASHLutKernels.buildQueryLut(qProj, groups, bitsPerDimension, lut);
+        else super.ashBuildQueryLut(qProj, groups, bitsPerDimension, lut);
+    }
+
     @Override
     public boolean supportsNativeAshCanonicalLutScoring() { return NativeASHKernels.isCanonicalLutAvailable(); }
 

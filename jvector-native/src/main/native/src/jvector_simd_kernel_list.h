@@ -114,6 +114,10 @@
     KERNEL_ENTRY(float, ash_symmetric_dot, (const void *a, const void *b, int dimensions, int bits), (a, b, dimensions, bits)) \
     KERNEL_ENTRY(void, ash_symmetric_dot_rows, (const void *query, const void *rows, int stride, int count, int dimensions, int bits, float *out), (query, rows, stride, count, dimensions, bits, out)) \
     KERNEL_ENTRY(void, ash_symmetric_lut_i16, (const unsigned char *codes, const int16_t *lut, int groups, int stride, int lane, int count, float *out), (codes, lut, groups, stride, lane, count, out)) \
+    /* Block scoring of lane-interleaved canonical codes against one fp32 query table (ASHLutScoring.score). */ \
+    KERNEL_ENTRY(void, ash_lut_score_f32, (const unsigned char *codes, const float *lut, int groups, int stride, int lane, int count, float *out), (codes, lut, groups, stride, lane, count, out)) \
+    /* A rotated query's fp32 table for complete groups, in the scalar definition's order (FusedASHLayout.buildQueryLut). */ \
+    KERNEL_ENTRY(void, ash_build_query_lut_f32, (const float *query, int groups, int bits, float *lut), (query, groups, bits, lut)) \
     /* Canonical ASH dot using the prepared query LUT. */ \
     KERNEL_ENTRY(float, ash_canonical_lut_dot_f32, (const unsigned char *code, const float *lut, int groups), (code, lut, groups)) \
     /* Contiguous canonical 4-bit dot; avoids the 16x larger query LUT. */ \

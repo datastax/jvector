@@ -421,6 +421,7 @@ HWY_INLINE float L2SquareDistance(const float *a,
 #include "ash_neighborhood-inl.h"
 #include "ash_projection-inl.h"
 #include "ash_symmetric-inl.h"
+#include "ash_lut-inl.h"
 
 // INT8 projection needs VNNI; the AVX3_DL and AVX3_SPR tiers override these slots.
 int ash_project_i8_available() { return 0; }
