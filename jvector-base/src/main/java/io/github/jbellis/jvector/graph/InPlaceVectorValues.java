@@ -17,6 +17,10 @@
 package io.github.jbellis.jvector.graph;
 
 import io.github.jbellis.jvector.annotations.Experimental;
+import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorUtil;
+import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.nio.ByteOrder;
 
@@ -57,4 +61,46 @@ public interface InPlaceVectorValues extends RandomAccessVectorValues {
     /** Copies are in-place sources too, so the score functions of thread-local copies read in place. */
     @Override
     InPlaceVectorValues copy();
+
+    /**
+     * {@link RandomAccessVectorValues#similarityTo}, with each node's vector read in place where it has an address and
+     * the provider scores in place; otherwise exactly that method.
+     */
+    @Override
+    default void similarityTo(VectorFloat<?> query, VectorSimilarityFunction vsf, int[] nodes, int count, float[] results) {
+        if (!VectorUtil.supportsInPlaceScoring()) {
+            RandomAccessVectorValues.super.similarityTo(query, vsf, nodes, count, results);
+            return;
+        }
+        InPlaceBulkScoring.score(this, query, vsf, nodes, count, results);
+    }
+
+    /**
+     * {@link RandomAccessVectorValues#rerankerFor}, with each node's vector read in place where it has an address and
+     * the provider scores in place; otherwise exactly that method's function. The resulting function is NOT
+     * thread-safe.
+     */
+    @Override
+    default ScoreFunction.ExactScoreFunction rerankerFor(VectorFloat<?> queryVector, VectorSimilarityFunction vsf) {
+        if (!VectorUtil.supportsInPlaceScoring()) {
+            return RandomAccessVectorValues.super.rerankerFor(queryVector, vsf);
+        }
+        ByteOrder order = storedByteOrder();
+        return new ScoreFunction.ExactScoreFunction() {
+            private final VectorFloat<?> scratch = vts.createFloatVector(dimension());
+
+            @Override
+            public float similarityTo(int node2) {
+                long address = storedAddress(node2);
+                if (address <= 0) return copied(node2);
+                return vsf.compare(queryVector, address, order);
+            }
+
+            // A vector without an address: today's copy path, kept out of the hot method.
+            private float copied(int node2) {
+                getVectorInto(node2, scratch, 0);
+                return vsf.compare(queryVector, scratch);
+            }
+        };
+    }
 }
