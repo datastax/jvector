@@ -193,6 +193,14 @@ public interface ImmutableGraphIndex extends AutoCloseable, Accountable {
         void processNeighbors(int level, int node, ScoreFunction scoreFunction, IntMarker visited, NeighborProcessor neighborProcessor);
 
         /**
+         * True when no node's neighbor list can change while this view is open, as for an on-disk graph. A view that
+         * wraps another must forward this. GraphSearcher.resume() then skips expanding nodes it has already expanded.
+         */
+        default boolean neighborsAreFixed() {
+            return false;
+        }
+
+        /**
          * This method is deprecated as most View usages should not need size.
          * Where they do, they could access the graph.
          * @return the number of nodes in the graph
