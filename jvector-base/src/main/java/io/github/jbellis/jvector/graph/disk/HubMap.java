@@ -26,6 +26,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.*;
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -326,5 +327,20 @@ final class HubMap implements AutoCloseable {
             }
             level1File = null;
         }
+    }
+
+    /** Heap the map holds: the per-level node, adjacency and degree tables, the resident level vectors and norms. */
+    long ramBytesUsed() {
+        long size = RamUsageEstimator.shallowSizeOf(this) + OnDiskGraphIndexCompactor.sizeOfInts(degree)
+                + OnDiskGraphIndexCompactor.sizeOfInts(nodes) + OnDiskGraphIndexCompactor.sizeOfInts(adjacency);
+        for (VectorFloat<?> v : vectors) {
+            if (v != null) size += v.ramBytesUsed();
+        }
+        if (norms != null) {
+            for (float[] n : norms) {
+                if (n != null) size += RamUsageEstimator.sizeOf(n);
+            }
+        }
+        return size;
     }
 }
