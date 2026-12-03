@@ -114,6 +114,19 @@ public interface VectorUtilSupport {
   /** Whether canonical 2/4-bit projection codes have a single-vector SIMD kernel. */
   default boolean supportsAshProjectionScoring() { return false; }
 
+  /** Whether {@link #ashBuildQueryLut} builds a query's lookup table in SIMD. */
+  default boolean supportsAshQueryLutBuild() { return false; }
+
+  /**
+   * Fills the lookup table of a rotated query for {@code groups} complete groups of a 1-, 2- or 4-bit canonical
+   * projection code: {@code lut[16 g + nibble]} is the sum over the group's dimensions of the query coordinate times
+   * the level the nibble's field decodes to, bit-identical to {@code FusedASHLayout.buildQueryLut}'s definition
+   * ({@code 0 + q[d0] c0 + q[d1] c1 + ...} in slot order). A partial last group is the caller's.
+   */
+  default void ashBuildQueryLut(float[] qProj, int groups, int bitsPerDimension, float[] lut) {
+    throw new UnsupportedOperationException("no SIMD query table build");
+  }
+
   /** Whether canonical ASH codes can use an already prepared nibble LUT in SIMD. */
   default boolean supportsAshCanonicalLutScoring() { return false; }
 
