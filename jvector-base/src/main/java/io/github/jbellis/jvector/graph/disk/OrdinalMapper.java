@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.graph.disk;
 
+import io.github.jbellis.jvector.annotations.Experimental;
 import org.agrona.collections.Int2IntHashMap;
 
 import java.util.Map;
@@ -145,6 +146,46 @@ public interface OrdinalMapper {
                 return OMITTED;
             }
             return oldOrdinal;
+        }
+    }
+
+    /**
+     * Array-backed mapper for one of several sources whose new ordinals share one space: {@code oldToNew} is this
+     * source's table by old ordinal; {@code newToOld} and {@code newToSource} are the shared tables by new ordinal.
+     * A new ordinal that belongs to another source, or to none, maps back to {@link #OMITTED}.
+     */
+    @Experimental
+    class ArrayMapper implements OrdinalMapper {
+        private final int source;
+        private final int[] oldToNew;
+        private final int[] newToOld;
+        private final int[] newToSource;
+        private final int maxOrdinal;
+
+        public ArrayMapper(int source, int[] oldToNew, int[] newToOld, int[] newToSource, int maxOrdinal) {
+            this.source = source;
+            this.oldToNew = oldToNew;
+            this.newToOld = newToOld;
+            this.newToSource = newToSource;
+            this.maxOrdinal = maxOrdinal;
+        }
+
+        @Override
+        public int maxOrdinal() {
+            return maxOrdinal;
+        }
+
+        @Override
+        public int oldToNew(int oldOrdinal) {
+            return oldOrdinal < 0 || oldOrdinal >= oldToNew.length ? OMITTED : oldToNew[oldOrdinal];
+        }
+
+        @Override
+        public int newToOld(int newOrdinal) {
+            if (newOrdinal < 0 || newOrdinal >= newToSource.length || newToSource[newOrdinal] != source) {
+                return OMITTED;
+            }
+            return newToOld[newOrdinal];
         }
     }
 }

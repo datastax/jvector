@@ -609,6 +609,18 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     }
 
     @Override
+    public void encodeTo(VectorFloat<?>[] vectors, int count, ByteSequence<?>[] codes) {
+        // the row-major copy the block kernel reads, made for this batch and dropped with it (see #rowMajorCodebooks)
+        for (int i = 0; i < count; i++) {
+            if (vectors[i] == null) {   // a hole: the block encoder takes a dense block, so encode one at a time, skipping it as the default does
+                for (int j = 0; j < count; j++) if (vectors[j] != null) encodeTo(vectors[j], codes[j]);
+                return;
+            }
+        }
+        encodeBlock(vectors, count, codes, anisotropicThreshold > UNWEIGHTED ? null : rowMajorCodebooks());
+    }
+
+    @Override
     public void encodeTo(VectorFloat<?> vector, ByteSequence<?> dest) {
         if (anisotropicThreshold > UNWEIGHTED)
             encodeAnisotropic(globalCentroid == null ? vector : sub(vector, globalCentroid), dest);

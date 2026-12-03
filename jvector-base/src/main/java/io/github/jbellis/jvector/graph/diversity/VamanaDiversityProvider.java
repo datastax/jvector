@@ -18,6 +18,7 @@ package io.github.jbellis.jvector.graph.diversity;
 
 import io.github.jbellis.jvector.annotations.VisibleForTesting;
 import io.github.jbellis.jvector.graph.NodeArray;
+import java.util.function.IntFunction;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.BitSet;
@@ -29,12 +30,25 @@ public class VamanaDiversityProvider implements DiversityProvider {
     /** the diversity threshold; 1.0 is equivalent to HNSW; Vamana uses 1.2 or more */
     public final float alpha;
 
-    /** used to compute diversity */
+    /** used to compute diversity; null when the provider was built from a score-function source */
     public final BuildScoreProvider scoreProvider;
+    private final IntFunction<ScoreFunction> diversityScoreFunctions;
 
     /** Create a new diversity provider */
     public VamanaDiversityProvider(BuildScoreProvider scoreProvider, float alpha) {
         this.scoreProvider = scoreProvider;
+        this.diversityScoreFunctions = scoreProvider::diversityScoreFunctionFor;
+        this.alpha = alpha;
+    }
+
+    /**
+     * A provider whose candidates are scored by {@code diversityScoreFunctions}: for a candidate node, the function
+     * scoring the other nodes against it (as {@link BuildScoreProvider#diversityScoreFunctionFor}), for callers that
+     * hold their candidates' vectors themselves, such as the graph compactor.
+     */
+    public VamanaDiversityProvider(IntFunction<ScoreFunction> diversityScoreFunctions, float alpha) {
+        this.scoreProvider = null;
+        this.diversityScoreFunctions = diversityScoreFunctions;
         this.alpha = alpha;
     }
 
@@ -44,7 +58,20 @@ public class VamanaDiversityProvider implements DiversityProvider {
      * @return the fraction of short edges (neighbors within alpha=1.0)
      */
     public double retainDiverse(NodeArray neighbors, int maxDegree, int diverseBefore, BitSet selected) {
-        scoreProvider.beginDiversityPrune();
+        return retainDiverse(neighbors, null, maxDegree, diverseBefore, selected);
+    }
+
+    /**
+     * As {@link #retainDiverse(NodeArray, int, int, BitSet)}, with the pruning threshold of candidate {@code i} taken
+     * from {@code thresholdScores[i]} instead of its score in {@code neighbors}: the candidates stay ordered by their
+     * scores, while the threshold can carry a score computed on the same footing as the pairwise comparisons (the
+     * compactor compares decoded candidates, so it thresholds a decoded candidate with its decoded score). Null means
+     * the neighbors' own scores.
+     */
+    public double retainDiverse(NodeArray neighbors, float[] thresholdScores, int maxDegree, int diverseBefore, BitSet selected) {
+        if (scoreProvider != null) {
+            scoreProvider.beginDiversityPrune();
+        }
         for (int i = 0; i < min(diverseBefore, maxDegree); i++) {
             selected.set(i);
         }
@@ -61,8 +88,8 @@ public class VamanaDiversityProvider implements DiversityProvider {
                 }
 
                 int cNode = neighbors.getNode(i);
-                float cScore = neighbors.getScore(i);
-                var sf = scoreProvider.diversityScoreFunctionFor(cNode);
+                float cScore = thresholdScores == null ? neighbors.getScore(i) : thresholdScores[i];
+                var sf = diversityScoreFunctions.apply(cNode);
                 if (isDiverse(cNode, cScore, neighbors, sf, selected, currentAlpha)) {
                     selected.set(i);
                     nSelected++;
