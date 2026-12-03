@@ -119,6 +119,20 @@
   Callers that keep a search open for `resume` should call `endSearch()` when done; code that uses a PQ score function
   outside a `GraphSearcher` should call `ScoreFunction.release()` when done, or each call allocates a new table. See
   [Query tables and search lifetime](docs/search-lifetime.md) for before-and-after examples.
+- `OnDiskGraphIndexCompactor` makes the base layer of the graph it writes reachable from the entry node, since a
+  merge can leave a node with no incoming edge (about one in ten thousand at 60M nodes on a four-way merge of built
+  graphs). It writes level 0 in ordinal order and gives every node an in-edge from a smaller ordinal, so reachability
+  follows by induction without walking the file; the nodes the merge left without one are linked from their own
+  neighbours, or failing those from a nearby ordinal, replacing only edges no other node's chain depends on. It
+  follows the same switch, or `withReconnect(false)` on the compactor. A node that could not be given such an edge
+  fails the merge rather than leave the graph with an unreachable node, and `-Djvector.compaction.verifyReconnect=true`
+  walks the result afterwards and counts what is unreachable, which must be nothing. The merge's diversity selection also keeps a
+  `(source, node)` gathered more than once just once, with its best score, before pruning, and a merge with a
+  compressed sidecar under COSINE scores its cross-source searches through the PQ lookup table, as DOT_PRODUCT and
+  EUCLIDEAN did, with exact rescoring after.
+- `VectorCompressor` gains a default bulk `encodeTo(vectors, count, codes)` that an implementation may override.
+  The compactor no longer calls `InlineVectors.recordWritten` (it writes inline vectors through
+  `InlineVectors.writeInline`); the method remains available.
 
 # Upgrading from 3.0.x to 4.0.x
 
