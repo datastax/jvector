@@ -20,24 +20,27 @@ import io.github.jbellis.jvector.annotations.Experimental;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.util.Accountable;
 import io.github.jbellis.jvector.util.Bits;
-import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 /**
- * An in-memory graph index built and searched while vectors stream in, holding compressed copies of the vectors but
- * not the vectors themselves: the caller owns them and supplies them through a {@link RandomAccessVectorValues}, and
- * searches rerank their best candidates with exact scores read from it. {@link StreamingASHIndex} (ASH codes)
- * implements it.
+ * An in-memory graph index built and searched while vectors stream in, holding no copy of the vectors: the caller
+ * owns them and supplies them by ordinal ({@link RandomAccessVectorValues}, or {@link RandomAccessByteVectorValues}
+ * for INT8), and every exact score is read from them.
  *
- * <p>An index may start cold, without the model its codes need (for ASH a trained projection). A cold index records
- * the ordinals it is given and searches them exactly; once it has its model it encodes them, builds its graph, and
- * continues with compressed scores. {@link #hasModel} tells which.</p>
+ * <p>Every index starts as a graph over the caller's vectors, built and searched with exact scores. Indexes with a
+ * trained model ({@link StreamingASHIndex}, {@link StreamingPQIndex}) train it once, in the background, when enough
+ * vectors have arrived; they then give every vector in the graph a code and switch to scoring with the codes,
+ * reranked with exact scores, without rebuilding the graph. An index given a model when it is created starts with
+ * the codes. Indexes without a model ({@link StreamingExactIndex}) keep exact scores. {@link #hasModel} tells which
+ * scores an index uses.</p>
  *
  * <p>{@link #add}, {@link #markDeleted} and {@link #search} may be called from many threads; each ordinal is added
- * once, and its vector must be readable from the caller's vectors from before the call until the index is
- * discarded.</p>
+ * once, and its vector must be readable from the caller's vectors, unchanged, from before the call until the index
+ * is closed or discarded.</p>
+ *
+ * @param <V> the type of the caller's vectors and queries
  */
 @Experimental
-public interface StreamingIndex extends Accountable {
+public interface StreamingIndex<V> extends Accountable, AutoCloseable {
     /**
      * Adds the caller's vector at {@code ordinal}.
      *
@@ -49,36 +52,38 @@ public interface StreamingIndex extends Accountable {
     void markDeleted(int ordinal);
 
     /**
-     * The {@code topK} nearest vectors to {@code query}: a graph search for {@code rerankK} candidates with compressed
-     * scores, reranked with exact scores; exact over the recorded vectors while the index is cold.
+     * The {@code topK} nearest vectors to {@code query}: a graph search for {@code rerankK} candidates, scored with
+     * the index's codes and reranked with exact scores, or scored exactly while the index has no codes.
      */
-    SearchResult search(VectorFloat<?> query, int topK, int rerankK, Bits acceptOrds);
+    SearchResult search(V query, int topK, int rerankK, Bits acceptOrds);
 
     /**
-     * The scores for searching {@link #graph} with a searcher of the caller's own, such as one that resumes searches:
-     * compressed scores reranked with exact scores. While the index is cold its graph is empty; search with
-     * {@link #search} until {@link #hasModel}.
+     * The scores {@link #search} uses, for searching {@link #graph} with a searcher of the caller's own, such as one
+     * that resumes searches. The scores are chosen when this is called, so a provider made before the index switches
+     * to codes keeps scoring exactly.
      */
-    SearchScoreProvider searchScoreProviderFor(VectorFloat<?> query);
+    SearchScoreProvider searchScoreProviderFor(V query);
 
-    /** True once the index has the model its codes need, and searches use its graph. */
+    /** True when searches score with the index's codes; always true for an index without a model. */
     boolean hasModel();
 
     /**
-     * The mean of every vector added, kept as vectors arrive, so writing the index needs no pass over the vectors to
-     * center them (as NVQ does). Null before any vector with a value was added.
-     */
-    VectorFloat<?> mean();
-
-    /**
-     * Readies the index to be written, with every vector encoded under its final model; a cold index fixes its model
-     * now. Call only while no vectors are being added.
+     * Readies the index to be written: waits for a training or encoding already under way to finish, so the index
+     * has one model or none. Call only while no vectors are being added.
      */
     void prepareForFlush();
 
-    /** The graph; empty while the index is cold. */
+    /** The graph. */
     OnHeapGraphIndex graph();
 
-    /** The graph builder, for finishing the graph (cleanup) or writing it; see {@link #graph}. */
+    /** The graph builder, for finishing the graph (cleanup) or writing it; see {@link #prepareForFlush}. */
     GraphIndexBuilder builder();
+
+    /**
+     * Stops background work that reads the caller's vectors (training, encoding) and waits for it to end, so the
+     * caller may then free the vectors once its own searches over the index have finished. Call once no vectors are
+     * being added; the index is not used afterwards.
+     */
+    @Override
+    void close();
 }
