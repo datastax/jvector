@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.IntStream;
 import io.github.jbellis.jvector.annotations.Experimental;
 import io.github.jbellis.jvector.graph.*;
+import io.github.jbellis.jvector.management.GraphIndexBuilderConfig;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedFeature;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
@@ -91,6 +92,14 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     // Compaction constants
 
     private static final float DIVERSITY_ALPHA = 1.2f;
+    // whether the written graph's base layer is repaired for reachability afterwards: the builder's switch unless
+    // withReconnect set it, read when the repair would run
+    private Boolean reconnectSetting;
+    // Chain edges counted as level 0 is written, two bits per node: whether the node has one, or two, in-edges from
+    // nodes of smaller ordinal. Level 0 is written in ordinal order, so a node with one is reachable once its source
+    // is: every node having one proves the base layer reachable (OnDiskGraphReconnect.linkChain), and a node with two
+    // can lose one to make room for another's.
+    private AtomicFixedBitSet chainOnce, chainTwice;
     private static final int TARGET_BATCHES_PER_SOURCE = 40;
     private static final int TARGET_NODES_PER_BATCH = 128;
 
@@ -178,7 +187,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     private final LongAdder scratchHeap = new LongAdder(); // heap of the scratch instances created so far, for ramBytesUsed()
     // The busiest target's (cell, node) pairs per node measured by the previous range of the current source (0 before
     // the first): sizes the next range's per-task pair tables exactly instead of growing them by doubling.
-    private long walkMaxTargetPairsPerNode = 0;
+    private long[] walkTargetPairsPerNode;      // per target index of the source being walked: pairs per node the previous range measured
     // What level 0 evaluates candidates from: the wide code for coded sources, the vectors
     // themselves for full-precision ones. Non-null only while level 0 runs.
     private PreEncodedCodeCache candidateStore;
@@ -385,6 +394,16 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             throw new IllegalArgumentException(e.getMessage(), e);
         }
         this.version = version;
+        return this;
+    }
+
+    /**
+     * Whether the written graph's base layer is repaired for reachability after the merge (see
+     * {@link OnDiskGraphReconnect}); null, the default, follows the builder's switch, {@code jvector.reconnectOrphans}.
+     */
+    @Experimental
+    public OnDiskGraphIndexCompactor withReconnect(Boolean reconnect) {
+        this.reconnectSetting = reconnect;
         return this;
     }
 
@@ -802,10 +821,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     }
 
     /**
-     * Opens a sharded compaction of this compactor's sources; see {@link ShardedCompaction}. The
-     * live nodes this compactor was built with must be those of every shard together.
-     */
-    /**
      * Copies every {@code with*} setting from {@code parent}: the one place a shard's settings come from, so a new
      * setter is added here and nowhere else (the same-source join threshold is the shard's own and is not copied).
      */
@@ -815,6 +830,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         walkQueryBytes = parent.walkQueryBytes;
         recordAnnounceAhead = parent.recordAnnounceAhead;
         walkDirectSetting = parent.walkDirectSetting;
+        reconnectSetting = parent.reconnectSetting;
     }
 
     /**
@@ -855,6 +871,70 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             scratch.onAfterClose(outputPath);
             scratch.releaseTransientState();
             truncateScratchSections(outputPath, strategy, scratch);
+        }
+        reconnectOutput(outputPath);
+    }
+
+    /**
+     * Makes every node of the written graph's base layer reachable from the entry node, as the builder's
+     * {@code cleanup()} does for the graphs it builds: the merge selects each node's edges on its own, so a node
+     * whose every in-edge lost out to diversity can be left unreachable, and no search descending from the entry node
+     * could return it.
+     */
+    private boolean reconnectWanted() {
+        return reconnectSetting != null ? reconnectSetting : GraphIndexBuilderConfig.getInstance().isReconnectOrphans();
+    }
+
+    /** Counts the chain edges {@code newOrdinal}'s record gives: one to each selected neighbour of larger ordinal. */
+    private void countChainEdges(int newOrdinal, SelectedVecCache selected) {
+        AtomicFixedBitSet once = chainOnce, twice = chainTwice;
+        if (once == null) return;
+        for (int k = 0; k < selected.size; k++) {
+            int to = selected.nodes[k];
+            if (to > newOrdinal && once.getAndSet(to)) twice.set(to);
+        }
+    }
+
+    /**
+     * Makes every node of the written base layer reachable from the entry node, without walking the file. Level 0 is
+     * written in ordinal order, and the write counted for every node its chain edges, in-edges from nodes of smaller
+     * ordinal: a node with one is reachable once its source is, so once every node past the first has one and the
+     * entry node links to the first, reachability follows by induction ({@link OnDiskGraphReconnect#linkChain}).
+     * Only the records of the nodes the merge left without one, about one in a hundred, are read and rewritten. A node
+     * that could not be given one, which the pass has never left, voids the certificate and fails the merge rather than
+     * write a graph with an unreachable node. {@code -Djvector.compaction.verifyReconnect=true} then walks the file
+     * and counts what is unreachable, which must be nothing.
+     */
+    private void reconnectOutput(Path graphPath) {
+        if (!reconnectWanted()) return;
+        long t0 = System.nanoTime();
+        AtomicFixedBitSet once = chainOnce, twice = chainTwice;
+        chainOnce = chainTwice = null;
+        if (once == null) {
+            log.warn("Reconnect: the write kept no chain edges, so the base layer is not proven reachable");
+            return;
+        }
+        try {
+            int[] entry = resolveEntryNodeSource();
+            int entryOrdinal = remappers.get(entry[0]).oldToNew(entry[1]);
+            long[] linked = OnDiskGraphReconnect.linkChain(graphPath, once, twice, entryOrdinal, executor);
+            log.info("Reconnect: {} nodes without a chain edge; {} linked from a neighbour, {} from a predecessor, {} left; the entry node {} node 0; in {} ms",
+                     linked[0], linked[1], linked[2], linked[3], linked[4] == 1 ? "reaches" : "does NOT reach", (System.nanoTime() - t0) / 1_000_000);
+            if (linked[3] > 0 || linked[4] == 0) {
+                throw new IllegalStateException("the written graph has " + linked[3] + " nodes that no predecessor could link"
+                        + (linked[4] == 0 ? ", and no node the entry node reaches could be linked to node 0" : "")
+                        + ": its base layer is not proven reachable");
+            }
+            if (Boolean.getBoolean("jvector.compaction.verifyReconnect")) {
+                long t1 = System.nanoTime();
+                long unreachable = OnDiskGraphReconnect.countUnreachable(graphPath, entryOrdinal);
+                log.info("Reconnect check: {} nodes unreachable from the entry node, in {} ms", unreachable, (System.nanoTime() - t1) / 1_000_000);
+                if (unreachable > 0) {
+                    throw new IllegalStateException(unreachable + " nodes of the written graph are unreachable from the entry node despite the chain certificate");
+                }
+            }
+        } catch (IOException e) {
+            throw new RuntimeException("Reconnecting the merged graph failed", e);
         }
     }
 
@@ -907,6 +987,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             // which held one until writeSidecar copied out of it. Resize once, here.
             truncateScratchSections(graphPath, inlineStrategy, scratch, sidecarStrategy);
         }
+        reconnectOutput(graphPath);
     }
 
     /**
@@ -1092,7 +1173,12 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         // maxLevel source; fall back to any live node that is at maxLevel.
         for (int s = 0; s < sources.size(); s++) {
             if (sources.get(s).getMaxLevel() >= maxLevel) {
-                int originalEntry = sources.get(s).getView().entryNode().node;
+                int originalEntry;
+                try (var view = sources.get(s).getView()) {   // a view holds a reader: not left for the collector
+                    originalEntry = view.entryNode().node;
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
                 if (liveNodes.get(s).get(originalEntry)) {
                     return new int[]{s, originalEntry};
                 }
@@ -1126,8 +1212,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                                  ProductQuantization pq)
             throws IOException, ExecutionException, InterruptedException {
 
-        int maxCandidateSize = maxCandidateSize();
-        int scratchDegree = scratchDegree();
         // one scratch per worker thread, closed together when the pass is done (as the builder keeps its scratch)
         final ExplicitThreadLocal<Scratch> threadLocalScratch = newScratchLocal(pq);
         scratchLocal = threadLocalScratch;
@@ -1146,9 +1230,13 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         }
         // the merged sidecar codes as PQVectors, for the searches' approximate scores (see buildCrossSourceScoreProvider)
         PreEncodedCodeCache sidecarCache = activeSidecarStrategy.getCodeCache();
-        sidecarCodes = compressedPrecision && pq != null && sidecarCache != null
+        sidecarCodes = compressedPrecision && pq != null && sidecarCache != null && sidecarCache.codeSize() == pq.getSubspaceCount()
                 ? new SuppliedPQVectors(pq, maxOrdinal + 1, sidecarCache::get) : null;
 
+        if (reconnectWanted()) {
+            chainOnce = new AtomicFixedBitSet(maxOrdinal + 1);
+            chainTwice = new AtomicFixedBitSet(maxOrdinal + 1);
+        }
         for (int level = 0; level < maxDegrees.size(); level++) {
             int searchTopK = searchTopK(maxDegrees.get(level));
             if (level == 0) log.info("Cross-link search budget: searchTopK={} per target", searchTopK);
@@ -1220,7 +1308,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                         // nodes are one contiguous range, so a group of consecutive batches is a range of
                         // new ordinals. The cell walk scans for the whole range before its batches run.
                         OrdinalMapper m = remappers.get(s);
-                        walkMaxTargetPairsPerNode = 0;
+                        walkTargetPairsPerNode = null;
                         int range = exactJoinRange(s, 0, 0, 0);
                         log.info("Cell walk: source {} in ranges of {} nodes (pair budget {} MB{}, query budget {} MB{})", s, range,
                                  (walkPairBytes > 0 ? walkPairBytes : Math.max(EXACT_JOIN_PAIR_BYTES_MIN, Math.min(EXACT_JOIN_PAIR_BYTES_MAX, Runtime.getRuntime().maxMemory() / 8))) >> 20,
@@ -1233,7 +1321,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                             exactJoin = null;                       // released before the next walk allocates
                             if (previous != null) {
                                 // size the next range from the pairs the previous one measured
-                                walkMaxTargetPairsPerNode = (previous.maxTargetPairs + previous.n - 1) / Math.max(1, previous.n);
+                                walkTargetPairsPerNode = previous.pairsPerNodeByTarget();
                                 int next = exactJoinRange(s, previous.n, previous.pairsWalked, previous.maxTargetPairs);
                                 if (next != range) {
                                     log.info("Cell walk: source {} ranges of {} nodes ({} pairs per node measured)",
@@ -1762,6 +1850,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     remappers.get(selected.sourceIdx[k])
                             .oldToNew(selected.nodes[k]);
         }
+        countChainEdges(newOrdinal, selected);
 
         return writer.writeInlineNodeRecord(
                 newOrdinal,
@@ -1797,6 +1886,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         for (int k = 0; k < selected.size; k++) {
             selected.nodes[k] = mapper.oldToNew(selected.nodes[k]);
         }
+        countChainEdges(newOrdinal, selected);
         retainedOnlyNodes.incrementAndGet();
         return writer.writeInlineNodeRecord(newOrdinal, scratch.baseVec, selected, scratch.pqCode);
     }
@@ -2384,12 +2474,20 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         }
         size += sizeOfInts(sizeRank) + sizeOfInts(l0ProcessOrder) + sizeOfInts(cellWalkPosition) + sizeOfInts(cellToPosition);
         size += sizeOfInts(cellStart) + sizeOfInts(mergedSrc) + sizeOfInts(mergedNode) + sizeOfInts(mergedNbrSrc) + sizeOfInts(mergedNbrNode);
-        if (reverseCandidates != null) size += reverseCandidates.ramBytesUsed();
-        if (cellMap != null) size += cellMap.ramBytesUsed();
+        // each read once into a local: the merge nulls these fields as it goes, and this may be polled while it runs
+        var reverse = reverseCandidates;
+        if (reverse != null) size += reverse.ramBytesUsed();
+        var once = chainOnce; var twice = chainTwice;
+        if (once != null) size += once.ramBytesUsed();
+        if (twice != null) size += twice.ramBytesUsed();
+        var map = cellMap;
+        if (map != null) size += map.ramBytesUsed();
         var join = exactJoin;
         if (join != null) size += join.ramBytesUsed();
-        if (candidateStore != null) size += candidateStore.ramBytesUsed();
-        if (diversityCache != null) size += diversityCache.ramBytesUsed();
+        var store = candidateStore;
+        if (store != null) size += store.ramBytesUsed();
+        var codes = diversityCache;
+        if (codes != null) size += codes.ramBytesUsed();
         size += scratchHeap.sum();
         return size;
     }
@@ -2455,7 +2553,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
     /** Decodes the wide code of merged ordinal {@code newOrd} into {@code dst}: the reconstruction, centroid added back. */
     private void decodeWide(Scratch scratch, int newOrd, VectorFloat<?> dst) {
-        ByteSequence<?> code = scratch.wideCode(pqWide.getSubspaceCount());
+        ByteSequence<?> code = scratch.wideCode(diversityCache.codeSize());   // one byte per subspace, as the cache holds them
         diversityCache.get(newOrd, scratch.wideCodeBytes);
         pqWide.decode(code, dst);
     }
@@ -2823,9 +2921,13 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 if (sc.rows == null) sc.rows = new StoreRowReader(candidateStore, dimension);
                 long[][] pairs = pairsByTask[task];
                 int[] count = countByTask[task];
-                // sized from the previous range's busiest target (plus a tenth), so the tables are not grown by doubling
-                final long perNode = walkMaxTargetPairsPerNode > 0 ? walkMaxTargetPairsPerNode + walkMaxTargetPairsPerNode / 10 + 1 : 6;
-                for (int t = 0; t < j.targets; t++) pairs[t] = new long[(int) Math.min(Integer.MAX_VALUE - 8, Math.max(64, (to - from) * perNode))];
+                // each target's table sized from the rate the previous range measured for that target (plus a tenth), so the
+                // tables are not grown by doubling and together they stay what the range sizing charged
+                final long[] measured = walkTargetPairsPerNode;
+                for (int t = 0; t < j.targets; t++) {
+                    long perNode = measured != null && t < measured.length && measured[t] > 0 ? measured[t] + measured[t] / 10 + 1 : 6;
+                    pairs[t] = new long[(int) Math.min(Integer.MAX_VALUE - 8, Math.max(64, (to - from) * perNode))];
+                }
                 final ByteBuffer buf = direct ? sc.directBuffer(candidateStore, readBufBytes) : null;
                 int bufLo = 0, bufHi = 0, bufBase = 0;   // rows [bufLo, bufHi) are in buf, row bufLo at bufBase
                 for (int i = from; i < to; i++) {
@@ -2862,7 +2964,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                             if (cn <= 0) continue;
                             if (scanned > 0 && scanned + cn > CELL_BUDGET) break;
                             scanned += cn;
-                            if (count[ti] == pairs[ti].length) pairs[ti] = Arrays.copyOf(pairs[ti], pairs[ti].length * 2);
+                            if (count[ti] == pairs[ti].length) pairs[ti] = Arrays.copyOf(pairs[ti], (int) Math.min(Integer.MAX_VALUE - 8, 2L * pairs[ti].length));
                             pairs[ti][count[ti]++] = ((long) cell << 32) | i;
                         }
                         cellCodesScanned.add(scanned);
@@ -2894,7 +2996,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             }
             joinAll(sorts);
             final long[] pairs = new long[total];
-            mergeSortedRuns(runs, runCounts, pairs, Math.max(1, Math.min(taskWindowSize * 4, total / 65536)));
+            mergeSortedRuns(runs, runCounts, pairs, Math.max(1, Math.min(taskWindowSize * 4, total / 65536)), cellCount, executor);
+            j.targetPairs[ti] = total;
             for (int c = 0; c < tasks1; c++) pairsByTask[c][ti] = null;
             pairTotal += total;
             maxTargetPairs = Math.max(maxTargetPairs, total);
@@ -3010,7 +3113,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      * {@code parts} ranges at equal cell boundaries, each range's slice of every run is found by binary search, and
      * each range is merged with a small heap over the runs into its own stretch of {@code out}.
      */
-    private void mergeSortedRuns(long[][] runs, int[] counts, long[] out, int parts) {
+    static void mergeSortedRuns(long[][] runs, int[] counts, long[] out, int parts, int cellCount, ForkJoinPool pool) {
         final int r = runs.length;
         final long[] splitKey = new long[parts + 1];
         for (int p = 0; p < parts; p++) splitKey[p] = ((long) cellCount * p / parts) << 32;
@@ -3026,29 +3129,23 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         }
         final long[] offset = new long[parts + 1];
         for (int p = 0; p <= parts; p++) { long o = 0; for (int c = 0; c < r; c++) o += lb[p][c]; offset[p] = o; }
-        List<Callable<Void>> tasks = new ArrayList<>();
-        for (int p = 0; p < parts; p++) {
-            final int part = p;
-            if (offset[p + 1] == offset[p]) continue;
-            tasks.add(() -> {
-                final int[] pos = new int[r], end = new int[r], heap = new int[r];
-                int size = 0;
-                for (int c = 0; c < r; c++) {
-                    pos[c] = lb[part][c]; end[c] = lb[part + 1][c];
-                    if (pos[c] < end[c]) heap[size++] = c;
-                }
-                for (int i = size / 2 - 1; i >= 0; i--) siftDown(heap, size, i, runs, pos);   // heap of runs by head key
-                int at = (int) offset[part];
-                while (size > 0) {
-                    int c = heap[0];
-                    out[at++] = runs[c][pos[c]++];
-                    if (pos[c] == end[c]) heap[0] = heap[--size];
-                    siftDown(heap, size, 0, runs, pos);
-                }
-                return null;
-            });
-        }
-        joinAll(tasks);
+        pool.submit(() -> IntStream.range(0, parts).parallel().forEach(part -> {
+            if (offset[part + 1] == offset[part]) return;
+            final int[] pos = new int[r], end = new int[r], heap = new int[r];
+            int size = 0;
+            for (int c = 0; c < r; c++) {
+                pos[c] = lb[part][c]; end[c] = lb[part + 1][c];
+                if (pos[c] < end[c]) heap[size++] = c;
+            }
+            for (int i = size / 2 - 1; i >= 0; i--) siftDown(heap, size, i, runs, pos);   // heap of runs by head key
+            int at = (int) offset[part];
+            while (size > 0) {
+                int c = heap[0];
+                out[at++] = runs[c][pos[c]++];
+                if (pos[c] == end[c]) heap[0] = heap[--size];
+                siftDown(heap, size, 0, runs, pos);
+            }
+        })).join();
     }
 
     private static void siftDown(int[] heap, int size, int i, long[][] runs, int[] pos) {

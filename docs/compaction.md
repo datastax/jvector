@@ -253,3 +253,24 @@ Comparison against build-from-scratch (results averaged over three runs).
 
 All datasets above can be compacted under `COMPACT` with `measureRecall=false` and `-Xmx5g`. In addition, compaction successfully scales to a dataset with 2560 dimensions and 10M vectors under the same heap constraint.
 
+## Reconnecting unreachable nodes
+
+The merge selects each node's neighbors on its own, so a node whose every incoming edge lost out to
+diversity pruning is left unreachable from the entry node, and no search can return it; on merges of
+graphs built by `GraphIndexBuilder`: about one node in a hundred on small merges, one in ten thousand at 60M nodes on
+a four-way merge. After the output is written, the
+compactor repairs the base layer of the finished file. It counts every node's incoming edges as it writes
+level 0; a node left with none is linked from one of its own neighbors (its best candidates already),
+into a free slot or in place of that neighbor's worst edge whose target keeps another incoming edge, so
+the change strands nobody. That costs two record reads and a write per such node and no search. A node
+none of whose neighbors can take the edge (every one full of edges others depend on) is linked from an
+ordinal predecessor under the same rule, down to the first node if need be. A node every predecessor refuses
+takes over a predecessor's edge to a node past it, and that node is linked from the new one instead, so both keep a
+chain edge; one that still cannot be placed fails the merge rather than leave it unreachable. The first node is then linked from the entry node, or,
+when the entry node's every edge is some node's only incoming edge, from the nearest node the entry node reaches
+that can take it. The repaired records are not forced to disk; as with the writers, durability is the caller's.
+`-Djvector.compaction.verifyReconnect=true` walks the finished base layer from the entry node afterwards and fails the
+merge if any node is unreachable; the walk holds an int and a bit per node, about 4 GB at a billion nodes, and is
+a check, not part of the merge. It follows the same
+switch as the builder: `-Djvector.reconnectOrphans=false` or
+`GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)` turns it off.

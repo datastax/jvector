@@ -25,8 +25,8 @@ import static java.lang.Math.*;
 
 /**
  * Scan results of a full-precision merge for one range of a searching source's new ordinals:
- * per larger target and node, the best {@code k} scanned ordinals with their exact scores, as
- * packed {@code (score bits << 32 | ordinal)} min-heaps in one flat array.
+ * per larger target and node, the best {@code k} scanned ordinals with their scores, as packed
+ * {@code (sortable score << 32 | ordinal)} min-heaps in one flat array.
  */
 final class ExactJoin {
     final int src, lo, n, k;
@@ -37,6 +37,7 @@ final class ExactJoin {
     final float[] thresholds;          // score of the k-th best so far, -inf until the heap is full
     long pairsWalked;                  // (cell, node) pairs the walk scored, all targets; sizes the next range
     long maxTargetPairs;               // the busiest target's share of them
+    final long[] targetPairs;          // per target index: its share, so the next range sizes each table from its own rate
     final Object[] locks = new Object[1024];
 
     private final int numSources;
@@ -60,6 +61,7 @@ final class ExactJoin {
             if (i == src ? selfTarget : sizeRank[i] > sizeRank[src]) targetIndex[i] = t++;
         }
         targets = t;
+        targetPairs = new long[targets];
         heaps = new long[Math.multiplyExact(Math.multiplyExact(targets, n), k)];
         sizes = new int[targets * n];
         thresholds = new float[targets * n];
@@ -111,8 +113,16 @@ final class ExactJoin {
     }
 
     /** Heap the join holds: the heaps, their sizes and thresholds, and the target tables. */
+    /** Pairs per node this range measured, per target index, rounded up: what the next range sizes each table from. */
+    long[] pairsPerNodeByTarget() {
+        long[] rates = new long[targets];
+        for (int t = 0; t < targets; t++) rates[t] = (targetPairs[t] + n - 1) / Math.max(1, n);
+        return rates;
+    }
+
     long ramBytesUsed() {
         return RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.sizeOf(heaps) + RamUsageEstimator.sizeOf(sizes)
-                + RamUsageEstimator.sizeOf(thresholds) + RamUsageEstimator.sizeOf(targetIndex) + RamUsageEstimator.sizeOf(sizeRank);
+                + RamUsageEstimator.sizeOf(thresholds) + RamUsageEstimator.sizeOf(targetIndex) + RamUsageEstimator.sizeOf(targetPairs)
+                + RamUsageEstimator.shallowSizeOf(locks);   // sizeRank is the compactor's, counted there
     }
 }
