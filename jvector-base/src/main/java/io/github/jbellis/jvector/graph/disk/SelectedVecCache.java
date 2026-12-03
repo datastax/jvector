@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.graph.disk;
 
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import java.util.*;
 import java.util.concurrent.*;
 import io.github.jbellis.jvector.graph.*;
@@ -69,5 +70,15 @@ final class SelectedVecCache {
         scores[size] = score;
         if (vec != null) vecs[size].copyFrom(vec, 0, 0, vec.length());   // null when the writer needs no neighbour vectors
         size++;
+    }
+
+    /** Heap the cache holds: its arrays and the vector copies. */
+    long ramBytesUsed() {
+        long size = RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.sizeOf(sourceIdx) + RamUsageEstimator.sizeOf(nodes)
+                + RamUsageEstimator.sizeOf(scores) + RamUsageEstimator.shallowSizeOf(views) + RamUsageEstimator.shallowSizeOf(vecs);
+        for (VectorFloat<?> v : vecs) {
+            if (v != null) size += v.ramBytesUsed();
+        }
+        return size;
     }
 }

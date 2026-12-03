@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.graph.disk;
 
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import java.util.*;
 import java.util.concurrent.*;
 import io.github.jbellis.jvector.graph.*;
@@ -107,5 +108,11 @@ final class ExactJoin {
                 thresholds[slot] = NumericUtils.sortableIntToFloat((int) (h[base] >>> 32));
             }
         }
+    }
+
+    /** Heap the join holds: the heaps, their sizes and thresholds, and the target tables. */
+    long ramBytesUsed() {
+        return RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.sizeOf(heaps) + RamUsageEstimator.sizeOf(sizes)
+                + RamUsageEstimator.sizeOf(thresholds) + RamUsageEstimator.sizeOf(targetIndex) + RamUsageEstimator.sizeOf(sizeRank);
     }
 }
