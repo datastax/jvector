@@ -57,36 +57,58 @@ public class TestASHCodeRows extends RandomizedTest {
                                                    AsymmetricHashing.HEADER_BITS + bits * dim, 1, bits, PhysicalCoreExecutor.pool());
             ASHVectors direct = ash.encodeAll(ravv, PhysicalCoreExecutor.pool());
 
-            // rows: the serialized code (byte-identical to QuantizedVector.write) then the centered offset
+            // rows from the block encoder, the pre-encode's path: the serialized code then the centered offset
             int rowBytes = ASHCodeRows.rowBytes(ash);
             var compressor = ASHCodeRows.compressor(ash);
             assertEquals(rowBytes, compressor.compressedVectorSize());
-            byte[] rows = new byte[n * rowBytes];
-            var run = new ASHCodeRows.Run(ash, n);
-            for (int i = 0; i < n; i++) {
-                var row = vts.createByteSequence(rowBytes);
-                compressor.encodeTo(vectors.get(i), row);
-                for (int b = 0; b < rowBytes; b++) rows[i * rowBytes + b] = row.get(b);
-                var code = ash.encode(vectors.get(i));
-                var out = ByteBufferIndexWriter.create(rowBytes - Float.BYTES, false);
-                code.write(out, ash.quantizedDim, ash.bitsPerDimension);
-                byte[] expected = java.util.Arrays.copyOf(out.getBuffer().array(), rowBytes - Float.BYTES);
-                assertArrayEquals("row " + i + " at " + bits + " bits", expected, java.util.Arrays.copyOfRange(rows, i * rowBytes, i * rowBytes + rowBytes - Float.BYTES));
-                assertEquals(ash.centeredOffset(code), ASHCodeRows.centeredOffset(ash, rows, i * rowBytes), 0f);
-                run.add(rows, i * rowBytes);
-            }
-            assertEquals(n, run.size());
-            // the block encoder (the pre-encode's path) writes the same rows as one vector at a time
             VectorFloat<?>[] block = vectors.toArray(new VectorFloat<?>[0]);
             ByteSequence<?>[] blockRows = new ByteSequence<?>[n];
             for (int i = 0; i < n; i++) blockRows[i] = vts.createByteSequence(rowBytes);
             compressor.encodeTo(block, n, blockRows);
+            byte[] rows = new byte[n * rowBytes];
+            var run = new ASHCodeRows.Run(ash, n);
             for (int i = 0; i < n; i++) {
-                for (int b = 0; b < rowBytes; b++) assertEquals("block row " + i + " byte " + b, rows[i * rowBytes + b], blockRows[i].get(b));
+                for (int b = 0; b < rowBytes; b++) rows[i * rowBytes + b] = blockRows[i].get(b);
+                run.add(rows, i * rowBytes);
             }
+            assertEquals(n, run.size());
+            // One vector at a time writes the model's own serialization (byte-identical to QuantizedVector.write) with the
+            // code's centered offset, and agrees with the block's row to the two projection kernels' summation orders: a
+            // coordinate on a quantization boundary may take the other level (rare: a float ulp against a level's width),
+            // which moves the scale with it; otherwise the headers agree to a half-precision ulp.
+            int flippedFields = 0;
+            var single = AsymmetricHashing.QuantizedVector.createEmpty(ash.quantizedDim, bits);
+            var batched = AsymmetricHashing.QuantizedVector.createEmpty(ash.quantizedDim, bits);
+            byte[] singleRow = new byte[rowBytes];
+            for (int i = 0; i < n; i++) {
+                var row = vts.createByteSequence(rowBytes);
+                compressor.encodeTo(vectors.get(i), row);
+                for (int b = 0; b < rowBytes; b++) singleRow[b] = row.get(b);
+                var code = ash.encode(vectors.get(i));
+                var out = ByteBufferIndexWriter.create(rowBytes - Float.BYTES, false);
+                code.write(out, ash.quantizedDim, ash.bitsPerDimension);
+                byte[] expected = java.util.Arrays.copyOf(out.getBuffer().array(), rowBytes - Float.BYTES);
+                assertArrayEquals("row " + i + " at " + bits + " bits", expected, java.util.Arrays.copyOf(singleRow, rowBytes - Float.BYTES));
+                assertEquals(ash.centeredOffset(code), ASHCodeRows.centeredOffset(ash, singleRow, 0), 0f);
+                ASHCodeRows.read(ash, singleRow, 0, single);
+                ASHCodeRows.read(ash, rows, i * rowBytes, batched);
+                int flipped = 0;
+                for (int d = 0; d < ash.quantizedDim; d++) {
+                    if (AsymmetricHashing.projectionComponent(single.extraBits, 0, d, bits) != AsymmetricHashing.projectionComponent(batched.extraBits, 0, d, bits)) flipped++;
+                }
+                flippedFields += flipped;
+                assertEquals("block row " + i + " landmark", single.landmark, batched.landmark);
+                if (flipped == 0) {
+                    assertEquals("block row " + i + " scale", single.scale, batched.scale, 2e-3f * Math.abs(single.scale));
+                    assertEquals("block row " + i + " offset", single.offset, batched.offset, 2e-3f * Math.abs(single.offset) + 1e-3f);
+                    assertEquals("block row " + i + " centered offset", ASHCodeRows.centeredOffset(ash, singleRow, 0), ASHCodeRows.centeredOffset(ash, rows, i * rowBytes),
+                                 2e-3f * Math.abs(ASHCodeRows.centeredOffset(ash, singleRow, 0)) + 1e-3f);
+                }
+            }
+            assertTrue("block rows: " + flippedFields + " of " + (n * ash.quantizedDim) + " fields differ from one vector at a time", flippedFields <= n * ash.quantizedDim / 1000);
 
             // The rows carry fp16 headers, as the model's own serialization does, so the run's vectors score like the
-            // model's own in-memory encoding to the header rounding.
+            // model's own in-memory encoding (the same batched path) to the header rounding.
             ASHVectors fromRows = run.vectors();
             for (int q = 0; q < 5; q++) {
                 var reference = fromRows.scoreFunctionFor(vectors.get(q), VectorSimilarityFunction.DOT_PRODUCT);
