@@ -35,7 +35,8 @@ import io.github.jbellis.jvector.util.Bits;
  *
  * <p>{@link #add}, {@link #markDeleted} and {@link #search} may be called from many threads; each ordinal is added
  * once, and its vector must be readable from the caller's vectors, unchanged, from before the call until the index
- * is closed or discarded.</p>
+ * is closed or discarded, also after {@link #markDeleted}: inserts and searches pass through deleted nodes until graph
+ * cleanup removes them.</p>
  *
  * @param <V> the type of the caller's vectors and queries
  */
