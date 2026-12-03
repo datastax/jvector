@@ -79,9 +79,9 @@ nodes (about 6 s for 8,400 nodes on 8 cores); at 10M it added under 2 s. Turn it
 `-Djvector.reconnectOrphans=false` or `GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)`
 (also over JMX); each builder reads the setting when it is created.
 
-It runs only inside `cleanup()`. Calling `removeDeletedNodes()` on its own, or merging indexes with
-`OnDiskGraphIndexCompactor`, does not reconnect nodes; call `cleanup()` when every node must stay
-reachable.
+It runs inside `cleanup()`, and `OnDiskGraphIndexCompactor` runs the same repair over the base layer
+of the graph it writes (see [Compaction](compaction.md)). Calling `removeDeletedNodes()` on its own does
+not reconnect nodes; call `cleanup()` when every node must stay reachable.
 
 ## Settings
 

@@ -251,3 +251,18 @@ Comparison against build-from-scratch (results averaged over three runs).
 
 All datasets above can be compacted under `COMPACT` with `measureRecall=false` and `-Xmx5g`. In addition, compaction successfully scales to a dataset with 2560 dimensions and 10M vectors under the same heap constraint.
 
+## Reconnecting unreachable nodes
+
+The merge selects each node's neighbors on its own, so a node whose every incoming edge lost out to
+diversity pruning is left unreachable from the entry node, and no search can return it; on merges of
+graphs built by `GraphIndexBuilder`: about one node in a hundred on small merges, one in ten thousand at 60M nodes on
+a four-way merge. After the output is written, the
+compactor repairs the base layer of the finished file. It counts every node's incoming edges as it writes
+level 0; a node left with none is linked from one of its own neighbors (its best candidates already),
+into a free slot or in place of that neighbor's worst edge whose target keeps another incoming edge, so
+the change strands nobody. That costs two record reads and a write per such node and no search. The few
+nodes it cannot place (every neighbor full of edges others depend on) go to the builder's search-based
+repair ([Reconnecting unreachable nodes](graph-construction.md#reconnecting-unreachable-nodes)), which
+replaces edges the same way, including a fused output's codes. It follows the same
+switch as the builder: `-Djvector.reconnectOrphans=false` or
+`GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)` turns it off.

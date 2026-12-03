@@ -75,6 +75,14 @@ public class AtomicFixedBitSet extends BitSet {
         return (prev & mask) != 0;
     }
 
+    /** Clears bit {@code i}; returns whether it was set, so that of several threads clearing it exactly one sees true. */
+    public boolean getAndClear(int i) {
+        int idx = index(i);
+        long mask = mask(i);
+        long prev = storage.getAndAccumulate(idx, mask, (p, m) -> p & ~m);
+        return (prev & mask) != 0;
+    }
+
     @Override
     public void clear() {
         for (int i = 0; i < storage.length(); i++) {

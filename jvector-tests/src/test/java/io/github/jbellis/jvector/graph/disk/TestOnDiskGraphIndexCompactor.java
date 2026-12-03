@@ -60,6 +60,7 @@ import java.util.function.IntFunction;
 
 import static io.github.jbellis.jvector.TestUtil.createRandomVectors;
 import static io.github.jbellis.jvector.quantization.KMeansPlusPlusClusterer.UNWEIGHTED;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
@@ -647,7 +648,9 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
             live.add(liveSmall);
             live.add(liveBig);
 
-            var compactor = new OnDiskGraphIndexCompactor(graphs, live, vsf, null);
+            // the reconnect pass runs after the write and may replace a retained edge to reinsert an orphan;
+            // this test checks the records as the fast path wrote them, so the repair is off
+            var compactor = new OnDiskGraphIndexCompactor(graphs, live, vsf, null).withReconnect(false);
             var outputPath = testDirectory.resolve("fastpath_compacted");
             compactor.compact(outputPath);
 
@@ -1855,6 +1858,208 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
         }
     }
 
+    /**
+     * Every node of the merged base layer is reachable from the entry node: the merge selects each node's edges on
+     * its own, which leaves about one node in a hundred with no in-edge, and reconnects them afterwards as the
+     * builder's cleanup() does. With the repair off those nodes stay unreachable; with it on, none is, with and
+     * without deletions.
+     */
+    @Test
+    public void testMergedGraphReconnectsUnreachableNodes() throws Exception {
+        var rnd = new java.util.Random(863);
+        int nSrc = 4, perSource = 4000;
+        for (var vsf : new VectorSimilarityFunction[] {VectorSimilarityFunction.DOT_PRODUCT, VectorSimilarityFunction.COSINE}) {
+            List<Path> paths = new ArrayList<>();
+            for (int s = 0; s < nSrc; s++) {
+                paths.add(buildPlainSourceGraph(seededVectors(rnd, perSource, dimension), vsf, true, "reconnect_src_" + vsf + "_" + s));
+            }
+            // the premise, on the sources the repair is then checked on; a COSINE merge of these sources happens to leave none
+            int unrepaired = mergeAndCountUnreachable(paths, vsf, 0.0, "reconnect_off_" + vsf, false);
+            if (vsf == VectorSimilarityFunction.DOT_PRODUCT) assertTrue("the merge leaves nodes unreachable until the repair runs", unrepaired > 0);
+            for (double dead : new double[] {0.0, 0.3}) {
+                assertEquals(vsf + ": base-layer nodes unreachable from the entry node, " + dead + " deleted",
+                             0, mergeAndCountUnreachable(paths, vsf, dead, "reconnect_merged_" + vsf + "_" + dead, true));
+            }
+        }
+    }
+
+    /**
+     * A fused output's repaired records keep their codes in step with their edges: after the repair, every slot's
+     * code is the code of the neighbour in that slot, and the graph still searches.
+     */
+    @Test
+    public void testMergedFusedGraphReconnectsWithCodesInStep() throws Exception {
+        var rnd = new java.util.Random(864);
+        VectorSimilarityFunction vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        int nSrc = 3, perSource = 3000;
+        List<Path> paths = new ArrayList<>();
+        for (int s = 0; s < nSrc; s++) {
+            paths.add(buildFusedSourceGraph(seededVectors(rnd, perSource, dimension), vsf, true, "reconnect_fused_src_" + s));
+        }
+        List<ReaderSupplier> suppliers = new ArrayList<>();
+        List<OnDiskGraphIndex> graphs = new ArrayList<>();
+        List<FixedBitSet> live = new ArrayList<>();
+        try {
+            for (Path path : paths) {
+                var rs = ReaderSupplierFactory.open(path);
+                suppliers.add(rs);
+                var g = OnDiskGraphIndex.load(rs);
+                var lv = new FixedBitSet(g.getIdUpperBound());
+                lv.set(0, g.getIdUpperBound());
+                graphs.add(g);
+                live.add(lv);
+            }
+            // the premise: this merge strands nodes until the repair runs, so the repair below does replace edges
+            assertTrue("the fused merge leaves nodes unreachable until the repair runs",
+                       mergeAndCountUnreachable(paths, vsf, 0.0, "reconnect_fused_off", false) > 0);
+            Path out = testDirectory.resolve("reconnect_fused_merged");
+            // with the search-based repair run afterwards as a check: it walks the result and finds nothing to reinsert
+            System.setProperty("jvector.compaction.verifyReconnect", "true");
+            try {
+                new OnDiskGraphIndexCompactor(graphs, live, vsf, null).compact(out);
+            } finally {
+                System.clearProperty("jvector.compaction.verifyReconnect");
+            }
+            try (ReaderSupplier rs = ReaderSupplierFactory.open(out)) {
+                var merged = OnDiskGraphIndex.load(rs);
+                assertEquals("unreachable nodes after the repair", 0, unreachableFromEntry(merged));
+                var fused = (FusedPQ) merged.getFeatures().get(FeatureId.FUSED_PQ);
+                var pq = fused.getCompressor();
+                int codeSize = fused.codeSize();
+                try (var view = merged.getView()) {
+                    var vec = vectorTypeSupport.createFloatVector(dimension);
+                    var code = vectorTypeSupport.createByteSequence(codeSize);
+                    byte[] stored = new byte[codeSize * merged.getDegree(0)];
+                    int edges = 0;
+                    for (var nodes = merged.getNodes(0); nodes.hasNext(); ) {
+                        int node = nodes.nextInt();
+                        var it = view.getNeighborsIterator(0, node);
+                        int[] nbrs = new int[it.size()];
+                        for (int k = 0; k < nbrs.length; k++) nbrs[k] = it.nextInt();
+                        view.featureReaderForNode(node, FeatureId.FUSED_PQ).readFully(stored);
+                        for (int k = 0; k < nbrs.length; k++) {
+                            view.getVectorInto(nbrs[k], vec, 0);
+                            code.zero();
+                            pq.encodeTo(vec, code);
+                            for (int b = 0; b < codeSize; b++) {
+                                assertEquals("code of node " + node + " slot " + k, code.get(b), stored[k * codeSize + b]);
+                            }
+                            edges++;
+                        }
+                    }
+                    assertTrue(edges > 0);
+                    try (var searcher = new GraphSearcher(merged)) {
+                        assertSearchFinds(searcher, merged, view, 0, vsf);
+                    }
+                }
+                merged.close();
+            }
+        } finally {
+            for (var g : graphs) g.close();
+            for (var rs : suppliers) rs.close();
+        }
+    }
+
+    /** Merges the graphs at {@code paths} with a share {@code dead} of their nodes deleted; how many base-layer nodes are unreachable. */
+    private int mergeAndCountUnreachable(List<Path> paths, VectorSimilarityFunction vsf, double dead, String name, boolean reconnect) throws Exception {
+        List<ReaderSupplier> suppliers = new ArrayList<>();
+        List<OnDiskGraphIndex> graphs = new ArrayList<>();
+        List<FixedBitSet> live = new ArrayList<>();
+        try {
+            var deaths = new java.util.Random(7);
+            for (Path path : paths) {
+                var rs = ReaderSupplierFactory.open(path);
+                suppliers.add(rs);
+                var g = OnDiskGraphIndex.load(rs);
+                var lv = new FixedBitSet(g.getIdUpperBound());
+                for (int i = 0; i < g.getIdUpperBound(); i++) {
+                    if (deaths.nextDouble() >= dead) lv.set(i);
+                }
+                graphs.add(g);
+                live.add(lv);
+            }
+            Path out = testDirectory.resolve(name);
+            new OnDiskGraphIndexCompactor(graphs, live, vsf, null).withReconnect(reconnect).compact(out);
+            try (ReaderSupplier rs = ReaderSupplierFactory.open(out)) {
+                var merged = OnDiskGraphIndex.load(rs);
+                int unreached = unreachableFromEntry(merged);
+                // a search over the repaired records finds the exact nearest neighbour of a stored vector (a merge left
+                // unrepaired on purpose may have stranded it)
+                if (reconnect) {
+                    try (var searcher = new GraphSearcher(merged); var view = merged.getView()) {
+                        assertSearchFinds(searcher, merged, view, 0, vsf);
+                    }
+                }
+                merged.close();
+                return unreached;
+            }
+        } finally {
+            for (var g : graphs) g.close();
+            for (var rs : suppliers) rs.close();
+        }
+    }
+
+    private VectorFloat<?> storedVector(OnDiskGraphIndex.View view, int node) {
+        var v = vectorTypeSupport.createFloatVector(dimension);
+        view.getVectorInto(node, v, 0);
+        return v;
+    }
+
+    /** A top-32 search for node {@code query}'s vector returns its exact nearest neighbour (brute force) among its results. */
+    private void assertSearchFinds(GraphSearcher searcher, OnDiskGraphIndex graph, OnDiskGraphIndex.View view, int query,
+                                   VectorSimilarityFunction vsf) {
+        int nearest = exactNearest(graph, view, query, vsf);
+        var found = searcher.search(DefaultSearchScoreProvider.exact(storedVector(view, query), vsf, view), 32, Bits.ALL).getNodes();
+        boolean hit = false;
+        for (var ns : found) hit |= ns.node == nearest;
+        assertTrue("exact nearest " + nearest + " of node " + query + " among the top 32", hit);
+    }
+
+    /** The stored node whose vector scores best against node {@code query}'s vector, by brute force. */
+    private int exactNearest(OnDiskGraphIndex graph, OnDiskGraphIndex.View view, int query, VectorSimilarityFunction vsf) {
+        var q = storedVector(view, query);
+        var v = vectorTypeSupport.createFloatVector(dimension);
+        int best = -1;
+        float bestScore = Float.NEGATIVE_INFINITY;
+        for (var nodes = graph.getNodes(0); nodes.hasNext(); ) {
+            int node = nodes.nextInt();
+            view.getVectorInto(node, v, 0);
+            float score = vsf.compare(q, v);
+            if (score > bestScore) {
+                bestScore = score;
+                best = node;
+            }
+        }
+        return best;
+    }
+
+    /** How many base-layer nodes a walk from the entry node does not reach. */
+    static int unreachableFromEntry(OnDiskGraphIndex graph) throws IOException {
+        try (var view = graph.getView()) {
+            int upper = graph.getIdUpperBound();
+            var seen = new FixedBitSet(upper);
+            var queue = new java.util.ArrayDeque<Integer>();
+            int entry = view.entryNode().node;
+            seen.set(entry);
+            queue.add(entry);
+            while (!queue.isEmpty()) {
+                int node = queue.poll();
+                for (var it = view.getNeighborsIterator(0, node); it.hasNext(); ) {
+                    int nb = it.nextInt();
+                    if (nb >= 0 && !seen.get(nb)) {
+                        seen.set(nb);
+                        queue.add(nb);
+                    }
+                }
+            }
+            int unreached = 0;
+            for (var nodes = graph.getNodes(0); nodes.hasNext(); ) {
+                if (!seen.get(nodes.nextInt())) unreached++;
+            }
+            return unreached;
+        }
+    }
+
     /** Fused-PQ source graph over {@code vecs}; {@code hierarchy} adds upper layers (needed for cell assignment). */
     private Path buildFusedSourceGraph(List<VectorFloat<?>> vecs, VectorSimilarityFunction vsf, boolean hierarchy, String name) throws IOException {
         RandomAccessVectorValues ravv = new ListRandomAccessVectorValues(vecs, dimension);
@@ -2061,8 +2266,8 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
      */
     @Test
     public void testSidecarParityNearDuplicateMerge() throws Exception {
-        // COSINE: the LUT declines unsupported metrics, so this exercises the exact-scoring
-        // fallback with the full parity stack (reassigned ordinals, code cache, reverse offers).
+        // COSINE: scored through PQVectors' cosine decoder over the code cache, then exact-rescored, with the full
+        // parity stack (reassigned ordinals, code cache, reverse offers).
         sidecarParityMerge(VectorSimilarityFunction.COSINE);
     }
 
@@ -2471,5 +2676,34 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
             if (it.nextInt() == node) return true;
         }
         return false;
+    }
+
+    /** The cell walk's merge of sorted pair runs by cell partition is the sorted concatenation, for any run shapes and partition count. */
+    @Test
+    public void mergeSortedRunsIsTheSortedConcatenation() {
+        var rnd = new java.util.Random(42);
+        for (int trial = 0; trial < 40; trial++) {
+            int runs = 1 + rnd.nextInt(6), cells = 1 + rnd.nextInt(50);
+            long[][] run = new long[runs][];
+            int[] counts = new int[runs];
+            List<Long> all = new ArrayList<>();
+            int node = 0;
+            for (int r = 0; r < runs; r++) {
+                counts[r] = rnd.nextInt(4) == 0 ? 0 : rnd.nextInt(3000);   // some tasks have no pairs
+                run[r] = new long[counts[r] + rnd.nextInt(3)];             // capacity past the count, as a task's table has
+                for (int i = 0; i < counts[r]; i++) {
+                    long key = ((long) rnd.nextInt(cells) << 32) | (node++ & 0xFFFFFFFFL);   // keys are unique within a run and across runs
+                    run[r][i] = key;
+                    all.add(key);
+                }
+                java.util.Arrays.sort(run[r], 0, counts[r]);
+            }
+            long[] expected = all.stream().mapToLong(Long::longValue).sorted().toArray();
+            for (int parts : new int[] {1, 2, 3, 8}) {
+                long[] out = new long[expected.length];
+                OnDiskGraphIndexCompactor.mergeSortedRuns(run, counts, out, parts, cells, java.util.concurrent.ForkJoinPool.commonPool());
+                assertArrayEquals("trial " + trial + " parts " + parts, expected, out);
+            }
+        }
     }
 }
