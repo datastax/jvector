@@ -521,41 +521,13 @@ public class TestProductQuantization extends RandomizedTest {
     }
 
     @Test
-    public void testPQCodebookSums() {
-        // Generate a PQ for random 2D vectors
-        var vectors = createRandomVectors(10000, 384);
-        var pq = ProductQuantization.compute(new ListRandomAccessVectorValues(vectors, 384), 48, 256, false);
-
-        MutablePQVectors pqm = new MutablePQVectors(pq);
-
-        // build the index vector-at-a-time (on disk)
-        for (int ordinal = 0; ordinal < vectors.size(); ordinal++)
-        {
-            VectorFloat<?> v = vectors.get(ordinal);
-            // compress the new vector and add it to the PQVectors
-            pqm.encodeAndSet(ordinal, v);
-        }
-
-        for (VectorSimilarityFunction vsf : VectorSimilarityFunction.values()) {
-            var sf = pqm.diversityFunctionFor(10, vsf);
-
-            ImmutablePQVectors pqi = ImmutablePQVectors.encodeAndBuild(pq, vectors.size(), new ListRandomAccessVectorValues(vectors, 384), ForkJoinPool.commonPool());
-            var sf2 = pqi.diversityFunctionFor(10, vsf);
-
-            for (int i = 0; i < vectors.size(); i++) {
-                assertEquals(vsf.name(), sf.similarityTo(i), sf2.similarityTo(i), 1e-6);
-            }
-        }
-    }
-
-    @Test
     public void testDiversityMatchesDecodedVectorsForEveryShape() {
         // Uneven, tiny, 1-, 2-, 4- and 8-float, odd, mixed and wide shapes, and subspace counts that leave the
         // unrolled loop a remainder. Shapes of 16 floats or more (128/8, 256/8, 136/8, 80/5, 160/10, 384/24) use the
         // pair table where the provider has one; 384/24 also leaves the table's widest gather a remainder.
         int[][] shapes = {{7, 4}, {7, 7}, {32, 32}, {64, 32}, {128, 64}, {64, 16}, {128, 16},
                 {37, 37}, {120, 40}, {72, 12}, {96, 8}, {104, 13}, {24, 3}, {80, 5}, {96, 3}, {52, 13},
-                {128, 8}, {160, 10}, {256, 8}, {136, 8}, {384, 24}, {100, 32}, {60, 7}};
+                {128, 8}, {160, 10}, {256, 8}, {136, 8}, {384, 24}, {384, 48}, {100, 32}, {60, 7}};
         for (int[] shape : shapes) {
             int dim = shape[0], m = shape[1];
             var vectors = createRandomVectors(2000, dim);
@@ -566,18 +538,20 @@ public class TestProductQuantization extends RandomizedTest {
             var immutable = ImmutablePQVectors.encodeAndBuild(pq, vectors.size(), ravv, ForkJoinPool.commonPool());
             var a = vectorTypeSupport.createFloatVector(dim);
             var b = vectorTypeSupport.createFloatVector(dim);
-            pq.decode(mutable.get(10), a);
-            for (VectorSimilarityFunction vsf : VectorSimilarityFunction.values()) {
-                var fromMutable = mutable.diversityFunctionFor(10, vsf);
-                var fromImmutable = immutable.diversityFunctionFor(10, vsf);
-                for (int i = 0; i < 200; i++) {
-                    pq.decode(mutable.get(i), b);
-                    float expected = vsf.compare(a, b);
-                    String where = vsf + " dim=" + dim + " m=" + m + " node=" + i;
-                    // Native and Java add in different orders, so the last bits may differ.
-                    double tolerance = 1e-5 * Math.max(1, Math.abs(expected));
-                    assertEquals(where, expected, fromMutable.similarityTo(i), tolerance);
-                    assertEquals(where, expected, fromImmutable.similarityTo(i), tolerance);
+            // Each store against its own codes: bulk encoding can settle a near-tie differently from encodeAndSet.
+            for (PQVectors pqv : List.of(mutable, immutable)) {
+                pq.decode(pqv.get(10), a);
+                for (VectorSimilarityFunction vsf : VectorSimilarityFunction.values()) {
+                    var scores = pqv.diversityFunctionFor(10, vsf);
+                    for (int i = 0; i < 200; i++) {
+                        pq.decode(pqv.get(i), b);
+                        float expected = vsf.compare(a, b);
+                        String where = pqv.getClass().getSimpleName() + " " + vsf + " dim=" + dim + " m=" + m
+                                       + " node=" + i;
+                        // Native and Java add in different orders, so the last bits may differ.
+                        double tolerance = 1e-5 * Math.max(1, Math.abs(expected));
+                        assertEquals(where, expected, scores.similarityTo(i), tolerance);
+                    }
                 }
             }
         }

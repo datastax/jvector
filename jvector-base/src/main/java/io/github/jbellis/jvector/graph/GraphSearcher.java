@@ -58,6 +58,12 @@ public class GraphSearcher implements Closeable {
     // nothing but the final visited set
     private final ImmutableGraphIndex.IntMarker visitedMarker;
     private final NodesUnsorted evictedResults;
+    // Nodes that a call of this search expanded at layer 0 and then evicted, on a view whose neighbor lists cannot
+    // change. All their neighbors are visited, so expanding them again would score nothing (see searchLayer0).
+    private final IntHashSet expandedEvicted = new IntHashSet();
+    // Set when a layer-0 call completes; cleared by setView, a new search and each call's start. While it is set,
+    // the nodes in evictedResults were expanded on the current view.
+    private boolean evictedExpandedOnView;
     // Scored nodes that the current layer search can no longer expand (see searchOneLayer); they return to the
     // candidates at the next layer search, so a later layer or resume() sees the same candidates as before.
     private final NodesUnsorted deferredCandidates;
@@ -232,6 +238,8 @@ public class GraphSearcher implements Closeable {
      */
     public void setView(ImmutableGraphIndex.View view) {
         this.view = view;
+        expandedEvicted.clear();
+        evictedExpandedOnView = false;
     }
 
     /**
@@ -416,6 +424,8 @@ public class GraphSearcher implements Closeable {
         // reset the scratch data structures
         approximateResults.clear();
         evictedResults.clear();
+        expandedEvicted.clear();
+        evictedExpandedOnView = false;
         deferredCandidates.clear();
         candidates.clear();
         visited.clear();
@@ -525,6 +535,8 @@ public class GraphSearcher implements Closeable {
 
             var scoreFunction = scoreProvider.scoreFunction();
             int visits = 0;
+            // the skip set does not change during a layer search
+            boolean skipExpanded = !expandedEvicted.isEmpty();
             // the main search loop
             while (candidates.size() > 0) {
                 if (stopSearch(candidates, scoreTracker, rerankK, threshold, adaptive)) {
@@ -540,6 +552,11 @@ public class GraphSearcher implements Closeable {
 
                 // skip edge loading if we've found a local maximum and we have enough results
                 if (tracking && scoreTracker.shouldStop() && candidates.size() >= rerankK - approximateResults.size()) {
+                    continue;
+                }
+
+                // a node this search already expanded has no unvisited neighbors left to score
+                if (skipExpanded && expandedEvicted.contains(topCandidateNode)) {
                     continue;
                 }
 
@@ -580,6 +597,14 @@ public class GraphSearcher implements Closeable {
     }
 
     private void searchLayer0(int topK, int rerankK, float threshold) {
+        // A node evicted by the last call was expanded earlier, unless that call's threshold let its score tracker
+        // skip expansions. On a view whose neighbor lists cannot change, expanding it again scores nothing.
+        // The call must also have completed on this view (see evictedExpandedOnView).
+        if (evictedExpandedOnView && evictedResults.size() > 0 && resumeThreshold <= 0 && view.neighborsAreFixed()) {
+            for (int i = 0; i < evictedResults.size(); i++) {
+                expandedEvicted.add(evictedResults.node[i]);
+            }
+        }
         resumeThreshold = threshold;
         // rR is persistent to save on allocations
         rerankedResults.clear();
@@ -589,7 +614,9 @@ public class GraphSearcher implements Closeable {
         evictedResults.foreach(candidates::push);
         evictedResults.clear();
 
+        evictedExpandedOnView = false;
         searchOneLayer(scoreProvider, rerankK, threshold, 0, acceptOrds);
+        evictedExpandedOnView = true;
     }
 
     SearchResult reranking(int topK, int rerankK, float rerankFloor) {

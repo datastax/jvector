@@ -29,6 +29,8 @@ import java.util.Random;
 import java.util.concurrent.ForkJoinPool;
 import java.util.function.IntUnaryOperator;
 
+import static io.github.jbellis.jvector.TestUtil.PQ_TIE;
+import static io.github.jbellis.jvector.TestUtil.pqDistances;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -38,8 +40,6 @@ import static org.junit.Assert.assertTrue;
  */
 @ThreadLeakScope(ThreadLeakScope.Scope.NONE)
 public class TestPQBlockEncoding extends RandomizedTest {
-    private static final double TIE = 1e-5;
-
     @Test
     public void bulkEncodingPicksNearestCentroids() {
         var vts = VectorizationProvider.getInstance().getVectorTypeSupport();
@@ -67,13 +67,13 @@ public class TestPQBlockEncoding extends RandomizedTest {
                         var single = pq.encode(vector);
                         for (int m = 0, offset = 0; m < subspaces; offset += pq.getSubvectorSize(m), m++) {
                             int chosen = Byte.toUnsignedInt(codes.get(i).get(m));
-                            double[] d = distances(pq, m, offset, vector);
+                            double[] d = pqDistances(pq, m, offset, vector);
                             double best = Double.MAX_VALUE, second = Double.MAX_VALUE;
                             for (double x : d) {
                                 if (x < best) { second = best; best = x; } else if (x < second) second = x;
                             }
-                            assertTrue(where + " vector=" + i + " m=" + m, d[chosen] <= best * (1 + TIE) + TIE);
-                            if (second > best * (1 + TIE) + TIE) {
+                            assertTrue(where + " vector=" + i + " m=" + m, d[chosen] <= best * (1 + PQ_TIE) + PQ_TIE);
+                            if (second > best * (1 + PQ_TIE) + PQ_TIE) {
                                 assertEquals(where + " vector=" + i + " m=" + m, Byte.toUnsignedInt(single.get(m)), chosen);
                             }
                         }
@@ -81,20 +81,5 @@ public class TestPQBlockEncoding extends RandomizedTest {
                 }
             }
         }
-    }
-
-    private static double[] distances(ProductQuantization pq, int m, int offset, VectorFloat<?> vector) {
-        var codebook = pq.getCodebookVector(m);
-        var centroid = pq.getGlobalCentroid();
-        int width = pq.getSubvectorSize(m), k = pq.getClusterCount();
-        double[] d = new double[k];
-        for (int c = 0; c < k; c++) {
-            for (int j = 0; j < width; j++) {
-                double x = vector.get(offset + j) - (centroid == null ? 0 : centroid.get(offset + j));
-                double diff = x - codebook.get(c * width + j);
-                d[c] += diff * diff;
-            }
-        }
-        return d;
     }
 }

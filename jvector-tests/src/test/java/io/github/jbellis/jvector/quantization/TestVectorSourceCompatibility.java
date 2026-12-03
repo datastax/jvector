@@ -29,6 +29,7 @@ import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.ForkJoinPool;
 
+import static io.github.jbellis.jvector.TestUtil.assertSameOrTiedPQCodes;
 import static org.junit.Assert.*;
 
 /** Compare the same quantizer on file, resident and borrowed point-only sources. */
@@ -82,13 +83,35 @@ public class TestVectorSourceCompatibility {
     }
 
     private static void encodingMatches(ProductQuantization pq, Input input, ForkJoinPool pool) {
-        var expected = pq.encodeAll(input.resident, pool);
-        assertEquals(expected, pq.encodeAll(input.file, pool));
+        // Shared sources encode one vector at a time, as encode does, so their codes match exactly. In-memory vectors
+        // encode in blocks, which can settle a near-tie the other way.
+        var expected = pq.encodeAll(input.file, pool);
         assertEquals(expected, pq.encodeAll(input.pointOnly(), pool));
         for (int i = 0; i < ROWS; i++) assertEquals(pq.encode(input.vectors.get(i)), expected.get(i));
-        assertScoresEqual(expected, pq.encodeAll(input.file, pool), input.vectors.get(0));
+        var resident = pq.encodeAll(input.resident, pool);
+        assertEquals(ROWS, resident.count());
+        for (int i = 0; i < ROWS; i++)
+            assertSameOrTiedPQCodes("row " + i, pq, input.vectors.get(i), expected.get(i), resident.get(i));
+        // In-memory and file codes score alike on every node whose codes match, to within rounding: scores from
+        // identical codes can differ in the last bit on Panama. Near-tie codes, checked above, score differently.
+        var query = input.vectors.get(0);
+        for (var metric : VectorSimilarityFunction.values()) {
+            var fromFile = expected.scoreFunctionFor(query.copy(), metric);
+            var fromResident = resident.scoreFunctionFor(query.copy(), metric);
+            var tableFromFile = expected.precomputedScoreFunctionFor(query.copy(), metric);
+            var tableFromResident = resident.precomputedScoreFunctionFor(query.copy(), metric);
+            for (int i = 0; i < ROWS; i++) {
+                if (!expected.get(i).equals(resident.get(i))) continue;
+                float s = fromFile.similarityTo(i), t = tableFromFile.similarityTo(i);
+                assertEquals(metric + " row " + i, s, fromResident.similarityTo(i),
+                             1e-6f * Math.max(1, Math.abs(s)));
+                assertEquals(metric + " table row " + i, t, tableFromResident.similarityTo(i),
+                             1e-6f * Math.max(1, Math.abs(t)));
+            }
+        }
     }
 
+    /** Scores from identical codes, to within rounding: they can differ in the last bit on Panama. */
     private static void assertScoresEqual(CompressedVectors a, CompressedVectors b, VectorFloat<?> query) {
         for (var metric : VectorSimilarityFunction.values()) {
             var scoreA = a.scoreFunctionFor(query.copy(), metric);
@@ -96,8 +119,9 @@ public class TestVectorSourceCompatibility {
             var tableA = a.precomputedScoreFunctionFor(query.copy(), metric);
             var tableB = b.precomputedScoreFunctionFor(query.copy(), metric);
             for (int i = 0; i < a.count(); i++) {
-                assertEquals(scoreA.similarityTo(i), scoreB.similarityTo(i), 0f);
-                assertEquals(tableA.similarityTo(i), tableB.similarityTo(i), 0f);
+                float s = scoreA.similarityTo(i), t = tableA.similarityTo(i);
+                assertEquals(metric + " row " + i, s, scoreB.similarityTo(i), 1e-6f * Math.max(1, Math.abs(s)));
+                assertEquals(metric + " table row " + i, t, tableB.similarityTo(i), 1e-6f * Math.max(1, Math.abs(t)));
             }
         }
     }
