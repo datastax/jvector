@@ -21,6 +21,7 @@ import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
 import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import org.junit.Test;
 
@@ -74,6 +75,14 @@ public class TestASHCodeRows extends RandomizedTest {
                 if (i % 2 == 0) run.add(rows, i * rowBytes); else run.add(ByteBuffer.wrap(rows), i * rowBytes);
             }
             assertEquals(n, run.size());
+            // the block encoder (the pre-encode's path) writes the same rows as one vector at a time
+            VectorFloat<?>[] block = vectors.toArray(new VectorFloat<?>[0]);
+            ByteSequence<?>[] blockRows = new ByteSequence<?>[n];
+            for (int i = 0; i < n; i++) blockRows[i] = vts.createByteSequence(rowBytes);
+            compressor.encodeTo(block, n, blockRows);
+            for (int i = 0; i < n; i++) {
+                for (int b = 0; b < rowBytes; b++) assertEquals("block row " + i + " byte " + b, rows[i * rowBytes + b], blockRows[i].get(b));
+            }
 
             // The rows carry fp16 headers, as the model's own serialization does, so the reference is the model's score
             // function over the same rows' codes (an ASHVectors over the run), and the in-memory encoding agrees to the

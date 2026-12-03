@@ -422,17 +422,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         return this;
     }
 
-    @Experimental
-    public OnDiskGraphIndexCompactor withVersion(int version) {
-        try {
-            GraphIndexFormatFactory.forVersion(version);
-        } catch (GraphIndexFormatFactory.UnsupportedVersionException e) {
-            throw new IllegalArgumentException(e.getMessage(), e);
-        }
-        this.version = version;
-        return this;
-    }
-
     /**
      * Whether the written graph's base layer is repaired for reachability after the merge (see
      * {@link GraphReconnector}); null, the default, follows the builder's switch, {@code jvector.reconnectOrphans}.
@@ -2486,13 +2475,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             final ASHVectors codes = run.vectors();
             // the join's survivors keep the scores the sweep gave them (the same query, the same kernel); the retained
             // neighbours and the offers are scored here, with the node's query
-            final ASHCodeRows.CellScorer rows = run.scorer();
-            int[] toScore = scratch.bulkIds(candSize);
             float[] scored = scratch.bulkScores(candSize);
-            int unscored = 0;
-            for (int ci = 0; ci < candSize; ci++) if (!scratch.candScored[ci]) toScore[unscored++] = ci;
-            rows.score(scratch.nodeQuery, toScore, unscored, scored);
-            for (int i = 0; i < unscored; i++) scratch.candScore[toScore[i]] = scored[i];
+            run.scorer().score(scratch.nodeQuery, scored);   // the whole run, in the kernel's blocks of 32
+            for (int ci = 0; ci < candSize; ci++) if (!scratch.candScored[ci]) scratch.candScore[ci] = scored[ci];
             final var symmetric = new ASHSymmetricScorer(codes);   // the rows carry their centered offsets: no per-code work
             var provider = new VamanaDiversityProvider(ci -> symmetric.scoreFunctionFor(ci), DIVERSITY_ALPHA);
             int k = scratch.diversity.select(scratch.candSrc, scratch.candNode, scratch.candScore, null, provider, candSize, maxDegree, scratch.chosen);
@@ -2939,8 +2924,12 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     selectCellsByBeam(sc, sc.cellScorer, cellToPosition[ownCell]);
                     if (ashWalkMode) {
                         // the hub map rotated the node with the walk's model for the beam: that query serves the sweep too
-                        ASHCodeRows.Query pq = cellMap.ash == ashWalk ? sc.cellScorer.detachQuery() : null;
-                        if (pq == null) { pq = preparer.newQuery(); preparer.prepare(q, pq); }
+                        ASHCodeRows.Query pq;
+                        if (cellMap.ash == ashWalk) {
+                            pq = sc.cellScorer.walkQuery();
+                        } else {
+                            pq = preparer.newQuery(); preparer.prepare(q, pq);
+                        }
                         prepared[i] = pq;
                     }
                     sc.probeNode = -1;

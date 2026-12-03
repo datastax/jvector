@@ -19,6 +19,7 @@ package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
+import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing.QuantizedVector;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
@@ -108,12 +109,14 @@ public final class ASHCodeRows {
         private final int rowBytes;
         private final ThreadLocal<QuantizedVector> code;
         private final ThreadLocal<byte[]> row;
+        private final ThreadLocal<AsymmetricHashing.EncodingBatch> batch;
 
         private Compressor(AsymmetricHashing ash) {
             this.ash = ash;
             this.rowBytes = rowBytes(ash);
             this.code = ThreadLocal.withInitial(() -> QuantizedVector.createEmpty(ash.quantizedDim, ash.bitsPerDimension));
             this.row = ThreadLocal.withInitial(() -> new byte[rowBytes]);
+            this.batch = ThreadLocal.withInitial(ash::newEncodingBatch);
         }
 
         public AsymmetricHashing model() {
@@ -140,6 +143,44 @@ public final class ASHCodeRows {
             ByteSequence<?> dest = vectorTypeSupport.createByteSequence(rowBytes);
             encodeTo(v, dest);
             return dest;
+        }
+
+        /** Encodes a block through the model's batched projection, as {@link AsymmetricHashing#encodeAll} does. */
+        @Override
+        public void encodeTo(VectorFloat<?>[] vectors, int count, ByteSequence<?>[] codes) {
+            AsymmetricHashing.EncodingBatch batch = this.batch.get();
+            int first = 0;
+            for (int i = 0; i < count; i++) {
+                if (vectors[i] == null) {
+                    flush(batch, first, i, codes);
+                    first = i + 1;
+                    continue;
+                }
+                ash.addToBatch(batch, vectors[i]);
+                if (batch.isFull()) {
+                    flush(batch, first, i + 1, codes);
+                    first = i + 1;
+                }
+            }
+            flush(batch, first, count, codes);
+        }
+
+        /** Encodes the batch, whose vectors are {@code vectors[first, end)}, into their rows. */
+        private void flush(AsymmetricHashing.EncodingBatch batch, int first, int end, ByteSequence<?>[] codes) {
+            if (batch.size() == 0) return;
+            ash.encodeBatch(batch);
+            byte[] bytes = row.get();
+            for (int k = 0; k < batch.size(); k++) {
+                ByteSequence<?> dest = codes[first + k];
+                Object raw = dest.get();
+                if (raw instanceof byte[] && dest.offset() == 0) {
+                    ASHCodeRows.write(ash, batch.code(k), (byte[]) raw, 0, batch.centeredOffset(k));
+                } else {
+                    ASHCodeRows.write(ash, batch.code(k), bytes, 0, batch.centeredOffset(k));
+                    for (int b = 0; b < rowBytes; b++) dest.set(b, bytes[b]);
+                }
+            }
+            batch.clear();
         }
 
         @Override
@@ -268,6 +309,23 @@ public final class ASHCodeRows {
             this.lut = new float[Math.multiplyExact(FusedASHLayout.codeGroups(ash.quantizedDim, ash.bitsPerDimension), 16)];
         }
 
+        /**
+         * A query copied from a state the model's {@link ASHQueryPreparer} prepared, so a vector rotated once for the
+         * library's scorers serves the row scorers too: the rotation and landmark terms are copied, the lookup table
+         * copied where the state built one and built here otherwise.
+         */
+        public static Query copyOf(AsymmetricHashing ash, PreparedQuery prepared) {
+            ASHQueryPreparer.State state = ASHQueryPreparer.state(ash, prepared, true);
+            Query q = new Query(ash);
+            System.arraycopy(state.prepared.qProj, 0, q.prepared.qProj, 0, q.prepared.qProj.length);
+            System.arraycopy(state.prepared.dotQMuByLandmark, 0, q.prepared.dotQMuByLandmark, 0, q.prepared.dotQMuByLandmark.length);
+            q.prepared.sumQProj = state.prepared.sumQProj;
+            q.prepared.queryNorm = state.prepared.queryNorm;
+            if (state.lut != null) System.arraycopy(state.lut, 0, q.lut, 0, q.lut.length);
+            else FusedASHLayout.buildQueryLut(q.prepared.qProj, ash.quantizedDim, ash.bitsPerDimension, q.lut);
+            return q;
+        }
+
         public long ramBytesUsed() {
             return RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.shallowSizeOf(prepared)
                     + RamUsageEstimator.sizeOf(prepared.qProj) + RamUsageEstimator.sizeOf(prepared.dotQMuByLandmark) + RamUsageEstimator.sizeOf(lut);
@@ -370,9 +428,5 @@ public final class ASHCodeRows {
             return scale.similarity(codes.scales[row] * one[0] + query.prepared.dotQMuByLandmark[codes.landmarks[row] & 255] + codes.offsets[row]);
         }
 
-        /** Scores rows {@code rows[0..count)} against {@code query} into {@code out}. */
-        public void score(Query query, int[] rows, int count, float[] out) {
-            for (int i = 0; i < count; i++) out[i] = score(query, rows[i], out);
-        }
     }
 }

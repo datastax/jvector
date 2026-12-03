@@ -16,10 +16,10 @@
 
 package io.github.jbellis.jvector.graph.disk;
 
-import java.util.concurrent.ForkJoinTask;
-import java.util.List;
-import java.util.ArrayList;
-import io.github.jbellis.jvector.vector.types.ByteSequence;
+import io.github.jbellis.jvector.quantization.ASHVectors;
+import io.github.jbellis.jvector.quantization.ASHQueryPreparer;
+import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
 import io.github.jbellis.jvector.quantization.ASHCodeRows;
 import java.util.concurrent.ForkJoinPool;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
@@ -88,7 +88,7 @@ final class HubMap implements AutoCloseable {
     // The hubs as ASH codes, per level (see encodeHubs): the beams and descents then score a node's exact vector
     // against hub codes with the asymmetric kernel, in place of a float dot product per hub; null = exact vectors.
     AsymmetricHashing ash;
-    ASHCodeRows.CellScorer[] codes;   // per level: the hubs' codes packed for the lookup-table kernel
+    ASHVectors[] codes;               // per level: the hubs' codes, scored by the model's per-code kernel
     // level-1 vectors: read-only file mapping, row = position, in chunks
     private MappedByteBuffer[] level1Chunks;
     private FloatBuffer[] level1Floats;
@@ -115,9 +115,9 @@ final class HubMap implements AutoCloseable {
         private final VectorFloat<?> query = vectorTypeSupport.createFloatVector(dimension);
         private float queryNorm;
         // ASH: the query rotated once per setQuery, and a score function per level over that preparation
-        private ASHCodeRows.QueryPreparer preparer;
-        private ASHCodeRows.Query prepared;      // the query rotated once per setQuery; detachQuery hands it to the walk
-        private final float[] one = new float[1];
+        private ASHQueryPreparer preparer;
+        private PreparedQuery prepared;          // the query rotated once per setQuery; walkQuery copies it for the walk
+        private ScoreFunction.ApproximateScoreFunction[] codeScores;
         // a mapped level-1 vector is copied out before scoring (the kernels take heap vectors)
         private final float[] row = new float[dimension];
         private final VectorFloat<?> rowVector = vectorTypeSupport.createFloatVector(row);
@@ -125,23 +125,24 @@ final class HubMap implements AutoCloseable {
 
         void setQuery(VectorFloat<?> q) {
             if (codes != null) {
-                if (preparer == null) preparer = new ASHCodeRows.QueryPreparer(ash);
-                if (prepared == null) prepared = preparer.newQuery();
+                if (preparer == null) {
+                    preparer = new ASHQueryPreparer(ash);
+                    prepared = preparer.newState();
+                    codeScores = new ScoreFunction.ApproximateScoreFunction[codes.length];
+                }
                 preparer.prepare(q, prepared);
+                for (int level = 1; level < codes.length; level++) {
+                    codeScores[level] = codes[level] == null ? null : codes[level].scoreFunctionFor(prepared);
+                }
                 return;
             }
             query.copyFrom(q, 0, 0, dimension);
             queryNorm = cosine ? (float) Math.sqrt(VectorUtil.dotProduct(q, q)) : 1f;
         }
 
-        /**
-         * The query {@link #setQuery} prepared, handed over: the caller owns it from here (the walk keeps a node's
-         * query for its sweep, so the node is rotated once), and the next setQuery prepares a fresh one.
-         */
-        ASHCodeRows.Query detachQuery() {
-            ASHCodeRows.Query q = prepared;
-            prepared = null;
-            return q;
+        /** The query {@link #setQuery} rotated, as the walk's row scorers take it: the node is rotated once. */
+        ASHCodeRows.Query walkQuery() {
+            return ASHCodeRows.Query.copyOf(ash, prepared);
         }
 
         // level-1 rows read for one bulk call, reused (as the on-disk view's bulk scoring reuses its targets)
@@ -197,7 +198,7 @@ final class HubMap implements AutoCloseable {
         /** Higher is closer. */
         float score(int level, int position) {
             if (codes != null) {
-                return codes[level].score(prepared, position, one);
+                return codeScores[level].similarityTo(position);
             }
             VectorFloat<?> v = vectors[level];
             int o = position * dimension;
@@ -236,36 +237,13 @@ final class HubMap implements AutoCloseable {
             ash = AsymmetricHashing.initialize(new HubVectors(1), similarityFunction, AsymmetricHashing.ITQ, encodedBits, 1,
                                                bitsPerDimension, pool);
         }
-        codes = new ASHCodeRows.CellScorer[topLevel + 1];
-        var compressor = ASHCodeRows.compressor(ash);
-        int rowBytes = ASHCodeRows.rowBytes(ash);
+        codes = new ASHVectors[topLevel + 1];
         long hubs = 0, codeBytes = 0;
         for (int level = 1; level <= topLevel; level++) {
-            int n = nodes[level] == null ? 0 : nodes[level].length;
-            if (n == 0) continue;
-            // every hub of the level as a row, in position order, then packed once for the kernel
-            final byte[] rows = new byte[Math.multiplyExact(n, rowBytes)];
-            int chunk = Math.max(1024, n / (4 * Math.max(1, pool.getParallelism())) + 1);
-            List<ForkJoinTask<?>> tasks = new ArrayList<>();
-            for (int from = 0; from < n; from += chunk) {
-                final int lo = from, hi = Math.min(n, from + chunk), lvl = level;
-                tasks.add(pool.submit(() -> {
-                    HubVectors source = new HubVectors(lvl);
-                    VectorFloat<?> vec = vectorTypeSupport.createFloatVector(dimension);
-                    ByteSequence<?> row = vectorTypeSupport.createByteSequence(rowBytes);
-                    for (int i = lo; i < hi; i++) {
-                        source.getVectorInto(i, vec, 0);
-                        compressor.encodeTo(vec, row);
-                        for (int b = 0; b < rowBytes; b++) rows[i * rowBytes + b] = row.get(b);
-                    }
-                }));
-            }
-            for (var t : tasks) t.join();
-            var run = new ASHCodeRows.Run(ash, n);
-            for (int i = 0; i < n; i++) run.add(rows, i * rowBytes);
-            codes[level] = run.scorer();
-            hubs += n;
-            codeBytes += (long) n * rowBytes;
+            if (nodes[level] == null || nodes[level].length == 0) continue;
+            codes[level] = ash.encodeAll(new HubVectors(level), pool);
+            hubs += nodes[level].length;
+            codeBytes += codes[level].ramBytesUsed();
         }
         log.info("Hub map: {} hubs encoded as {}-bit ASH codes ({} MB) in {} ms{}; the exact hub vectors are released", hubs,
                  ash.bitsPerDimension, codeBytes >> 20, (System.nanoTime() - t0) / 1_000_000,
