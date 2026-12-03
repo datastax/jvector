@@ -133,6 +133,13 @@
 - `VectorCompressor` gains a default bulk `encodeTo(vectors, count, codes)` that an implementation may override.
   The compactor no longer calls `InlineVectors.recordWritten` (it writes inline vectors through
   `InlineVectors.writeInline`); the method remains available.
+- `OnDiskGraphIndexCompactor.withHubCodes(bits)` and `withWalkCodes(bits)` (experimental, off by default) run parts of
+  the merge on ASH codes: the hub map's cell assignment and probes against codes of the hubs, and the cell walk with
+  each probing node as a code against the rows, which the full-precision scratch store then holds rotated by the walk's
+  model. With walk codes the hubs use the walk's model at the walk's width. Also settable as
+  `-Djvector.compaction.hubAshBits` and `-Djvector.compaction.walkAshBits`. The native backend carries every kernel of
+  the coded merge, including the sweep's block table kernel and the query table build added here; on the Panama backend
+  those two are Vector API kernels whose speed depends on C2 compiling them.
 
 # Upgrading from 3.0.x to 4.0.x
 

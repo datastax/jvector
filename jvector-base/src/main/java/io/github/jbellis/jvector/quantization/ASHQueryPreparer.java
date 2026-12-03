@@ -20,6 +20,7 @@ import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
 import io.github.jbellis.jvector.graph.similarity.QueryPreparer;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -70,6 +71,33 @@ public final class ASHQueryPreparer implements QueryPreparer {
         state.copy(query);
         ash.stiefelTransform.projectQueryDirect(state.projectionInput, state.prepared.qProj);
         finish(state);
+    }
+
+    /**
+     * Prepares a query given rotated: {@code projected = A q}, {@code q} in the model's input form (COSINE: normalized),
+     * as a row of a store written by {@link ASHCodeRows#rotatedVectors}. The landmark terms come from the model's
+     * rotated landmarks, so nothing is rotated here. DOT_PRODUCT and COSINE models.
+     */
+    public void prepareProjected(VectorFloat<?> projected, PreparedQuery preparedState) {
+        State state = state(ash, preparedState, false);
+        if (projected.length() != ash.quantizedDim) {
+            throw new IllegalArgumentException("Rotated query has " + projected.length() + " dimensions, the model " + ash.quantizedDim);
+        }
+        state.invalidate();
+        state.projectedOnly = true;   // the query itself is not kept: queryVector() has nothing to return
+        float[] qProj = state.prepared.qProj;
+        if (projected instanceof FloatArray) {
+            System.arraycopy(((FloatArray) projected).array(), 0, qProj, 0, qProj.length);
+        } else {
+            for (int i = 0; i < qProj.length; i++) qProj[i] = projected.get(i);
+        }
+        ash.landmarkTermsOfProjected(projected, state.prepared.dotQMuByLandmark);
+        float sum = 0f;
+        for (float v : qProj) sum += v;
+        state.prepared.sumQProj = sum;
+        state.prepared.queryNorm = (float) Math.sqrt(VectorUtil.dotProduct(projected, projected));   // the rotation keeps the length
+        if (state.lut != null) FusedASHLayout.buildQueryLut(qProj, ash.quantizedDim, ash.bitsPerDimension, state.lut);
+        state.ready = true;
     }
 
     @Override
@@ -169,6 +197,7 @@ public final class ASHQueryPreparer implements QueryPreparer {
         final long bytes;
         long generation;
         boolean ready;
+        boolean projectedOnly;   // prepared by prepareProjected: the scorers' terms are set, the query vector is not
 
         State(AsymmetricHashing ash, ASHScorer.QueryPrecompute prepared) {
             this.ash = ash;
@@ -194,6 +223,7 @@ public final class ASHQueryPreparer implements QueryPreparer {
 
         void invalidate() { ready = false; generation++; }
         void copy(VectorFloat<?> source) {
+            projectedOnly = false;
             if (source instanceof FloatArray) {
                 System.arraycopy(((FloatArray) source).array(), 0, input, 0, input.length);
             } else {
@@ -208,7 +238,11 @@ public final class ASHQueryPreparer implements QueryPreparer {
                 throw new IllegalStateException("Prepared query is unprepared or has been reused");
         }
         @Override
-        public VectorFloat<?> queryVector() { check(generation); return query; }
+        public VectorFloat<?> queryVector() {
+            check(generation);
+            if (projectedOnly) throw new IllegalStateException("Prepared from a rotated query (prepareProjected): the query vector was not kept");
+            return query;
+        }
         @Override
         public long ramBytesUsed() { return bytes; }
     }

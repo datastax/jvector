@@ -108,7 +108,7 @@ final class DiversitySelection {
             int ci = (int) order[i];
             if (!seen.add(((long) candSrc[ci] << 32) | (candNode[ci] & 0xFFFFFFFFL))) continue;
             candidates.addInOrder(ci, candScore[ci]);
-            thresholds[n] = thresholdByCandidate == null ? candScore[ci] : thresholdByCandidate[ci];
+            if (thresholdByCandidate != null) thresholds[n] = thresholdByCandidate[ci];
             order[n++] = ci;
         }
         chosen.clear(0, chosen.length());

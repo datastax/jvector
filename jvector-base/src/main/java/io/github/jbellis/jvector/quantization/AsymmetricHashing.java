@@ -1094,6 +1094,56 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
         return dotProjectionCode(projectedVector, projectionCode, 0, quantizedDim, bitsPerDimension);
     }
 
+    /**
+     * The asymmetric score with the roles swapped: {@code code} stands for the query and the exact vector is the row.
+     * {@code code} decodes to {@code mu_c + scale * A^T c}, so its dot product with a row {@code r} is
+     * {@code <mu_c, r> + scale * <c, A r>}; this returns the second term from {@code projected = A r} (the row rotated by
+     * {@link StiefelTransform#project}), and the caller adds {@code <mu_c, r>} with {@code landmarks[code.landmark]}.
+     * Reading {@code A r} once per row lets one rotated row serve every query code scored against it.
+     */
+    public float decodedDotProjected(QuantizedVector code, float[] projected) {
+        float dot;
+        if (usesFastScanProjectionCode(bitsPerDimension)) {
+            dot = dotProjectionCode(projected, code.extraBits, 0, quantizedDim, bitsPerDimension);
+        } else if (bitsPerDimension != 1) {
+            dot = dotOffsetBinaryCode(projected, code.extraBits, 0, quantizedDim, bitsPerDimension);
+        } else {
+            // signs s = 2b - 1: <p, s> = 2 * (sum of p over set bits) - sum(p)
+            float positive = 0f, total = 0f;
+            for (int j = 0; j < quantizedDim; j++) {
+                total += projected[j];
+                if ((code.binaryVector[j >>> 6] & (1L << (j & 63))) != 0) positive += projected[j];
+            }
+            dot = 2 * positive - total;
+        }
+        return code.scale * dot;
+    }
+
+    /**
+     * The landmark terms of an exact vector given rotated, {@code projected = A x} with {@code x} in the model's input
+     * form (as {@link ASHCodeRows#rotatedVectors} stores it): {@code out[c] = <mu_c, x> = <A mu_c, A x>}. With
+     * {@link #decodedDotProjected}, {@code out[code.landmark] + decodedDotProjected(code, projected)} is the dot
+     * product of {@code code}'s decoded vector with {@code x}. DOT_PRODUCT and COSINE models: a EUCLIDEAN model's
+     * scores are distances, not this dot product.
+     */
+    public void landmarkTermsOfProjected(VectorFloat<?> projected, float[] out) {
+        if (quantizedDim != originalDimension) {
+            throw new UnsupportedOperationException("<mu, x> equals <A mu, A x> only for a square rotation: " + quantizedDim + " of " + originalDimension + " dimensions");
+        }
+        if (similarityFunction == VectorSimilarityFunction.EUCLIDEAN) {
+            throw new UnsupportedOperationException("landmark terms of a rotated vector are dot products; a EUCLIDEAN model's scores are distances");
+        }
+        VectorFloat<?>[] views = landmarkProjViews;
+        if (views == null) {
+            views = new VectorFloat<?>[landmarkCount];
+            for (int c = 0; c < landmarkCount; c++) views[c] = vectorTypeSupport.createFloatVector(landmarkProj[c]);
+            landmarkProjViews = views;
+        }
+        for (int c = 0; c < landmarkCount; c++) out[c] = VectorUtil.dotProduct(projected, views[c]);
+    }
+
+    private volatile VectorFloat<?>[] landmarkProjViews;   // landmarkProj as vectors, made on first use
+
     /** Scalar projection dot with the code starting at {@code codeOffset}. */
     static float dotProjectionCode(float[] projectedVector, byte[] projectionCode, int codeOffset,
                                    int quantizedDim, int bitsPerDimension) {

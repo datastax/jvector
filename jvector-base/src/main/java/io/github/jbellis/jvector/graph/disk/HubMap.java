@@ -16,15 +16,12 @@
 
 package io.github.jbellis.jvector.graph.disk;
 
-import io.github.jbellis.jvector.quantization.ASHVectors;
-import io.github.jbellis.jvector.quantization.ASHQueryPreparer;
-import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
-import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
-import io.github.jbellis.jvector.quantization.ASHCodeRows;
-import java.util.concurrent.ForkJoinPool;
-import io.github.jbellis.jvector.quantization.AsymmetricHashing;
-import io.github.jbellis.jvector.graph.similarity.QueryPreparer;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
+import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
+import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.quantization.ASHQueryPreparer;
+import io.github.jbellis.jvector.quantization.ASHVectors;
+import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteOrder;
@@ -35,6 +32,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.*;
+import java.util.concurrent.ForkJoinPool;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
@@ -89,6 +87,7 @@ final class HubMap implements AutoCloseable {
     // The hubs as ASH codes, per level (see encodeHubs): the beams and descents then score a node's exact vector
     // against hub codes with the asymmetric kernel, in place of a float dot product per hub; null = exact vectors.
     AsymmetricHashing ash;
+    private boolean ownsModel;        // the model is this map's (counted here), not the merge's
     ASHVectors[] codes;               // per level: the hubs' codes, scored by the model's per-code kernel
     // level-1 vectors: read-only file mapping, row = position, in chunks
     private MappedByteBuffer[] level1Chunks;
@@ -117,7 +116,7 @@ final class HubMap implements AutoCloseable {
         private float queryNorm;
         // ASH: the query rotated once per setQuery, and a score function per level over that preparation
         private ASHQueryPreparer preparer;
-        private PreparedQuery prepared;          // the query rotated once per setQuery; walkQuery copies it for the walk
+        private PreparedQuery prepared;          // the query rotated once per setQuery
         private ScoreFunction.ApproximateScoreFunction[] codeScores;
         // a mapped level-1 vector is copied out before scoring (the kernels take heap vectors)
         private final float[] row = new float[dimension];
@@ -126,24 +125,34 @@ final class HubMap implements AutoCloseable {
 
         void setQuery(VectorFloat<?> q) {
             if (codes != null) {
-                if (preparer == null) {
-                    preparer = new ASHQueryPreparer(ash);
-                    prepared = preparer.newState();
-                    codeScores = new ScoreFunction.ApproximateScoreFunction[codes.length];
-                }
-                preparer.prepare(q, prepared);
-                for (int level = 1; level < codes.length; level++) {
-                    codeScores[level] = codes[level] == null ? null : codes[level].scoreFunctionFor(prepared);
-                }
+                codePreparer().prepare(q, prepared);
+                scoreCodes();
                 return;
             }
             query.copyFrom(q, 0, 0, dimension);
             queryNorm = cosine ? (float) Math.sqrt(VectorUtil.dotProduct(q, q)) : 1f;
         }
 
-        /** The query {@link #setQuery} rotated, as the walk's row scorers take it: the node is rotated once. */
-        ASHCodeRows.Query walkQuery() {
-            return ASHCodeRows.Query.copyOf(ash, prepared);
+        /** A query already rotated by the hubs' model, a row of the rotated vector store: hub codes only. */
+        void setQueryProjected(VectorFloat<?> q) {
+            if (codes == null) throw new IllegalStateException("a rotated query scores hub codes; the hubs are exact vectors");
+            codePreparer().prepareProjected(q, prepared);
+            scoreCodes();
+        }
+
+        private ASHQueryPreparer codePreparer() {
+            if (preparer == null) {
+                preparer = new ASHQueryPreparer(ash);
+                prepared = preparer.newState();
+                codeScores = new ScoreFunction.ApproximateScoreFunction[codes.length];
+            }
+            return preparer;
+        }
+
+        private void scoreCodes() {
+            for (int level = 1; level < codes.length; level++) {
+                codeScores[level] = codes[level] == null ? null : codes[level].scoreFunctionFor(prepared);
+            }
         }
 
         // level-1 rows read for one bulk call, reused (as the on-disk view's bulk scoring reuses its targets)
@@ -190,7 +199,10 @@ final class HubMap implements AutoCloseable {
             }
         }
 
-        /** Higher is closer. */
+        /**
+         * Higher is closer. Comparable only among this scorer's scores: hub codes give the similarity on its own scale,
+         * exact hubs a raw dot product, cosine or negative squared distance; the beams and descents only rank.
+         */
         float score(int level, int position) {
             if (codes != null) {
                 return codeScores[level].similarityTo(position);
@@ -226,8 +238,12 @@ final class HubMap implements AutoCloseable {
     void encodeHubs(AsymmetricHashing model, int bitsPerDimension, ForkJoinPool pool) throws IOException {
         long t0 = System.nanoTime();
         if (model != null) {
-            ash = model;   // the merge's model, trained on its level-0 sample: the hubs are level-0 nodes too
+            // the merge's model, trained on its level-0 sample (the hubs are level-0 nodes too); bitsPerDimension is
+            // the model's: the walk's rotated queries must meet hub codes in the same rotation
+            ash = model;
+            ownsModel = false;
         } else {
+            ownsModel = true;
             int encodedBits = AsymmetricHashing.HEADER_BITS + bitsPerDimension * dimension;
             ash = AsymmetricHashing.initialize(new HubVectors(1), similarityFunction, AsymmetricHashing.ITQ, encodedBits, 1,
                                                bitsPerDimension, pool);
@@ -492,6 +508,7 @@ final class HubMap implements AutoCloseable {
                 if (n != null) size += RamUsageEstimator.sizeOf(n);
             }
         }
+        if (ash != null && ownsModel) size += ash.ramBytesUsed();
         if (codes != null) {
             for (var c : codes) {
                 if (c != null) size += c.ramBytesUsed();
