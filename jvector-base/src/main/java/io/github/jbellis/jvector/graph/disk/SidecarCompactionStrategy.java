@@ -27,6 +27,7 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.function.ObjIntConsumer;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -248,8 +249,9 @@ public final class SidecarCompactionStrategy extends QuantizationCompactionStrat
 
         OnDiskGraphIndex.View[] views = new OnDiskGraphIndex.View[ctx.sources.size()];
         try {
-            VectorFloat<?> vec = vectorTypeSupport.createFloatVector(ctx.dimension);
-            ByteSequence<?> code = vectorTypeSupport.createByteSequence(codeSize);
+            // encoded in blocks through the pre-encode's block: one encodeTo call per block of vectors
+            EncodeBlock block = new EncodeBlock(encodeBlockSize(ctx.dimension, chunkEnd - chunkStart), ctx.dimension, codeSize, 0);
+            ObjIntConsumer<ByteSequence<?>> sink = (code, newOrd) -> chunk.copyFrom(code, 0, (newOrd - chunkStart) * codeSize, codeSize);
             for (int newOrd = chunkStart; newOrd < chunkEnd; newOrd++) {
                 int[] resolved = resolveSourceForNewOrd(newOrd);
                 if (resolved == null) continue;  // hole; slot stays zero
@@ -258,14 +260,11 @@ public final class SidecarCompactionStrategy extends QuantizationCompactionStrat
                 if (views[srcIdx] == null) {
                     views[srcIdx] = (OnDiskGraphIndex.View) ctx.sources.get(srcIdx).getView();
                 }
-                views[srcIdx].getVectorInto(oldOrd, vec, 0);
-                code.zero();
-                byteCompressor.encodeTo(vec, code);
-                int slotOffset = (newOrd - chunkStart) * codeSize;
-                for (int b = 0; b < codeSize; b++) {
-                    chunk.set(slotOffset + b, code.get(b));
-                }
+                views[srcIdx].getVectorInto(oldOrd, block.vectors[block.n], 0);
+                block.ordinals[block.n++] = newOrd;
+                if (block.n == block.vectors.length) block.flush(byteCompressor, sink, null, null);
             }
+            block.flush(byteCompressor, sink, null, null);
         } finally {
             for (var v : views) {
                 if (v != null) {
