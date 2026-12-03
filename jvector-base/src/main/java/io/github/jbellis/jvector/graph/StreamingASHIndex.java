@@ -18,24 +18,17 @@ package io.github.jbellis.jvector.graph;
 
 import io.github.jbellis.jvector.annotations.Experimental;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
-import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
 import io.github.jbellis.jvector.graph.similarity.QueryPreparer;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
-import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.quantization.ASHQueryProjection;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.MutableASHVectors;
-import io.github.jbellis.jvector.util.Accountable;
 import io.github.jbellis.jvector.util.Bits;
-import io.github.jbellis.jvector.util.DocIdSetIterator;
-import io.github.jbellis.jvector.util.ExplicitThreadLocal;
 import io.github.jbellis.jvector.util.OrdinalReservoir;
 import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
-import io.github.jbellis.jvector.util.ThreadSafeGrowableBitSet;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
-import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.io.IOException;
@@ -44,12 +37,9 @@ import java.util.ArrayList;
 import java.util.Objects;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
-import java.util.function.Supplier;
 
 /**
  * An in-memory graph index that is built and searched while vectors stream in, holding no copy of the vectors.
@@ -93,7 +83,7 @@ import java.util.function.Supplier;
  * vectors and queries with IllegalArgumentException; callers validate them first.</p>
  */
 @Experimental
-public final class StreamingASHIndex implements Accountable {
+public final class StreamingASHIndex extends AbstractStreamingIndex<MutableASHVectors> {
     /** Settings for a streaming index; the defaults suit most data. */
     public static final class Options {
         /**
@@ -138,36 +128,18 @@ public final class StreamingASHIndex implements Accountable {
         public int insertsWhileTraining = 0;
     }
 
-    private final Supplier<RandomAccessVectorValues> vectors;
-    private final RandomAccessVectorValues source;
     private final int dimension;
-    private final VectorSimilarityFunction similarity;
-    private final Function<BuildScoreProvider, GraphIndexBuilder> builders;
     private final int encodedBits;
     private final int bitsPerDimension;
     private final Options options;
     private final long trainAfter;
     private final OrdinalReservoir reservoir;
 
-    /** Null until the index has a model; published once, before {@link #cold} is cleared. */
-    private volatile Live live;
-    /** A cold index's recorded ordinals, until the index has a model; then null. */
-    private volatile Cold cold;
-    /** Held by inserts and deletes while the index is cold; held exclusively while the first model is published. */
-    private final ReentrantReadWriteLock firstModel =
-            new ReentrantReadWriteLock();
-    /** The mean of the vectors added, kept as they arrive; see {@link #mean}. */
-    private final VectorMean.Running mean;
-    /** How long publishing the first model held inserts, in nanoseconds; 0 until then. */
-    private volatile long firstModelPauseNanos;
-    /** Recorded vectors still to join the graph when inserts are held to add the rest; see {@link #fixFirstModel}. */
-    private static final int CATCH_UP = 256;
     /** Vectors a cold index records, at most, before inserts wait for its first model to be trained: a safeguard far
      * above what arrives while a model trains, so it bounds the vectors a search scores if training cannot keep up. */
     private final long recordLimit;
     /** Times the number that makes the first model due that a cold index records before inserts wait for it. */
     private static final int RECORD_LIMIT_FACTOR = 64;
-    private final java.util.concurrent.atomic.AtomicLong recorded = new java.util.concurrent.atomic.AtomicLong();
 
     // Memory allocated outside inserts (the sample, models, and the graph nodes and codes the first model gives the
     // recorded vectors) is reported on the insert path, heap through add() and native through takeNativeBytes().
@@ -181,13 +153,14 @@ public final class StreamingASHIndex implements Accountable {
     /** Insert slots while the first model trains; see {@link Options#insertsWhileTraining}. */
     private final Semaphore trainingSlots;
 
-    private final AtomicBoolean training = new AtomicBoolean();
     /** Trainings run one at a time across the JVM's indexes, each using the whole physical-core pool. */
     private static final ReentrantLock TRAINING = new ReentrantLock();
     /** Vectors in the index when its current model was trained or inherited, for the growth rule. */
     private volatile long trainedAt;
     /** True while the current model is a cold start's random projection, which the first training replaces. */
     private volatile boolean provisional;
+    /** Whether the first model was trained, rather than a random projection; set by {@link #fixModel}. */
+    private boolean firstTrained;
 
     // Model change in progress, guarded by migration.
     private final ReentrantLock migration = new ReentrantLock();
@@ -197,83 +170,31 @@ public final class StreamingASHIndex implements Accountable {
     /** After a scan finds no page to replace, the vector count at which to scan again (the last page fills). */
     private int nextScanAt;
 
-    /** The parts of a live index, published together. */
-    private static final class Live {
-        final MutableASHVectors codes;
-        final BuildScoreProvider scores;
-        final GraphIndexBuilder builder;
-        final ExplicitThreadLocal<GraphSearcher> searchers;
-
-        Live(MutableASHVectors codes, BuildScoreProvider scores, GraphIndexBuilder builder) {
-            this.codes = codes;
-            this.scores = scores;
-            this.builder = builder;
-            this.searchers = ExplicitThreadLocal.withInitial(() -> new GraphSearcher(builder.getGraph()));
-        }
-    }
-
-    /** The parts of a cold index before its first model. */
-    /** The first model's graph while the recorded vectors join it; see {@link #fixFirstModel}. */
-    private static final class CatchUp {
-        final Live next;
-        /** Recorded ordinals placed in {@link #next}, or claimed by the thread placing them. */
-        final ThreadSafeGrowableBitSet placed;
-        final java.util.concurrent.atomic.AtomicLong bytes = new java.util.concurrent.atomic.AtomicLong();
-        /** Where inserts look for the next recorded ordinal to place. */
-        final java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger();
-
-        CatchUp(Live next, int capacity) {
-            this.next = next;
-            this.placed = new ThreadSafeGrowableBitSet(capacity);
-        }
-    }
-
-    private static final class Cold {
-        /** Ordinals added, including those with no vector, which get the all-zero code. */
-        final ThreadSafeGrowableBitSet added = new ThreadSafeGrowableBitSet(1024);
-        /** Ordinals deleted while the index is cold. */
-        final ThreadSafeGrowableBitSet deleted = new ThreadSafeGrowableBitSet(1024);
-        /** What {@link #builder} returns until the first model is published: an empty graph. */
-        final GraphIndexBuilder empty;
-        /** Set once the first model is trained, while the recorded vectors join its graph; inserts help. */
-        volatile CatchUp catchUp;
-
-        Cold(GraphIndexBuilder empty) {
-            this.empty = empty;
-        }
-    }
-
     private StreamingASHIndex(RandomAccessVectorValues vectors, VectorSimilarityFunction similarity,
                               Function<BuildScoreProvider, GraphIndexBuilder> builders, AsymmetricHashing model,
                               int encodedBits, int bitsPerDimension, Options options) {
-        Objects.requireNonNull(vectors, "vectors");
-        Objects.requireNonNull(similarity, "similarity");
+        super(vectors, similarity, builders);
         if (model != null && model.similarityFunction() != similarity)
             throw new IllegalArgumentException("The model was trained for " + model.similarityFunction()
                     + "; the index is " + similarity);
         this.options = Objects.requireNonNull(options, "options");
-        this.source = vectors;
-        this.vectors = vectors.threadLocalSupplier();
         this.dimension = vectors.dimension();
-        this.similarity = similarity;
-        this.builders = Objects.requireNonNull(builders, "builders");
         this.encodedBits = encodedBits;
         this.bitsPerDimension = bitsPerDimension;
         int reservoirSize = options.reservoirSize > 0 ? options.reservoirSize : 20 * dimension;
         this.reservoir = new OrdinalReservoir(reservoirSize);
         this.trainAfter = options.trainAfter > 0 ? options.trainAfter : reservoirSize;
         this.recordLimit = (long) RECORD_LIMIT_FACTOR * Math.max(1, options.train ? trainAfter : options.coldStartSize);
-        this.mean = new VectorMean.Running(dimension);
         this.trainingSlots = new Semaphore(options.insertsWhileTraining > 0
                 ? options.insertsWhileTraining
                 : Math.max(1, Runtime.getRuntime().availableProcessors() / 2));
         if (model != null) {
             if (model.originalDimension != dimension) throw new IllegalArgumentException("Model dimension does not match the vectors");
             trainedAt = trainAfter;
-            live = startLive(model);
+            startLive(newLive(model));
         } else {
             if (options.coldStartSize < 1) throw new IllegalArgumentException("coldStartSize must be positive");
-            cold = new Cold(builders.apply(BuildScoreProvider.randomAccessScoreProvider(source, similarity)));
+            startCold();
         }
     }
 
@@ -305,19 +226,10 @@ public final class StreamingASHIndex implements Accountable {
         return new StreamingASHIndex(vectors, similarity, builders, null, encodedBits, bitsPerDimension, options);
     }
 
-    /**
-     * COSINE is undefined for a zero vector, so a COSINE index rejects zero vectors and queries, as
-     * {@link VectorUtil#l2normalize} does; callers validate vectors before adding or searching them.
-     */
-    private void checkVector(VectorFloat<?> v) {
-        if (similarity == VectorSimilarityFunction.COSINE && v != null && !(VectorUtil.dotProduct(v, v) > 0f))
-            throw new IllegalArgumentException("COSINE similarity is undefined for a zero vector");
-    }
-
-    private Live startLive(AsymmetricHashing model) {
+    private Live<MutableASHVectors> newLive(AsymmetricHashing model) {
         var codes = new MutableASHVectors(model);
         var scores = codes.buildScoreProvider(source);
-        return new Live(codes, scores, builders.apply(scores));
+        return new Live<>(codes, scores, builders.apply(scores));
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -330,8 +242,9 @@ public final class StreamingASHIndex implements Accountable {
      *         model gives the recorded vectors their nodes and codes outside inserts; that memory is reported by later
      *         calls.
      */
+    @Override
     public long add(int ordinal) {
-        Live l = live;
+        Live<MutableASHVectors> l = live;
         if (l == null && recorded.get() >= recordLimit && awaitingCatchUp()) {
             // A cold index that has recorded its limit waits for its first model, retrying it if a fix failed.
             while ((l = live) == null && awaitingCatchUp()) {
@@ -341,27 +254,11 @@ public final class StreamingASHIndex implements Accountable {
         }
         if (l == null) {
             // While the first model trains, inserts take turns so the training gets the CPU.
-            boolean slot = training.get();
+            boolean slot = modelWork.get();
             if (slot) trainingSlots.acquireUninterruptibly();
-            var lock = firstModel.readLock();
-            lock.lock();
             try {
-                l = live;
-                if (l == null) {
-                    VectorFloat<?> v = vectors.get().getVector(ordinal);
-                    checkVector(v);
-                    reservoir.offer(ordinal);
-                    if (v != null) mean.accept(v);
-                    Cold c = cold;
-                    c.added.set(ordinal); // last, so a search that finds the ordinal can read its vector
-                    recorded.incrementAndGet();
-                    // Once the first model is trained, each insert places one recorded vector, so the backlog
-                    // cannot outgrow the catch-up however fast inserts arrive.
-                    CatchUp u = c.catchUp;
-                    if (u != null) placeOneRecorded(c, u);
-                }
+                l = recordIfCold(ordinal);
             } finally {
-                lock.unlock();
                 if (slot) trainingSlots.release();
             }
             if (l == null) {
@@ -372,6 +269,11 @@ public final class StreamingASHIndex implements Accountable {
         long bytes = insert(l, ordinal);
         afterInsert(l);
         return bytes + chargeOutsideInserts();
+    }
+
+    @Override
+    protected void onRecord(int ordinal) {
+        reservoir.offer(ordinal);
     }
 
     /**
@@ -386,7 +288,7 @@ public final class StreamingASHIndex implements Accountable {
             long heap = RamUsageEstimator.shallowSizeOfInstance(StreamingASHIndex.class) + reservoir.ramBytesUsed()
                     + firstModelBytes;
             long nativeBytes = 0;
-            Live l = live;
+            Live<MutableASHVectors> l = live;
             if (l != null) {
                 heap += l.codes.modelHeapBytes();
                 nativeBytes = l.codes.nativeBytesUsed();
@@ -408,108 +310,37 @@ public final class StreamingASHIndex implements Accountable {
         return pendingNative.getAndSet(0);
     }
 
-    /** Fixes the first model on the physical-core pool once it is due. */
-    private void afterColdInsert() {
-        long due = options.train ? trainAfter : options.coldStartSize;
-        if (reservoir.offered() < due || !training.compareAndSet(false, true)) return;
-        try {
-            PhysicalCoreExecutor.pool().execute(() -> {
-                try {
-                    fixFirstModel();
-                } finally {
-                    training.set(false);
-                }
-            });
-        } catch (RuntimeException e) {
-            training.set(false);
-            throw e;
-        }
+    @Override
+    protected boolean isFirstModelDue() {
+        return reservoir.offered() >= (options.train ? trainAfter : options.coldStartSize);
     }
 
     /**
-     * True while the index is cold and its first model has not started catching up. The first model is published by
-     * setting {@code live} and then clearing {@code cold}, so a null {@code cold} means {@code live} is set.
+     * Trains the first model on the sample or, without {@link Options#train} or on a small sample, fixes a random
+     * projection; see {@link AbstractStreamingIndex} for how the recorded vectors then join its graph.
      */
-    private boolean awaitingCatchUp() {
-        Cold c = cold;
-        return c != null && c.catchUp == null;
-    }
-
-    /**
-     * Trains (or, without {@link Options#train} or on a small sample, fixes a random projection for) the first model,
-     * then encodes the recorded vectors with it and inserts them into a new graph with ASH scores, in parallel, while
-     * inserts keep recording. Once few are left, inserts wait while the rest join and the index publishes its graph;
-     * until then searches score the recorded vectors exactly.
-     */
-    private void fixFirstModel() {
-        if (live != null) return;
+    @Override
+    protected Live<MutableASHVectors> fixModel(Cold<MutableASHVectors> c) {
         int[] sample = reservoir.sample();
-        if (sample.length == 0) return;
-        boolean trained = options.train && sample.length >= options.coldStartSize;
-        AsymmetricHashing model = trainNextModel(trained ? options.optimizer : AsymmetricHashing.RANDOM, null);
+        if (sample.length == 0) return null;
+        firstTrained = options.train && sample.length >= options.coldStartSize;
+        AsymmetricHashing model = trainNextModel(firstTrained ? options.optimizer : AsymmetricHashing.RANDOM, null);
         configureQueries(model, null);
-        Cold c = cold;
-        Live next = startLive(model);
-        var u = new CatchUp(next, Math.max(1024, c.added.length()));
-        c.catchUp = u;
-        // Catch up with the recorded vectors while inserts continue and help; each round takes what is left.
-        for (int round = 0; round < 8 && insertRecorded(c, u) > CATCH_UP; round++) { }
-        var lock = firstModel.writeLock();
-        lock.lock();
-        long pauseStart = System.nanoTime();
-        try {
-            if (live != null) return;
-            insertRecorded(c, u);
-            for (int i = c.deleted.nextSetBit(0); i != DocIdSetIterator.NO_MORE_DOCS;
-                 i = i + 1 < c.deleted.length() ? c.deleted.nextSetBit(i + 1) : DocIdSetIterator.NO_MORE_DOCS)
-                next.builder.markNodeDeleted(i);
-            trainedAt = next.codes.count();
-            provisional = options.optimizer != AsymmetricHashing.RANDOM
-                    && (!trained || options.optimizer != model.optimizer);
-            synchronized (charges) {
-                firstModelBytes = u.bytes.get();
-            }
-            live = next;
-            cold = null;
-            chargesDue = true;
-            firstModelPauseNanos = System.nanoTime() - pauseStart;
-        } finally {
-            lock.unlock();
+        return newLive(model);
+    }
+
+    @Override
+    protected void onFirstModel(Live<MutableASHVectors> next, long bytes) {
+        trainedAt = next.codes.count();
+        provisional = options.optimizer != AsymmetricHashing.RANDOM
+                && (!firstTrained || options.optimizer != next.codes.getCompressor().optimizer);
+        synchronized (charges) {
+            firstModelBytes = bytes;
         }
+        chargesDue = true;
     }
 
-    /**
-     * Encodes and inserts, in parallel on the physical-core pool, the recorded ordinals not yet placed.
-     *
-     * @return how many it found to place
-     */
-    private int insertRecorded(Cold c, CatchUp u) {
-        var added = c.added;
-        int upper = added.length();
-        int[] todo = java.util.stream.IntStream.range(0, upper).filter(o -> added.get(o) && !u.placed.get(o)).toArray();
-        if (todo.length == 0) return 0;
-        PhysicalCoreExecutor.pool().submit(() -> java.util.Arrays.stream(todo).parallel().forEach(ordinal -> {
-            if (!u.placed.getAndSet(ordinal)) u.bytes.addAndGet(place(u.next, ordinal));
-        })).join();
-        return todo.length;
-    }
-
-    /** Places the next recorded ordinal no one has placed yet, if the insert finds one nearby. */
-    private void placeOneRecorded(Cold c, CatchUp u) {
-        int from = u.cursor.get();
-        for (int tries = 0; tries < 64; tries++) {
-            int o = c.added.nextSetBit(from);
-            if (o == DocIdSetIterator.NO_MORE_DOCS) return;
-            u.cursor.accumulateAndGet(o + 1, Math::max);
-            if (!u.placed.getAndSet(o)) {
-                u.bytes.addAndGet(place(u.next, o));
-                return;
-            }
-            from = o + 1;
-        }
-    }
-
-    private long insert(Live l, int ordinal) {
+    private long insert(Live<MutableASHVectors> l, int ordinal) {
         VectorFloat<?> v = vectors.get().getVector(ordinal);
         checkVector(v);
         if (v != null) mean.accept(v);
@@ -518,65 +349,36 @@ public final class StreamingASHIndex implements Accountable {
     }
 
     /** Encodes the vector at {@code ordinal} and inserts it into the graph; returns the memory both added. */
-    private long place(Live l, int ordinal) {
+    @Override
+    protected long place(Live<MutableASHVectors> l, int ordinal) {
         VectorFloat<?> v = vectors.get().getVector(ordinal);
         if (v == null) l.codes.setZero(ordinal);
         else l.codes.encodeAndSet(ordinal, v);
         return l.builder.addGraphNode(ordinal, l.scores.searchProviderFor(ordinal)) + l.codes.bytesPerVector();
     }
 
-    /**
-     * The mean of every vector added, kept as vectors arrive, so writing the index needs no pass over the vectors
-     * to center them (as NVQ does); deleted vectors stay in it. Null before any vector with a value was added.
-     */
-    public VectorFloat<?> mean() {
-        return mean.mean();
-    }
-
-    /**
-     * Marks {@code ordinal} deleted: searches no longer return it, and graph cleanup removes it. Its code stays until
-     * then, since searches may still pass through it.
-     */
-    public void markDeleted(int ordinal) {
-        Live l = live;
-        if (l == null) {
-            var lock = firstModel.readLock();
-            lock.lock();
-            try {
-                l = live;
-                if (l == null) {
-                    cold.deleted.set(ordinal);
-                    return;
-                }
-            } finally {
-                lock.unlock();
-            }
-        }
-        l.builder.markNodeDeleted(ordinal);
-    }
-
     // ---------------------------------------------------------------------------------------------
     // Training and model changes
 
-    private void afterInsert(Live l) {
-        if (options.train && isTrainingDue(l) && training.compareAndSet(false, true)) {
+    private void afterInsert(Live<MutableASHVectors> l) {
+        if (options.train && isTrainingDue(l) && modelWork.compareAndSet(false, true)) {
             try {
                 PhysicalCoreExecutor.pool().execute(() -> {
                     try {
                         retrain();
                     } finally {
-                        training.set(false);
+                        modelWork.set(false);
                     }
                 });
             } catch (RuntimeException e) {
-                training.set(false);
+                modelWork.set(false);
                 throw e;
             }
         }
         if (target >= 0 && options.reencodePerInsert > 0) reencode(l, options.reencodePerInsert, false);
     }
 
-    private boolean isTrainingDue(Live l) {
+    private boolean isTrainingDue(Live<MutableASHVectors> l) {
         if (target >= 0) return false; // finish one model change before starting another
         if (provisional) return reservoir.offered() >= trainAfter;
         return options.retrainGrowth > 0 && l.codes.count() >= options.retrainGrowth * Math.max(1, trainedAt);
@@ -589,7 +391,7 @@ public final class StreamingASHIndex implements Accountable {
      * @return the new model, or null when the index has no model yet
      */
     public AsymmetricHashing retrain() {
-        Live l = live;
+        Live<MutableASHVectors> l = live;
         if (l == null) return null;
         AsymmetricHashing model = trainNextModel(options.optimizer, null);
         if (model == null) return null;
@@ -627,7 +429,7 @@ public final class StreamingASHIndex implements Accountable {
     }
 
     /** Re-encodes every complete page not on model {@code id}, in parallel; called with the migration lock held. */
-    private void reencodeCompletePages(Live l, int id) {
+    private void reencodeCompletePages(Live<MutableASHVectors> l, int id) {
         var codes = l.codes;
         var pages = new ArrayList<MutableASHVectors.PageRebuild>();
         for (int p = 0; p < codes.pageCount(); p++) {
@@ -648,7 +450,7 @@ public final class StreamingASHIndex implements Accountable {
      * @param quiesced true when no vectors are being added, so the last, incomplete page may be replaced too
      * @return true if the index is no longer changing models
      */
-    private boolean reencode(Live l, int max, boolean quiesced) {
+    private boolean reencode(Live<MutableASHVectors> l, int max, boolean quiesced) {
         if (!(quiesced ? lock() : migration.tryLock())) return target < 0;
         try {
             int id = target;
@@ -705,12 +507,10 @@ public final class StreamingASHIndex implements Accountable {
      * now; then every page not on the newest model is re-encoded, in parallel. Call only while no vectors are being
      * added.
      */
+    @Override
     public void prepareForFlush() {
-        while (training.get()) LockSupport.parkNanos(1_000_000);
-        if (live == null) {
-            fixFirstModel();
-            if (live == null) return; // nothing was added
-        }
+        fixFirstModelNow();
+        if (live == null) return; // nothing was added
         if (provisional) retrain();
         finishModelChange();
     }
@@ -721,7 +521,7 @@ public final class StreamingASHIndex implements Accountable {
      * Call only while no vectors are being added.
      */
     public void finishModelChange() {
-        Live l = live;
+        Live<MutableASHVectors> l = live;
         if (l == null) return;
         migration.lock();
         try {
@@ -754,14 +554,9 @@ public final class StreamingASHIndex implements Accountable {
         return trainedAt;
     }
 
-    /** How long fixing a cold index's first model held inserts, in nanoseconds; 0 before then or when warm. */
-    public long firstModelPauseNanos() {
-        return firstModelPauseNanos;
-    }
-
     /** True while a model is being trained on the executor. */
     public boolean isTraining() {
-        return training.get();
+        return modelWork.get();
     }
 
     /**
@@ -792,63 +587,9 @@ public final class StreamingASHIndex implements Accountable {
     // ---------------------------------------------------------------------------------------------
     // Searching
 
-    /**
-     * The {@code topK} nearest vectors to {@code query}: an ASH graph search for {@code rerankK} candidates,
-     * reranked with exact scores from the caller's vectors. Before a cold index has its model, every recorded vector
-     * scored exactly, so the results are exact; callers that search the graph themselves use this until
-     * {@link #hasModel}.
-     */
-    public SearchResult search(VectorFloat<?> query, int topK, int rerankK, Bits acceptOrds) {
-        checkVector(query);
-        Live l = live;
-        if (l == null) {
-            Cold c = cold;
-            if (c != null) return searchRecorded(c, query, topK, acceptOrds);
-            l = live; // published before the recorded ordinals are dropped
-        }
-        return search(l, l.codes.precomputedScoreFunctionFor(query, similarity), query, topK, rerankK, acceptOrds);
-    }
-
-    /** The {@code topK} best of a cold index's recorded vectors, each scored exactly. */
-    private SearchResult searchRecorded(Cold c, VectorFloat<?> query, int topK, Bits acceptOrds) {
-        var source = vectors.get();
-        var best = new java.util.PriorityQueue<SearchResult.NodeScore>(
-                java.util.Comparator.comparingDouble((SearchResult.NodeScore n) -> n.score));
-        var added = c.added;
-        int scored = 0;
-        for (int o = added.nextSetBit(0); o != DocIdSetIterator.NO_MORE_DOCS;
-             o = o + 1 < added.length() ? added.nextSetBit(o + 1) : DocIdSetIterator.NO_MORE_DOCS) {
-            if (c.deleted.get(o) || !acceptOrds.get(o)) continue;
-            VectorFloat<?> v = source.getVector(o);
-            if (v == null) continue;
-            float score = similarity.compare(query, v);
-            scored++;
-            if (best.size() < topK) best.add(new SearchResult.NodeScore(o, score));
-            else if (score > best.peek().score) {
-                best.poll();
-                best.add(new SearchResult.NodeScore(o, score));
-            }
-        }
-        var nodes = new SearchResult.NodeScore[best.size()];
-        for (int i = nodes.length - 1; i >= 0; i--) nodes[i] = best.poll();
-        return new SearchResult(nodes, scored, 0, 0, 0, Float.POSITIVE_INFINITY);
-    }
-
-    /**
-     * The scores for searching this index with a searcher of the caller's own, such as one that resumes searches:
-     * ASH scores reranked with exact scores from the caller's vectors. Search the current {@link #graph}. Before a
-     * cold index has its model its graph is empty, and these are exact scores; search with {@link #search} until
-     * {@link #hasModel}.
-     */
-    public SearchScoreProvider searchScoreProviderFor(VectorFloat<?> query) {
-        checkVector(query);
-        Live l = live;
-        if (l == null) {
-            if (cold != null) return DefaultSearchScoreProvider.exact(query, similarity, vectors.get());
-            l = live; // published before the recorded ordinals are dropped
-        }
-        return new DefaultSearchScoreProvider(l.codes.precomputedScoreFunctionFor(query, similarity),
-                vectors.get().rerankerFor(query, similarity));
+    @Override
+    protected ScoreFunction.ApproximateScoreFunction scoreFunction(Live<MutableASHVectors> l, VectorFloat<?> query) {
+        return l.codes.precomputedScoreFunctionFor(query, similarity);
     }
 
     /**
@@ -856,59 +597,32 @@ public final class StreamingASHIndex implements Accountable {
      * search does; null while a cold index scores exactly, when there is nothing to prepare.
      */
     public QueryPreparer queryPreparer() {
-        Live l = live;
+        Live<MutableASHVectors> l = live;
         return l == null ? null : l.codes.queryPreparer();
     }
 
     /** As {@link #search(VectorFloat, int, int, Bits)}, for a query prepared by this index's {@link #queryPreparer}. */
     public SearchResult search(PreparedQuery query, int topK, int rerankK,
                                Bits acceptOrds) {
-        Live l = live; // a preparer exists only once the index has its model
+        Live<MutableASHVectors> l = live; // a preparer exists only once the index has its model
         if (l == null) throw new IllegalStateException("The index has no model to prepare queries for");
         var vector = query.queryVector();
         return search(l, l.codes.scoreFunctionFor(query), vector, topK, rerankK, acceptOrds);
     }
 
-    private SearchResult search(Live l, ScoreFunction.ApproximateScoreFunction score,
-                                VectorFloat<?> query, int topK, int rerankK, Bits acceptOrds) {
-        var provider = new DefaultSearchScoreProvider(score, vectors.get().rerankerFor(query, similarity));
-        var searcher = l.searchers.get();
-        searcher.setView(l.builder.getGraph().getView());
-        // No threshold or rerank floor: unclamped dot-product scores can be negative.
-        return searcher.search(provider, topK, rerankK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, acceptOrds);
-    }
-
     // ---------------------------------------------------------------------------------------------
     // Accessors
 
-    /** True once the index has fixed its first model. */
-    public boolean hasModel() {
-        return live != null;
-    }
-
     /** The model new vectors are encoded with, or null while a cold index scores exactly. */
     public AsymmetricHashing model() {
-        Live l = live;
+        Live<MutableASHVectors> l = live;
         return l == null ? null : l.codes.getCompressor();
     }
 
     /** The index's codes, or null while a cold index scores exactly. */
     public MutableASHVectors codes() {
-        Live l = live;
+        Live<MutableASHVectors> l = live;
         return l == null ? null : l.codes;
-    }
-
-    /** The graph; empty until a cold index has its model. */
-    public OnHeapGraphIndex graph() {
-        return (OnHeapGraphIndex) builder().getGraph();
-    }
-
-    /** The graph builder, for finishing the graph (cleanup) or writing it; see {@link #graph}. */
-    public GraphIndexBuilder builder() {
-        Live l = live;
-        if (l != null) return l.builder;
-        Cold c = cold;
-        return c != null ? c.empty : live.builder;
     }
 
     /** The sampled ordinals training uses. */
@@ -928,10 +642,10 @@ public final class StreamingASHIndex implements Accountable {
      */
     public long heapBytesUsed() {
         long bytes = RamUsageEstimator.shallowSizeOfInstance(StreamingASHIndex.class) + reservoir.ramBytesUsed();
-        Live l = live;
+        Live<MutableASHVectors> l = live;
         if (l == null) {
-            Cold c = cold;
-            if (c != null) return bytes + (c.added.length() + c.deleted.length()) / 8 + c.empty.getGraph().ramBytesUsed();
+            long cold = coldBytes();
+            if (live == null) return bytes + cold;
             l = live;
         }
         return bytes + l.codes.ramBytesUsed() - l.codes.nativeBytesUsed() + l.builder.getGraph().ramBytesUsed();
@@ -939,7 +653,7 @@ public final class StreamingASHIndex implements Accountable {
 
     /** The part of {@link #ramBytesUsed} in native memory: the models' native projections. */
     public long nativeBytesUsed() {
-        Live l = live;
+        Live<MutableASHVectors> l = live;
         return l == null ? 0 : l.codes.nativeBytesUsed();
     }
 }
