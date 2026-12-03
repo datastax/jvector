@@ -170,7 +170,11 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     private boolean exactMode;
     private volatile ExactJoin exactJoin;   // full-precision merge: scan results of the node range level 0 is processing
     private final LongAdder finalizeRowsTouched = new LongAdder(), finalizeRowsRequested = new LongAdder();
-    private ThreadLocal<Scratch> scratchLocal;  // the per-thread scratch of the current compaction (set by compactLevels)
+    private ExplicitThreadLocal<Scratch> scratchLocal;  // the per-thread scratch of the current compaction (set by compactLevels)
+    private final LongAdder scratchHeap = new LongAdder(); // heap of the scratch instances created so far, for ramBytesUsed()
+    // The busiest target's (cell, node) pairs per node measured by the previous range of the current source (0 before
+    // the first): sizes the next range's per-task pair tables exactly instead of growing them by doubling.
+    private long walkMaxTargetPairsPerNode = 0;
     // What level 0 evaluates candidates from: the wide code for coded sources, the vectors
     // themselves for full-precision ones. Non-null only while level 0 runs.
     private PreEncodedCodeCache candidateStore;
@@ -718,11 +722,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             }
             OnDiskGraphIndexCompactor shard = new OnDiskGraphIndexCompactor(sources, sourceCompressed, shardLiveNodes, similarityFunction, executor);
             shard.shared = training;
-            shard.version = version;
-            shard.walkPairBytes = walkPairBytes;
-            shard.walkQueryBytes = walkQueryBytes;
-            shard.recordAnnounceAhead = recordAnnounceAhead;
-            shard.walkDirectSetting = walkDirectSetting;
+            shard.inheritSettings(OnDiskGraphIndexCompactor.this);
             shard.sameSourceJoinBelow = SHARD_SAME_SOURCE_JOIN_BELOW;
             log.info("Sharded compaction: shard {} with {} live nodes", shardsCompacted++, shard.numTotalNodes);
             return shard;
@@ -733,6 +733,18 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      * Opens a sharded compaction of this compactor's sources; see {@link ShardedCompaction}. The
      * live nodes this compactor was built with must be those of every shard together.
      */
+    /**
+     * Copies every {@code with*} setting from {@code parent}: the one place a shard's settings come from, so a new
+     * setter is added here and nowhere else (the same-source join threshold is the shard's own and is not copied).
+     */
+    private void inheritSettings(OnDiskGraphIndexCompactor parent) {
+        version = parent.version;
+        walkPairBytes = parent.walkPairBytes;
+        walkQueryBytes = parent.walkQueryBytes;
+        recordAnnounceAhead = parent.recordAnnounceAhead;
+        walkDirectSetting = parent.walkDirectSetting;
+    }
+
     @Experimental
     public ShardedCompaction sharded() {
         return new ShardedCompaction();
@@ -1038,14 +1050,10 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
         int maxCandidateSize = maxCandidateSize();
         int scratchDegree = scratchDegree();
-        // every worker's scratch is recorded so all of them, not only the calling thread's, are closed at the end
-        final List<Scratch> openedScratch = Collections.synchronizedList(new ArrayList<>());
-        final ThreadLocal<Scratch> threadLocalScratch = ThreadLocal.withInitial(() -> {
-            Scratch sc = new Scratch(maxCandidateSize, scratchDegree, dimension, sources, pq, similarityFunction);
-            openedScratch.add(sc);
-            return sc;
-        });
+        // one scratch per worker thread, closed together when the pass is done (as the builder keeps its scratch)
+        final ExplicitThreadLocal<Scratch> threadLocalScratch = newScratchLocal(pq);
         scratchLocal = threadLocalScratch;
+        try {
 
         setupCrossLink();
         if (exactMode && cellMap != null) {
@@ -1129,6 +1137,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                         // nodes are one contiguous range, so a group of consecutive batches is a range of
                         // new ordinals. The cell walk scans for the whole range before its batches run.
                         OrdinalMapper m = remappers.get(s);
+                        walkMaxTargetPairsPerNode = 0;
                         int range = exactJoinRange(s, 0, 0, 0);
                         log.info("Cell walk: source {} in ranges of {} nodes (pair budget {} MB{}, query budget {} MB{})", s, range,
                                  (walkPairBytes > 0 ? walkPairBytes : Math.max(EXACT_JOIN_PAIR_BYTES_MIN, Math.min(EXACT_JOIN_PAIR_BYTES_MAX, Runtime.getRuntime().maxMemory() / 8))) >> 20,
@@ -1141,6 +1150,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                             exactJoin = null;                       // released before the next walk allocates
                             if (previous != null) {
                                 // size the next range from the pairs the previous one measured
+                                walkMaxTargetPairsPerNode = (previous.maxTargetPairs + previous.n - 1) / Math.max(1, previous.n);
                                 int next = exactJoinRange(s, previous.n, previous.pairsWalked, previous.maxTargetPairs);
                                 if (next != range) {
                                     log.info("Cell walk: source {} ranges of {} nodes ({} pairs per node measured)",
@@ -1199,9 +1209,21 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 writeMergedUpperLayer(writer, level, params, threadLocalScratch);
             }
         }
+        } finally {
+            closeScratch(threadLocalScratch);
+            scratchLocal = null;
+            scratchHeap.reset();
+        }
+    }
 
-        for (Scratch sc : openedScratch) sc.close();
-        threadLocalScratch.remove();
+    private static void closeScratch(ExplicitThreadLocal<Scratch> local) throws IOException {
+        try {
+            local.close();
+        } catch (IOException | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("closing the merge's scratch", e);
+        }
     }
 
     /**
@@ -1346,9 +1368,13 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         }
     }
 
-    private ThreadLocal<Scratch> newScratchLocal(ProductQuantization pq) {
+    private ExplicitThreadLocal<Scratch> newScratchLocal(ProductQuantization pq) {
         int maxCandidateSize = maxCandidateSize(), scratchDegree = scratchDegree();
-        return ThreadLocal.withInitial(() -> new Scratch(maxCandidateSize, scratchDegree, dimension, sources, pq, similarityFunction));
+        return ExplicitThreadLocal.withInitial(() -> {
+            var scratch = new Scratch(maxCandidateSize, scratchDegree, dimension, sources, pq, similarityFunction);
+            scratchHeap.add(scratch.ramBytesUsed());
+            return scratch;
+        });
     }
 
     private int maxUpperDegree() {
@@ -1392,8 +1418,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         int maxLevel = maxDegrees.size() - 1;
         mergedSrc = new int[maxLevel + 1][]; mergedNode = new int[maxLevel + 1][];
         mergedNbrSrc = new int[maxLevel + 1][]; mergedNbrNode = new int[maxLevel + 1][];
-        ThreadLocal<Scratch> local = newScratchLocal(pq);
-        List<Scratch> opened = Collections.synchronizedList(new ArrayList<>());
+        ExplicitThreadLocal<Scratch> local = newScratchLocal(pq);
+        try {
         for (int level = 1; level <= maxLevel; level++) {
             final int lvl = level;
             int searchTopK = searchTopK(maxDegrees.get(level));
@@ -1401,7 +1427,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             List<RawUpper> all = Collections.synchronizedList(new ArrayList<>());
             TaskWindow.run(buildBatches(level), taskWindowSize, executor, bs -> () -> {
                 Scratch scratch = local.get();
-                if (!opened.contains(scratch)) opened.add(scratch);
                 List<RawUpper> out = new ArrayList<>(bs.end - bs.start);
                 for (int i = bs.start; i < bs.end; i++) {
                     int node = bs.nodes[i];
@@ -1429,7 +1454,10 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             mergedSrc[level] = ms; mergedNode[level] = mn; mergedNbrSrc[level] = ns; mergedNbrNode[level] = nn;
             log.info("Merged upper layer {}: {} nodes", level, n);
         }
-        for (Scratch sc : opened) sc.close();
+        } finally {
+            closeScratch(local);
+            scratchHeap.reset();
+        }
         log.info("Upper layers merged in {} ms", (System.nanoTime() - t0) / 1_000_000);
         // A sharded merge keeps a slice of the sources' nodes, and the slice may hold none of the
         // nodes of the top levels: drop every merged level that came out empty, so the output's
@@ -1546,7 +1574,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     }
 
     /** Writes a merged upper layer, remapping source ids to output ordinals. */
-    private void writeMergedUpperLayer(CompactWriter writer, int level, CompactionParams params, ThreadLocal<Scratch> local)
+    private void writeMergedUpperLayer(CompactWriter writer, int level, CompactionParams params, ExplicitThreadLocal<Scratch> local)
             throws IOException, ExecutionException, InterruptedException {
         int[] ms = mergedSrc[level], mn = mergedNode[level], ns = mergedNbrSrc[level], nn = mergedNbrNode[level];
         int n = ms.length, degree = maxDegrees.get(level);
@@ -2186,101 +2214,35 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      */
     @Override
     public long ramBytesUsed() {
-        int OH = RamUsageEstimator.NUM_BYTES_OBJECT_HEADER;
-        int REF = RamUsageEstimator.NUM_BYTES_OBJECT_REF;
-
-        // Shallow size of this object (header + fields)
-        // Current fields: sources, liveNodes, numLiveNodesPerSource, remappers, maxDegrees,
-        //                dimension(int), maxOrdinal(int), numTotalNodes(int),
-        //                executor, taskWindowSize(int), similarityFunction
-        long size = OH + 8L * REF + Integer.BYTES * 4;
-
-        // liveNodes: FixedBitSet per source
+        long size = RamUsageEstimator.shallowSizeOf(this);
         if (liveNodes != null) {
-            for (var entry : liveNodes) {
-                size += entry.ramBytesUsed();
-            }
+            for (var bits : liveNodes) size += bits.ramBytesUsed();
         }
-
-        // numLiveNodesPerSource: ArrayList of Integers
-        size += OH + REF + (long) numLiveNodesPerSource.size() * (OH + Integer.BYTES);
-
-        // remappers: one oldToNew array per source plus the shared newToOld / newToSrc arrays
         if (remappers != null) {
-            for (var source : sources) {
-                size += OH + REF + (long) source.getIdUpperBound() * Integer.BYTES;
-            }
-            size += 2 * (OH + REF + (long) (maxOrdinal + 1) * Integer.BYTES);
+            for (var source : sources) size += RamUsageEstimator.sizeOfArray(source.getIdUpperBound(), Integer.BYTES);
+            size += 2 * RamUsageEstimator.sizeOfArray(maxOrdinal + 1, Integer.BYTES);
         }
-
-        // maxDegrees: small list of integers
-        size += OH + REF + (long) maxDegrees.size() * (OH + Integer.BYTES);
-
-        // Cross-link reverse-candidate buffer (present only while L0 is being compacted)
-        if (reverseCandidates != null) {
-            size += reverseCandidates.ramBytesUsed();
-        }
-
-        // executor: a shared pool (default) or caller-injected — not owned by the compactor, so it
-        // contributes no pool allocation here. Scratch space still scales with its parallelism.
-        int numThreads = taskWindowSize;
-
-        // Scratch space: ThreadLocal instances (one per active thread)
-        // Each Scratch contains:
-        //   - candSrc, candNode, candScore arrays
-        //   - SelectedVecCache (with its own arrays and vector copies)
-        //   - tmpVec, baseVec (VectorFloat instances)
-        //   - GraphSearcher array (one per source)
-        //   - pqCode ByteSequence
-        size += estimateScratchSpacePerThread() * numThreads;
-
+        size += sizeOfInts(sizeRank) + sizeOfInts(l0ProcessOrder) + sizeOfInts(cellWalkPosition) + sizeOfInts(cellToPosition);
+        size += sizeOfInts(cellStart) + sizeOfInts(mergedSrc) + sizeOfInts(mergedNode) + sizeOfInts(mergedNbrSrc) + sizeOfInts(mergedNbrNode);
+        if (reverseCandidates != null) size += reverseCandidates.ramBytesUsed();
+        if (cellMap != null) size += cellMap.ramBytesUsed();
+        var join = exactJoin;
+        if (join != null) size += join.ramBytesUsed();
+        if (candidateStore != null) size += candidateStore.ramBytesUsed();
+        if (diversityCache != null) size += diversityCache.ramBytesUsed();
+        size += scratchHeap.sum();
         return size;
     }
 
-    /**
-     * Estimates the RAM usage of a single Scratch instance.
-     */
-    private long estimateScratchSpacePerThread() {
-        int OH = RamUsageEstimator.NUM_BYTES_OBJECT_HEADER;
-        int REF = RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+    static long sizeOfInts(int[] a) {
+        return a == null ? 0 : RamUsageEstimator.sizeOf(a);
+    }
 
-        int maxCandidateSize = maxCandidateSize();
-        int scratchDegree = scratchDegree();
-
-        long scratchSize = OH + 6L * REF;
-
-        // candSrc, candNode, candScore arrays
-        scratchSize += (long) maxCandidateSize * Integer.BYTES; // candSrc
-        scratchSize += (long) maxCandidateSize * Integer.BYTES; // candNode
-        scratchSize += (long) maxCandidateSize * Float.BYTES;   // candScore
-
-        // SelectedVecCache
-        scratchSize += OH + 5L * REF + Integer.BYTES; // SelectedVecCache object
-        scratchSize += (long) scratchDegree * Integer.BYTES;  // sourceIdx array
-        scratchSize += (long) scratchDegree * REF;            // views array
-        scratchSize += (long) scratchDegree * Integer.BYTES;  // nodes array
-        scratchSize += (long) scratchDegree * Float.BYTES;    // scores array
-        scratchSize += (long) scratchDegree * REF;            // vecs array
-        scratchSize += (long) scratchDegree * (OH + dimension * Float.BYTES); // VectorFloat instances
-
-        // tmpVec and baseVec
-        scratchSize += 2L * (OH + dimension * Float.BYTES);
-
-        // GraphSearcher array (one per source)
-        scratchSize += (long) sources.size() * REF;
-        // Each GraphSearcher has internal state - rough estimate
-        scratchSize += (long) sources.size() * (OH + 10L * REF);
-
-        // Per-thread scratch ByteSequence holding one code's worth of bytes, for each fused
-        // feature carried by the graph. Generalized over fused types so new quantizations
-        // (e.g. FUSED_ASH) don't need an edit here.
-        for (var feature : sources.get(0).getFeatures().values()) {
-            if (feature instanceof FusedFeature) {
-                scratchSize += OH + ((FusedFeature) feature).codeSize();
-            }
-        }
-
-        return scratchSize;
+    static long sizeOfInts(int[][] a) {
+        if (a == null) return 0;
+        long size = RamUsageEstimator.shallowSizeOf(a);
+        for (int[] row : a) size += sizeOfInts(row);
+        return size;
     }
 
     /**
@@ -2653,7 +2615,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 maxTargetPerNode = Math.max(maxTargetPerNode, perTarget);
             }
         }
-        long byPairs = pairsPerNode == 0 ? Long.MAX_VALUE : pairBudget / (Long.BYTES * pairsPerNode);
+        // a pair is 8 bytes and the table exists twice at its peak: the tasks' sorted runs and the merged table
+        long byPairs = pairsPerNode == 0 ? Long.MAX_VALUE : pairBudget / (2L * Long.BYTES * pairsPerNode);
         long byTarget = maxTargetPerNode == 0 ? Long.MAX_VALUE : (Integer.MAX_VALUE / 2L) / maxTargetPerNode;
         long range = Math.min(Math.min(EXACT_JOIN_MAX_RANGE, byQueries), Math.min(byPairs, byTarget));
         return (int) Math.max(1 << 16, range);
@@ -2697,7 +2660,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 if (sc.rows == null) sc.rows = new StoreRowReader(candidateStore, dimension);
                 long[][] pairs = pairsByTask[task];
                 int[] count = countByTask[task];
-                for (int t = 0; t < j.targets; t++) pairs[t] = new long[Math.max(64, (to - from) * 6)];
+                // sized from the previous range's busiest target (plus a tenth), so the tables are not grown by doubling
+                final long perNode = walkMaxTargetPairsPerNode > 0 ? walkMaxTargetPairsPerNode + walkMaxTargetPairsPerNode / 10 + 1 : 6;
+                for (int t = 0; t < j.targets; t++) pairs[t] = new long[(int) Math.min(Integer.MAX_VALUE - 8, Math.max(64, (to - from) * perNode))];
                 final ByteBuffer buf = direct ? sc.directBuffer(candidateStore, readBufBytes) : null;
                 int bufLo = 0, bufHi = 0, bufBase = 0;   // rows [bufLo, bufHi) are in buf, row bufLo at bufBase
                 for (int i = from; i < to; i++) {
@@ -2766,15 +2731,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             }
             joinAll(sorts);
             final long[] pairs = new long[total];
-            int at = 0;
-            for (int c = 0; c < tasks1; c++) {
-                int cnt = countByTask[c][ti];
-                if (cnt > 0) System.arraycopy(pairsByTask[c][ti], 0, pairs, at, cnt);
-                at += cnt;
-                pairsByTask[c][ti] = null;
-            }
-            if (total == 0) continue;
-            Arrays.parallelSort(pairs);
+            mergeSortedRuns(runs, runCounts, pairs, Math.max(1, Math.min(taskWindowSize * 4, total / 65536)));
+            for (int c = 0; c < tasks1; c++) pairsByTask[c][ti] = null;
             pairTotal += total;
             maxTargetPairs = Math.max(maxTargetPairs, total);
             final int[] starts = cellStart[target];
@@ -2884,6 +2842,63 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     private static final int EXACT_JOIN_READ_BYTES = 2 << 20;              // store bytes per direct read (direct walk)
     private static final int EXACT_JOIN_READ_GAP_BYTES = 64 << 10;         // unwanted bytes a direct read may span
 
+    /**
+     * Merges sorted runs of (cell << 32 | node) keys into {@code out}, in parallel: the key space is cut into
+     * {@code parts} ranges at equal cell boundaries, each range's slice of every run is found by binary search, and
+     * each range is merged with a small heap over the runs into its own stretch of {@code out}.
+     */
+    private void mergeSortedRuns(long[][] runs, int[] counts, long[] out, int parts) {
+        final int r = runs.length;
+        final long[] splitKey = new long[parts + 1];
+        for (int p = 0; p < parts; p++) splitKey[p] = ((long) cellCount * p / parts) << 32;
+        splitKey[parts] = Long.MAX_VALUE;
+        final int[][] lb = new int[parts + 1][r];           // first index of each run at or above each split key
+        for (int c = 0; c < r; c++) {
+            if (counts[c] == 0) continue;   // a task with no pairs (an empty range) has no run; every bound stays 0
+            for (int p = 1; p < parts; p++) {
+                int at = Arrays.binarySearch(runs[c], 0, counts[c], splitKey[p]);   // keys are unique within a run
+                lb[p][c] = at >= 0 ? at : -at - 1;
+            }
+            lb[parts][c] = counts[c];
+        }
+        final long[] offset = new long[parts + 1];
+        for (int p = 0; p <= parts; p++) { long o = 0; for (int c = 0; c < r; c++) o += lb[p][c]; offset[p] = o; }
+        List<Callable<Void>> tasks = new ArrayList<>();
+        for (int p = 0; p < parts; p++) {
+            final int part = p;
+            if (offset[p + 1] == offset[p]) continue;
+            tasks.add(() -> {
+                final int[] pos = new int[r], end = new int[r], heap = new int[r];
+                int size = 0;
+                for (int c = 0; c < r; c++) {
+                    pos[c] = lb[part][c]; end[c] = lb[part + 1][c];
+                    if (pos[c] < end[c]) heap[size++] = c;
+                }
+                for (int i = size / 2 - 1; i >= 0; i--) siftDown(heap, size, i, runs, pos);   // heap of runs by head key
+                int at = (int) offset[part];
+                while (size > 0) {
+                    int c = heap[0];
+                    out[at++] = runs[c][pos[c]++];
+                    if (pos[c] == end[c]) heap[0] = heap[--size];
+                    siftDown(heap, size, 0, runs, pos);
+                }
+                return null;
+            });
+        }
+        joinAll(tasks);
+    }
+
+    private static void siftDown(int[] heap, int size, int i, long[][] runs, int[] pos) {
+        while (true) {
+            int l = 2 * i + 1, m = i;
+            if (l < size && runs[heap[l]][pos[heap[l]]] < runs[heap[m]][pos[heap[m]]]) m = l;
+            if (l + 1 < size && runs[heap[l + 1]][pos[heap[l + 1]]] < runs[heap[m]][pos[heap[m]]]) m = l + 1;
+            if (m == i) return;
+            int t = heap[i]; heap[i] = heap[m]; heap[m] = t; i = m;
+        }
+    }
+
+    /** Reads {@code rows} rows of the store from {@code first} into {@code buf} with direct I/O; see {@link PreEncodedCodeCache#readRowsDirect}. */
     private static int readRowsDirect(PreEncodedCodeCache store, int first, int rows, ByteBuffer buf) {
         try {
             return store.readRowsDirect(first, rows, buf);
@@ -2959,6 +2974,16 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         public void close() throws IOException {
             for (var s : gs) s.close();
             selectedCache.reset();
+        }
+
+        /** Heap the scratch holds from construction (the cell-walk arrays allocated on first use are not counted). */
+        long ramBytesUsed() {
+            long size = RamUsageEstimator.shallowSizeOf(this) + sizeOfInts(candSrc) + sizeOfInts(candNode) + sizeOfInts(chosen)
+                    + RamUsageEstimator.sizeOf(candScore) + RamUsageEstimator.sizeOf(candHasVec)
+                    + RamUsageEstimator.shallowSizeOf(candVec) + (candVec.length + 2) * tmpVec.ramBytesUsed()
+                    + selectedCache.ramBytesUsed() + diversity.ramBytesUsed() + RamUsageEstimator.shallowSizeOf(gs);
+            if (pqCode != null) size += RamUsageEstimator.NUM_BYTES_OBJECT_HEADER + RamUsageEstimator.sizeOfArray(pqCode.length(), 1);
+            return size;
         }
 
         ByteBuffer directBuf;   // cell walk in direct mode: the thread's aligned read buffer

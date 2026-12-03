@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.graph.disk;
 
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -409,4 +410,9 @@ public final class PreEncodedCodeCache implements AutoCloseable {
         }
     }
 
+
+    /** On-heap part of the cache: its handles. The codes themselves are memory-mapped, not heap. */
+    long ramBytesUsed() {
+        return RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.shallowSizeOf(chunks);
+    }
 }
