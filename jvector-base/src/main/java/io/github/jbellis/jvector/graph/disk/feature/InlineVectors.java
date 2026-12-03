@@ -105,14 +105,6 @@ public class InlineVectors extends AbstractFeature {
         written.write(out, version);
     }
 
-    /**
-     * Counts {@code vector} in the largest length this feature's header stores, for writers that serialize inline
-     * vectors themselves instead of through {@link #writeInline}.
-     */
-    public void recordWritten(VectorFloat<?> vector) {
-        written.record(vector);
-    }
-
     @Override
     public void writeInline(IndexWriter out, Feature.State state) throws IOException {
         var vector = ((InlineVectors.State) state).vector;

@@ -44,13 +44,9 @@ final class CompactWriter implements AutoCloseable {
 
     private static final VectorTypeSupport vectorTypeSupport = VectorizationProvider.getInstance().getVectorTypeSupport();
 
-    private static final int FOOTER_MAGIC = 0x4a564244;
-    private static final int FOOTER_OFFSET_SIZE = Long.BYTES;
-    private static final int FOOTER_MAGIC_SIZE = Integer.BYTES;
-    private static final int FOOTER_SIZE = FOOTER_MAGIC_SIZE + FOOTER_OFFSET_SIZE;
-
     private final RandomAccessWriter writer;
     private final int recordSize;
+    private final L0Layout layout;          // where each base-layer record sits, from the shared layout
     private final long startOffset;
     private final InlineVectors inlineVectorFeature;
     private final int headerSize;
@@ -127,11 +123,9 @@ final class CompactWriter implements AutoCloseable {
             featureMap.put(fusedFeature.id(), fusedFeature);
         }
 
-        int rsize = Integer.BYTES + inlineVectorFeature.featureSize() + Integer.BYTES + baseDegree * Integer.BYTES;
-        if (fusedFeature != null) {
-            rsize += fusedFeature.featureSize();
-        }
-        this.recordSize = rsize;
+        int inlineBytes = inlineVectorFeature.featureSize() + (fusedFeature != null ? fusedFeature.featureSize() : 0);
+        this.layout = L0Layout.unaligned(L0Layout.recordBytes(inlineBytes, baseDegree));
+        this.recordSize = layout.recordBytes;
 
         this.configuredLayerInfo.set(0, new CommonHeader.LayerInfo(numBaseLayerNodes, baseDegree));
         var commonHeader = new CommonHeader(version, dimension, entryNode, this.configuredLayerInfo, this.maxOrdinal + 1);
@@ -235,17 +229,11 @@ final class CompactWriter implements AutoCloseable {
                     : "the header changed after writeHeader(); a header-based format cannot record that";
             return;
         }
-        long headerOffset = writer.position();
-        header.write(writer);
-        writer.writeLong(headerOffset);
-        writer.writeInt(FOOTER_MAGIC);
-        final long expectedPosition = headerOffset + headerSize + FOOTER_SIZE;
-        assert writer.position() == expectedPosition : String.format("%d != %d", writer.position(), expectedPosition);
+        AbstractGraphIndexFormat.writeFooter(header, headerSize, writer.position(), writer);
     }
 
     public void offsetAfterInline() throws IOException {
-        long offset = startOffset + headerSize + (long) (maxOrdinal + 1) * recordSize;
-        writer.seek(offset);
+        writer.seek(startOffset + headerSize + layout.totalBytes(maxOrdinal + 1));
     }
 
     public Path getOutputPath() {
@@ -283,7 +271,7 @@ final class CompactWriter implements AutoCloseable {
     public long projectedOutputSize() {
         long total = startOffset + headerSize;
         // Level-0 records: one per ordinal slot.
-        total += (long) (maxOrdinal + 1) * recordSize;
+        total += layout.totalBytes(maxOrdinal + 1);
         // Upper-layer records: written by writeUpperLayerNode as
         // [ord int][count int][degree neighbor ints].
         for (int level = 1; level < configuredLayerDegrees.size(); level++) {
@@ -307,7 +295,7 @@ final class CompactWriter implements AutoCloseable {
         }
         // Footer trailer: header copy + headerOffset (long) + magic (int).
         if (usesFooter) {
-            total += headerSize + FOOTER_SIZE;
+            total += headerSize + AbstractGraphIndexFormat.FOOTER_SIZE;
         }
         return total;
     }
@@ -341,15 +329,11 @@ final class CompactWriter implements AutoCloseable {
     {
         var bwriter = new ByteBufferIndexWriter(bufferPerThread.get());
 
-        long fileOffset = startOffset + headerSize + (long) ordinal * recordSize;
+        long fileOffset = startOffset + headerSize + layout.offset(ordinal);
         bwriter.reset();
         bwriter.writeInt(ordinal);
 
-        for(int i = 0; i < vec.length(); ++i) {
-            bwriter.writeFloat(vec.get(i));
-        }
-        // The footer's copy of the header, which loading reads, then stores the largest length written.
-        inlineVectorFeature.recordWritten(vec);
+        inlineVectorFeature.writeInline(bwriter, new InlineVectors.State(vec));
 
         // write fused PQ
         // since we build a graph in a streaming way,

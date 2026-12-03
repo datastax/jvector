@@ -1072,14 +1072,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             if (level == 0) {
                 log.info("Compacting level 0 (base layer)");
 
-                ExecutorCompletionService<List<WriteResult>> ecs =
-                        new ExecutorCompletionService<>(executor);
-
-                java.util.function.Consumer<BatchSpec> submitOne = (bs) -> {
-                    ecs.submit(() -> {
-                        Scratch scratch = threadLocalScratch.get();
-                        return computeBaseBatch(writer, bs, scratch, params);
-                    });
+                java.util.function.Function<BatchSpec, Callable<List<WriteResult>>> compute = bs -> () -> {
+                    Scratch scratch = threadLocalScratch.get();
+                    return computeBaseBatch(writer, bs, scratch, params);
                 };
 
                 var wropts = EnumSet.of(StandardOpenOption.WRITE, StandardOpenOption.READ);
@@ -1127,7 +1122,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                         boolean walk = exactMode && cellMap != null && candidateStore != null
                                 && (sizeRank[s] < sources.size() - 1 || sparseSource(s)) && !batches.isEmpty();
                         if (!walk) {
-                            runBatchesWithBackpressure(batches, ecs, submitOne, writeResults);
+                            TaskWindow.run(batches, taskWindowSize, executor, compute, writeResults);
                             continue;
                         }
                         // Full-precision merge: the batches are in new-ordinal order and a source's live
@@ -1164,7 +1159,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                                 gEnd++;
                             }
                             exactJoin = cellWalk(s, lo, hi, params.searchTopK);
-                            runBatchesWithBackpressure(batches.subList(gStart, gEnd), ecs, submitOne, writeResults);
+                            TaskWindow.run(batches.subList(gStart, gEnd), taskWindowSize, executor, compute, writeResults);
                             gStart = gEnd;
                         }
                         exactJoin = null;
@@ -1404,8 +1399,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             int searchTopK = searchTopK(maxDegrees.get(level));
             CompactionParams params = new CompactionParams(fusedPQEnabled, fusedPQEnabled, searchTopK, pq);
             List<RawUpper> all = Collections.synchronizedList(new ArrayList<>());
-            ExecutorCompletionService<List<RawUpper>> ecs = new ExecutorCompletionService<>(executor);
-            runBatchesWithBackpressure(buildBatches(level), ecs, bs -> ecs.submit(() -> {
+            TaskWindow.run(buildBatches(level), taskWindowSize, executor, bs -> () -> {
                 Scratch scratch = local.get();
                 if (!opened.contains(scratch)) opened.add(scratch);
                 List<RawUpper> out = new ArrayList<>(bs.end - bs.start);
@@ -1419,7 +1413,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     out.add(new RawUpper(bs.sourceIdx, node, selected));
                 }
                 return out;
-            }), all::addAll);
+            }, all::addAll);
             // ascending (source, node): the hub map resolves ids by binary search over this order, and the
             // order fixes the level-1 positions, so the cells and region ordinals no longer depend on which
             // batch finished first
@@ -1560,8 +1554,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         List<BatchSpec> batches = new ArrayList<>();
         int chunk = Math.max(256, n / (4 * taskWindowSize) + 1);
         for (int from = 0; from < n; from += chunk) batches.add(new BatchSpec(-1, idx, from, Math.min(n, from + chunk)));
-        ExecutorCompletionService<List<UpperLayerWriteResult>> ecs = new ExecutorCompletionService<>(executor);
-        runBatchesWithBackpressure(batches, ecs, bs -> ecs.submit(() -> {
+        TaskWindow.run(batches, taskWindowSize, executor, bs -> () -> {
             Scratch scratch = local.get();
             List<UpperLayerWriteResult> out = new ArrayList<>(bs.end - bs.start);
             for (int i = bs.start; i < bs.end; i++) {
@@ -1580,7 +1573,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 out.add(new UpperLayerWriteResult(remappers.get(ms[i]).oldToNew(mn[i]), selected, pqCode));
             }
             return out;
-        }), results -> {
+        }, results -> {
             try {
                 for (UpperLayerWriteResult r : results) writer.writeUpperLayerNode(level, r.ordinal, r.neighbors, r.pqCode);
             } catch (IOException e) { throw new RuntimeException(e); }
@@ -2095,68 +2088,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     private static void writeFully(FileChannel fc, ByteBuffer b, long pos) throws IOException {
         while (b.hasRemaining()) {
             pos += fc.write(b, pos);
-        }
-    }
-
-    /// Executes batches with controlled concurrency using a sliding window approach. Prevents
-    /// overwhelming memory by limiting the number of in-flight tasks while maintaining high
-    /// throughput via the completion service.
-    ///
-    /// Never returns while a submitted batch is still running, including when a batch fails,
-    /// `onComplete` throws, or the caller is interrupted: the caller's cleanup then unmaps the
-    /// hub and code-cache mappings those batches read, and truncates the file under them. After a
-    /// failure the batches already in flight are awaited (their results discarded) and no new
-    /// ones are submitted; an interrupt during that wait is re-asserted once it ends.
-    private <T> void runBatchesWithBackpressure(
-            List<BatchSpec> batches,
-            ExecutorCompletionService<List<T>> ecs,
-            java.util.function.Consumer<BatchSpec> submitOne,
-            java.util.function.Consumer<List<T>> onComplete
-    ) throws InterruptedException, ExecutionException {
-
-        final int total = batches.size();
-        int nextToSubmit = 0;
-        int inFlight = 0;
-
-        // initial window
-        while (inFlight < taskWindowSize && nextToSubmit < total) {
-            submitOne.accept(batches.get(nextToSubmit++));
-            inFlight++;
-        }
-
-        int completed = 0;
-        try {
-            while (completed < total) {
-                Future<List<T>> done = ecs.take();
-                inFlight--;
-                onComplete.accept(done.get());
-
-                completed++;
-
-                if (nextToSubmit < total) {
-                    submitOne.accept(batches.get(nextToSubmit++));
-                    inFlight++;
-                }
-                if (completed % 10 == 0) {
-                    log.debug("Compaction I/O progress: {}/{} batches written to disk", completed, total);
-                }
-            }
-        } finally {
-            boolean interrupted = false;
-            while (inFlight > 0) {
-                try {
-                    Future<List<T>> done = ecs.take();
-                    inFlight--;
-                    done.get();
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                } catch (ExecutionException e) {
-                    // the first failure is already propagating; later ones are dropped
-                }
-            }
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
         }
     }
 
