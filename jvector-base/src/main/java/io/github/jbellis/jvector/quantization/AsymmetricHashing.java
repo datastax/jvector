@@ -1110,23 +1110,26 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
     }
 
     /**
-     * Exact vectors as the rows of {@link #decodedDotProjected}: each of {@code rows[0, count)}, in this model's input
-     * form (COSINE: normalized), rotated into {@code projected[k]} (length {@link #quantizedDim}), and its landmark
-     * terms {@code <mu_c, r>} into {@code landmarkDots[k][c]}. The dot product of a code {@code q}'s decoded vector
-     * with row {@code k} is then {@code landmarkDots[k][q.landmark] + decodedDotProjected(q, projected[k])}.
-     * {@code inputs[k]} is scratch of length {@link #originalDimension}. DOT_PRODUCT and COSINE models: a EUCLIDEAN
-     * model's scores are distances, not this dot product.
+     * The landmark terms of an exact vector given rotated, {@code projected = A x} with {@code x} in the model's input
+     * form (as {@link ASHCodeRows#rotatedVectors} stores it): {@code out[c] = <mu_c, x> = <A mu_c, A x>}. With
+     * {@link #decodedDotProjected}, {@code out[code.landmark] + decodedDotProjected(code, projected)} is the dot
+     * product of {@code code}'s decoded vector with {@code x}. DOT_PRODUCT and COSINE models: a EUCLIDEAN model's
+     * scores are distances, not this dot product.
      */
-    public void prepareRows(VectorFloat<?>[] rows, int count, float[][] inputs, float[][] projected, float[][] landmarkDots) {
+    public void landmarkTermsOfProjected(VectorFloat<?> projected, float[] out) {
         if (similarityFunction == VectorSimilarityFunction.EUCLIDEAN) {
-            throw new UnsupportedOperationException("prepareRows scores dot products; a EUCLIDEAN model's scores are distances");
+            throw new UnsupportedOperationException("landmark terms of a rotated vector are dot products; a EUCLIDEAN model's scores are distances");
         }
-        for (int k = 0; k < count; k++) {
-            VectorFloat<?> formed = loadQuery(rows[k], inputs[k], null);
-            for (int c = 0; c < landmarkCount; c++) landmarkDots[k][c] = VectorUtil.dotProduct(formed, landmarks[c]);
+        VectorFloat<?>[] views = landmarkProjViews;
+        if (views == null) {
+            views = new VectorFloat<?>[landmarkCount];
+            for (int c = 0; c < landmarkCount; c++) views[c] = vectorTypeSupport.createFloatVector(landmarkProj[c]);
+            landmarkProjViews = views;
         }
-        stiefelTransform.projectBatch(inputs, projected, count);
+        for (int c = 0; c < landmarkCount; c++) out[c] = VectorUtil.dotProduct(projected, views[c]);
     }
+
+    private volatile VectorFloat<?>[] landmarkProjViews;   // landmarkProj as vectors, made on first use
 
     /** Scalar projection dot with the code starting at {@code codeOffset}. */
     static float dotProjectionCode(float[] projectedVector, byte[] projectionCode, int codeOffset,

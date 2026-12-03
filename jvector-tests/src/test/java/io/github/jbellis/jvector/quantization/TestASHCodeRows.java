@@ -146,10 +146,49 @@ public class TestASHCodeRows extends RandomizedTest {
                     run.add(rows, i * rowBytes);
                 }
                 var packed = run.scorer();
-                // the exact side: m of the vectors as rows, rotated once with their landmark terms
+                // the exact side: m of the vectors as rows of the rotated store, read back as little-endian floats
+                var rotated = ASHCodeRows.rotatedVectors(ash);
+                assertEquals(Float.BYTES * ash.quantizedDim, rotated.compressedVectorSize());
                 VectorFloat<?>[] exact = vectors.subList(0, m).toArray(new VectorFloat<?>[0]);
-                float[][] inputs = new float[m][dim], projected = new float[m][ash.quantizedDim], landmarkDots = new float[m][ash.landmarkCount];
-                ash.prepareRows(exact, m, inputs, projected, landmarkDots);
+                ByteSequence<?>[] stored = new ByteSequence<?>[m];
+                for (int k = 0; k < m; k++) stored[k] = vts.createByteSequence(rotated.compressedVectorSize());
+                rotated.encodeTo(exact, m, stored);
+                float[][] projected = new float[m][ash.quantizedDim];
+                VectorFloat<?>[] rot = new VectorFloat<?>[m];
+                float[][] landmarkDots = new float[m][ash.landmarkCount];
+                for (int k = 0; k < m; k++) {
+                    for (int d = 0; d < ash.quantizedDim; d++) {
+                        projected[k][d] = Float.intBitsToFloat((stored[k].get(4 * d) & 0xFF) | ((stored[k].get(4 * d + 1) & 0xFF) << 8)
+                                                               | ((stored[k].get(4 * d + 2) & 0xFF) << 16) | ((stored[k].get(4 * d + 3) & 0xFF) << 24));
+                    }
+                    rot[k] = vts.createFloatVector(projected[k]);
+                    ash.landmarkTermsOfProjected(rot[k], landmarkDots[k]);
+                }
+                // one vector at a time projects as the block does, to the summation order of the two kernels
+                var single = rotated.encode(exact[1]);
+                for (int d = 0; d < ash.quantizedDim; d++) {
+                    float one = Float.intBitsToFloat((single.get(4 * d) & 0xFF) | ((single.get(4 * d + 1) & 0xFF) << 8)
+                                                     | ((single.get(4 * d + 2) & 0xFF) << 16) | ((single.get(4 * d + 3) & 0xFF) << 24));
+                    assertEquals("one at a time vs the block, dimension " + d, projected[1][d], one, 1e-5f * (1 + Math.abs(one)));
+                }
+                // the rotation keeps dot products (COSINE: of the normalized vectors)
+                for (int k = 1; k < m; k++) {
+                    double truth = VectorUtil.dotProduct(exact[0], exact[k]);
+                    if (sim == VectorSimilarityFunction.COSINE) truth /= Math.sqrt(VectorUtil.dotProduct(exact[0], exact[0]) * VectorUtil.dotProduct(exact[k], exact[k]));
+                    assertEquals("rotated dot " + k, truth, VectorUtil.dotProduct(rot[0], rot[k]), 1e-4);
+                }
+                // a rotated row prepared as a query scores the codes as the vector itself does
+                var preparer = new ASHQueryPreparer(ash);
+                var byVector = preparer.newState();
+                var byRow = preparer.newState();
+                preparer.prepare(exact[2], byVector);
+                preparer.prepareProjected(rot[2], byRow);
+                var fromRows = run.vectors();
+                var sfVector = fromRows.scoreFunctionFor(byVector);
+                var sfRow = fromRows.scoreFunctionFor(byRow);
+                for (int i = 0; i < n; i++) {
+                    assertEquals(sim + " " + bits + "-bit rotated query vs code " + i, sfVector.similarityTo(i), sfRow.similarityTo(i), 2e-3f * (1 + Math.abs(sfVector.similarityTo(i))));
+                }
                 float[] table = ASHCodeRows.newVectorTable(ash);
                 float[] out = new float[n];
                 var code = AsymmetricHashing.QuantizedVector.createEmpty(ash.quantizedDim, bits);

@@ -44,6 +44,7 @@ import io.github.jbellis.jvector.util.*;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.quantization.ASHCodeRows;
 import io.github.jbellis.jvector.quantization.ASHSymmetricScorer;
@@ -294,7 +295,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     private int walkCodeBits = Integer.getInteger("jvector.compaction.walkAshBits", 0);
     private AsymmetricHashing ashWalk;          // the walk's ASH model, trained once per compaction (shared by shards)
     private boolean ashWalkMode;                // level 0 sweeps and scores on the ASH code store (diversityCache)
-    private boolean ashSweep;                   // the sweep's probing nodes are their codes against the rows' vectors (DOT_PRODUCT, COSINE)
+    private boolean storeRotated;               // the vector store's rows are the vectors rotated by the walk's model (DOT_PRODUCT, COSINE)
+    private boolean ashSweep;                   // the sweep's probing nodes are their codes against the rows' (rotated) vectors
     private long ashNodeBytes;                  // heap per probing node of the coded sweep (its row), for the range sizing
 
     /** Whether so few of source {@code s}'s nodes are live that its own nodes are joined like another source's. */
@@ -1088,8 +1090,14 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             if (ashWalk != null) {
                 vectorStore.setSecondaryCompressor(ASHCodeRows.compressor(ashWalk));
                 ashNodeBytes = ASHCodeRows.rowBytes(ashWalk);
-                log.info("Cell walk and diversity on {}-bit ASH codes ({} B per node): the sweeps score each node's code against the rows' vectors, the node pass each candidate's code against the node's vector",
-                         walkCodeBits, ashNodeBytes);
+                // The store holds the vectors rotated by the model: the sweep tabulates a row and the probe prepares a
+                // node without rotating either, and the exact sweep's dot products are unchanged by the rotation. A
+                // EUCLIDEAN model scores distances, which the coded sweep does not estimate: its store stays as is.
+                storeRotated = similarityFunction != VectorSimilarityFunction.EUCLIDEAN && ashWalk.quantizedDim == dimension;
+                if (storeRotated) vectorStore.adoptCompressor(ASHCodeRows.rotatedVectors(ashWalk));
+                log.info("Cell walk and diversity on {}-bit ASH codes ({} B per node){}; the node pass scores each candidate's code against the node's vector",
+                         walkCodeBits, ashNodeBytes,
+                         storeRotated ? ": the vector store holds the vectors rotated, the sweeps score each node's code against the rows" : "");
             } else {
                 pqWide = shared != null ? shared.wide.get() : trainWide();
                 if (pqWide != null) {
@@ -1213,10 +1221,10 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             } else if (ashWalk != null) {
                 diversityCache = vectorStore.getSecondaryCache();
                 ashWalkMode = diversityCache != null;
-                // the coded sweep estimates a dot product; a EUCLIDEAN model's scores are distances, so that sweep stays exact
-                ashSweep = ashWalkMode && similarityFunction != VectorSimilarityFunction.EUCLIDEAN;
+                if (storeRotated && !ashWalkMode) throw new IllegalStateException("the vector store holds rotated rows but the code store is unavailable");
+                ashSweep = ashWalkMode && storeRotated;
                 log.info("ASH code store {}", !ashWalkMode ? "unavailable; the walk sweeps the vectors"
-                                              : ashSweep ? "ready: the walk sweeps the vectors with the nodes as codes, the node pass scores codes"
+                                              : ashSweep ? "ready: the walk sweeps the rotated vectors with the nodes as codes, the node pass scores codes"
                                               : "ready: the node pass scores codes; the walk sweeps the vectors exactly (EUCLIDEAN)");
             }
         }
@@ -2910,7 +2918,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     }
                     int ownCell = cellOf(src, newOrd);
                     if (ownCell < 0) continue;
-                    sc.cellScorer.setQuery(q);
+                    if (storeRotated) sc.cellScorer.setQueryProjected(q); else sc.cellScorer.setQuery(q);
                     sc.probeCount = 0;
                     selectCellsByBeam(sc, sc.cellScorer, cellToPosition[ownCell]);
                     if (ashSweep) {   // the node's code, read in cell order from the code store, is its query for the sweep
@@ -3106,16 +3114,22 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
     /**
      * A task's share of the sweep with the probing nodes as codes. Each probed cell's probers are packed once into the
-     * block kernel's lanes; each of the cell's rows, streamed from the vector store as the exact sweep streams them, is
-     * rotated and tabulated once and scored against all of them in one kernel pass, giving each prober the dot
-     * product of its decoded vector with the row (see {@link AsymmetricHashing#prepareRows}). The resident state per
-     * prober is its row of the code store, so a range holds many more nodes than it would their vectors, and the
-     * store is streamed that many times less. DOT_PRODUCT, or COSINE on the normalized sides.
+     * block kernel's lanes; each of the cell's rows, streamed from the vector store as the exact sweep streams them and
+     * already rotated by the model ({@link ASHCodeRows#rotatedVectors}), is tabulated once and scored against all of
+     * them in one kernel pass, giving each prober the dot product of its decoded vector with the row (see
+     * {@link AsymmetricHashing#landmarkTermsOfProjected}). The resident state per prober is its row of the code store,
+     * so a range holds many more nodes than it would their vectors, and the store is streamed that many times less.
+     * DOT_PRODUCT, or COSINE on the normalized sides.
      */
     private void walkCellsCoded(Scratch sc, StoreCursor cursor, ExactJoin j, int ti, boolean self, int lo, long[] pairs, int from, int to,
                                 int[] starts, byte[][] nodeRows, int nodeRowBytes) throws IOException {
         final int n = j.n;
-        sc.ensureCodedSweep(ashWalk);
+        if (sc.sweepTable == null) {
+            sc.sweepTable = ASHCodeRows.newVectorTable(ashWalk);
+            sc.sweepLandmarkDots = new float[ashWalk.landmarkCount];
+            sc.sweepFloats = new float[dimension];
+        }
+        final VectorFloat<?> row = sc.tmpVec;
         int maxProbers = 1;
         for (int a = from; a < to; ) {
             int b = a;
@@ -3142,22 +3156,25 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             }
             final ASHCodeRows.CellScorer packed = probers.scorer();   // the cell's probers in the kernel's lanes, once
             final int cLo = starts[cell], cHi = starts[cell + 1];
-            for (int rLo = cLo; rLo < cHi; rLo += SWEEP_ROW_BATCH) {
-                final int cn = Math.min(SWEEP_ROW_BATCH, cHi - rLo);
-                for (int x = 0; x < cn; x++) cursor.read(rLo + x, cHi, b, sc.sweepRows[x]);
-                ashWalk.prepareRows(sc.sweepRows, cn, sc.sweepInputs, sc.sweepProjected, sc.sweepLandmarkDots);
-                for (int x = 0; x < cn; x++) {
-                    final int newOrd = rLo + x;
-                    ASHCodeRows.buildVectorTable(ashWalk, sc.sweepProjected[x], sc.sweepTable);
-                    packed.scoreCodesAsQueries(sc.sweepTable, sc.sweepLandmarkDots[x], scores);
-                    for (int r = 0; r < count; r++) {
-                        final int i = (int) pairs[a + r];
-                        if (self && lo + i == newOrd) continue;
-                        float score = (1 + scores[r]) / 2;
-                        int slot = ti * n + i;
-                        if (score > j.thresholds[slot]) {
-                            j.offer(slot, newOrd, score);
-                        }
+            for (int newOrd = cLo; newOrd < cHi; newOrd++) {
+                cursor.read(newOrd, cHi, b, row);
+                ashWalk.landmarkTermsOfProjected(row, sc.sweepLandmarkDots);
+                float[] projected;
+                if (row instanceof FloatArray) {
+                    projected = ((FloatArray) row).array();
+                } else {
+                    projected = sc.sweepFloats;
+                    for (int d = 0; d < projected.length; d++) projected[d] = row.get(d);
+                }
+                ASHCodeRows.buildVectorTable(ashWalk, projected, sc.sweepTable);
+                packed.scoreCodesAsQueries(sc.sweepTable, sc.sweepLandmarkDots, scores);
+                for (int r = 0; r < count; r++) {
+                    final int i = (int) pairs[a + r];
+                    if (self && lo + i == newOrd) continue;
+                    float score = (1 + scores[r]) / 2;
+                    int slot = ti * n + i;
+                    if (score > j.thresholds[slot]) {
+                        j.offer(slot, newOrd, score);
                     }
                 }
             }
@@ -3165,7 +3182,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         }
     }
 
-    private static final int SWEEP_ROW_BATCH = 256;             // store rows rotated together by the coded sweep
     private static final int ROW_PAGE_SHIFT = 16, ROW_PAGE = 1 << ROW_PAGE_SHIFT;   // probing nodes' code rows per page
 
     private static final int EXACT_QUERY_CHUNK = 32;   // queries scored together against each vector; 32 x 1.5 KB stays in L1
@@ -3249,19 +3265,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         float[] cellScores;
         ASHCodeRows.QueryPreparer preparer;
         ASHCodeRows.Query nodeQuery;
-        // coded sweep: a batch of store rows, their model-form copies, rotations and landmark terms, one row's table
-        VectorFloat<?>[] sweepRows;
-        float[][] sweepInputs, sweepProjected, sweepLandmarkDots;
-        float[] sweepTable;
-        void ensureCodedSweep(AsymmetricHashing ash) {
-            if (sweepRows != null) return;
-            sweepRows = new VectorFloat<?>[SWEEP_ROW_BATCH];
-            sweepInputs = new float[SWEEP_ROW_BATCH][ash.originalDimension];
-            sweepProjected = new float[SWEEP_ROW_BATCH][ash.quantizedDim];
-            sweepLandmarkDots = new float[SWEEP_ROW_BATCH][ash.landmarkCount];
-            for (int x = 0; x < SWEEP_ROW_BATCH; x++) sweepRows[x] = vectorTypeSupport.createFloatVector(ash.originalDimension);
-            sweepTable = ASHCodeRows.newVectorTable(ash);
-        }
+        // coded sweep: one store row's table and landmark terms, and its floats when the row is not array-backed
+        float[] sweepTable, sweepLandmarkDots, sweepFloats;
         private byte[] rowBuf;
         byte[] rowBuf(int size) {
             if (rowBuf == null || rowBuf.length < size) rowBuf = new byte[size];

@@ -28,6 +28,7 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.concurrent.ForkJoinPool;
 
@@ -51,12 +52,121 @@ public final class ASHCodeRows {
         return QuantizedVector.serializedSizeBytes(ash.quantizedDim, ash.bitsPerDimension) + Float.BYTES;
     }
 
+    /**
+     * A full-precision store of the vectors rotated by {@code ash}: a row is {@code A x}, {@code x} in the model's input
+     * form (COSINE: normalized), as {@code quantizedDim} little-endian floats, so it reads like a row of the vectors
+     * themselves. Rows so stored are the exact side of {@link CellScorer#scoreCodesAsQueries} and of
+     * {@link ASHQueryPreparer#prepareProjected} with no rotation at scoring time, and since the rotation is
+     * orthonormal their dot products with each other are the vectors' own.
+     */
+    public static VectorCompressor<ByteSequence<?>> rotatedVectors(AsymmetricHashing ash) {
+        return new RotatedVectors(ash);
+    }
+
+    private static final class RotatedVectors implements VectorCompressor<ByteSequence<?>> {
+        private final AsymmetricHashing ash;
+        private final int rowBytes;
+        private final ThreadLocal<float[][]> inputs = ThreadLocal.withInitial(() -> new float[0][]);
+        private final ThreadLocal<float[][]> outputs = ThreadLocal.withInitial(() -> new float[0][]);
+
+        RotatedVectors(AsymmetricHashing ash) {
+            this.ash = ash;
+            this.rowBytes = Float.BYTES * ash.quantizedDim;
+        }
+
+        private float[][] grown(ThreadLocal<float[][]> local, int count, int length) {
+            float[][] arrays = local.get();
+            if (arrays.length < count) {
+                arrays = Arrays.copyOf(arrays, count);
+                for (int i = 0; i < count; i++) if (arrays[i] == null) arrays[i] = new float[length];
+                local.set(arrays);
+            }
+            return arrays;
+        }
+
+        @Override
+        public void encodeTo(VectorFloat<?> v, ByteSequence<?> dest) {
+            float[][] in = grown(inputs, 1, ash.originalDimension), out = grown(outputs, 1, ash.quantizedDim);
+            ash.loadQuery(v, in[0], null);
+            ash.stiefelTransform.project(in[0], out[0]);
+            writeRow(out[0], dest);
+        }
+
+        @Override
+        public void encodeTo(VectorFloat<?>[] vectors, int count, ByteSequence<?>[] codes) {
+            float[][] in = grown(inputs, count, ash.originalDimension), out = grown(outputs, count, ash.quantizedDim);
+            int n = 0;
+            for (int i = 0; i < count; i++) {
+                if (vectors[i] == null) continue;
+                ash.loadQuery(vectors[i], in[n++], null);
+            }
+            ash.stiefelTransform.projectBatch(in, out, n);
+            n = 0;
+            for (int i = 0; i < count; i++) {
+                if (vectors[i] == null) continue;
+                writeRow(out[n++], codes[i]);
+            }
+        }
+
+        private void writeRow(float[] row, ByteSequence<?> dest) {
+            Object raw = dest.get();
+            if (raw instanceof byte[] && dest.offset() == 0) {
+                ByteBuffer.wrap((byte[]) raw).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().put(row, 0, row.length);
+                return;
+            }
+            for (int i = 0; i < row.length; i++) {
+                int bits = Float.floatToRawIntBits(row[i]);
+                dest.set(4 * i, (byte) bits);
+                dest.set(4 * i + 1, (byte) (bits >>> 8));
+                dest.set(4 * i + 2, (byte) (bits >>> 16));
+                dest.set(4 * i + 3, (byte) (bits >>> 24));
+            }
+        }
+
+        @Override
+        public int compressedVectorSize() {
+            return rowBytes;
+        }
+
+        @Override
+        public ByteSequence<?> encode(VectorFloat<?> v) {
+            ByteSequence<?> out = vectorTypeSupport.createByteSequence(rowBytes);
+            encodeTo(v, out);
+            return out;
+        }
+
+        @Override
+        public CompressedVectors encodeAll(RandomAccessVectorValues ravv, ForkJoinPool simdExecutor) {
+            throw new UnsupportedOperationException("a scratch store, not compressed vectors");
+        }
+
+        @Override
+        public CompressedVectors createCompressedVectors(Object[] compressedVectors) {
+            throw new UnsupportedOperationException("a scratch store, not compressed vectors");
+        }
+
+        @Override
+        public double reconstructionError(VectorFloat<?> vector) {
+            return 0;   // a rotation loses nothing
+        }
+
+        @Override
+        public int compressorSize() {
+            return 0;   // a scratch store: never written
+        }
+
+        @Override
+        public void write(IndexWriter out, int version) {
+            throw new UnsupportedOperationException("a scratch store, not compressed vectors");
+        }
+    }
+
     /** A lookup table of one exact vector for {@link CellScorer#scoreCodesAsQueries}, in the block kernel's layout. */
     public static float[] newVectorTable(AsymmetricHashing ash) {
         return new float[FusedASHLayout.codeGroups(ash.quantizedDim, ash.bitsPerDimension) * 16];
     }
 
-    /** Fills {@code table} for {@code projected}, a vector rotated by the model (see {@link AsymmetricHashing#prepareRows}). */
+    /** Fills {@code table} for {@code projected}, a vector rotated by the model (see {@link AsymmetricHashing#landmarkTermsOfProjected}). */
     public static void buildVectorTable(AsymmetricHashing ash, float[] projected, float[] table) {
         FusedASHLayout.buildQueryLut(projected, ash.quantizedDim, ash.bitsPerDimension, table);
     }
@@ -423,7 +533,7 @@ public final class ASHCodeRows {
         /**
          * The roles swapped: the rows stand for queries and one exact vector for the row. {@code table} is the vector's
          * lookup table ({@link #buildVectorTable}) and {@code landmarkDots[c]} its {@code <mu_c, vector>} (see
-         * {@link AsymmetricHashing#prepareRows}); {@code out[i]} becomes the dot product of row {@code i}'s decoded
+         * {@link AsymmetricHashing#landmarkTermsOfProjected}); {@code out[i]} becomes the dot product of row {@code i}'s decoded
          * vector with the exact vector, {@code landmarkDots[landmark_i] + scale_i * <c_i, A vector>}. One table thus
          * serves every row in one kernel pass, where each row as a query would need a table of its own.
          */

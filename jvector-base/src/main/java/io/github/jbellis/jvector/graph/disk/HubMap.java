@@ -124,19 +124,34 @@ final class HubMap implements AutoCloseable {
 
         void setQuery(VectorFloat<?> q) {
             if (codes != null) {
-                if (preparer == null) {
-                    preparer = new ASHQueryPreparer(ash);
-                    prepared = preparer.newState();
-                    codeScores = new ScoreFunction.ApproximateScoreFunction[codes.length];
-                }
-                preparer.prepare(q, prepared);
-                for (int level = 1; level < codes.length; level++) {
-                    codeScores[level] = codes[level] == null ? null : codes[level].scoreFunctionFor(prepared);
-                }
+                codePreparer().prepare(q, prepared);
+                scoreCodes();
                 return;
             }
             query.copyFrom(q, 0, 0, dimension);
             queryNorm = cosine ? (float) Math.sqrt(VectorUtil.dotProduct(q, q)) : 1f;
+        }
+
+        /** A query already rotated by the hubs' model, a row of the rotated vector store: hub codes only. */
+        void setQueryProjected(VectorFloat<?> q) {
+            if (codes == null) throw new IllegalStateException("a rotated query scores hub codes; the hubs are exact vectors");
+            codePreparer().prepareProjected(q, prepared);
+            scoreCodes();
+        }
+
+        private ASHQueryPreparer codePreparer() {
+            if (preparer == null) {
+                preparer = new ASHQueryPreparer(ash);
+                prepared = preparer.newState();
+                codeScores = new ScoreFunction.ApproximateScoreFunction[codes.length];
+            }
+            return preparer;
+        }
+
+        private void scoreCodes() {
+            for (int level = 1; level < codes.length; level++) {
+                codeScores[level] = codes[level] == null ? null : codes[level].scoreFunctionFor(prepared);
+            }
         }
 
         // level-1 rows read for one bulk call, reused (as the on-disk view's bulk scoring reuses its targets)
