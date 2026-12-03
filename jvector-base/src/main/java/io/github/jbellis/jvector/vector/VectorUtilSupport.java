@@ -29,6 +29,7 @@ import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
+import java.nio.ByteOrder;
 import java.util.List;
 
 /**
@@ -1099,4 +1100,65 @@ public interface VectorUtilSupport {
     return -1;
   }
 
+  // In-place forms of dotProduct, cosine and squareDistance, for a second vector stored at a native address: its
+  // floats are contiguous from that address in the given byte order, with no alignment required, and the caller keeps
+  // them readable for the call. Providers that support them override every one; the default provider supports none.
+
+  /** Whether this provider scores vectors stored at native addresses (the methods below that take a {@code long}). */
+  default boolean supportsInPlaceScoring() { return false; }
+
+  /** {@link #dotProduct(VectorFloat, VectorFloat)} with {@code b} the {@code a.length()} floats stored at address {@code b}. */
+  default float dotProduct(VectorFloat<?> a, long b, ByteOrder bOrder) {
+    return dotProduct(a, 0, b, bOrder, a.length());
+  }
+
+  /** {@link #dotProduct(VectorFloat, int, VectorFloat, int, int)} with {@code b} the floats stored at address {@code b}. */
+  default float dotProduct(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+    throw new UnsupportedOperationException("This vector provider does not score vectors in place");
+  }
+
+  /** {@link #cosine(VectorFloat, VectorFloat)} with {@code b} the {@code a.length()} floats stored at address {@code b}. */
+  default float cosine(VectorFloat<?> a, long b, ByteOrder bOrder) {
+    return cosine(a, 0, b, bOrder, a.length());
+  }
+
+  /** {@link #cosine(VectorFloat, int, VectorFloat, int, int)} with {@code b} the floats stored at address {@code b}. */
+  default float cosine(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+    throw new UnsupportedOperationException("This vector provider does not score vectors in place");
+  }
+
+  /** {@link #squareDistance(VectorFloat, VectorFloat)} with {@code b} the {@code a.length()} floats stored at address {@code b}. */
+  default float squareDistance(VectorFloat<?> a, long b, ByteOrder bOrder) {
+    return squareDistance(a, 0, b, bOrder, a.length());
+  }
+
+  /** {@link #squareDistance(VectorFloat, int, VectorFloat, int, int)} with {@code b} the floats stored at address {@code b}. */
+  default float squareDistance(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+    throw new UnsupportedOperationException("This vector provider does not score vectors in place");
+  }
+
+  /**
+   * The bulk form of {@link #dotProduct(VectorFloat, long, ByteOrder)}, with the contract of the bulk dotProduct, for
+   * {@code q.length()} floats stored at each of {@code targets[0..count)}. A target address of 0 or less is skipped and
+   * its result left unchanged, for the caller to score another way.
+   */
+  default void dotProduct(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+    for (int i = 0; i < count; i++) {
+      if (targets[i] > 0) results[i] = dotProduct(q, targets[i], targetOrder);
+    }
+  }
+
+  /** The bulk form of {@link #cosine(VectorFloat, long, ByteOrder)}; see {@link #dotProduct(VectorFloat, long[], ByteOrder, int, float[])}. */
+  default void cosine(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+    for (int i = 0; i < count; i++) {
+      if (targets[i] > 0) results[i] = cosine(q, targets[i], targetOrder);
+    }
+  }
+
+  /** The bulk form of {@link #squareDistance(VectorFloat, long, ByteOrder)}; see {@link #dotProduct(VectorFloat, long[], ByteOrder, int, float[])}. */
+  default void squareDistance(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+    for (int i = 0; i < count; i++) {
+      if (targets[i] > 0) results[i] = squareDistance(q, targets[i], targetOrder);
+    }
+  }
 }
