@@ -110,6 +110,13 @@ public interface ScoreFunction {
         return null;
     }
 
+    /**
+     * Gives back the scratch this function borrowed when it was created (see {@code ScratchBuffers}). Called when its
+     * search ends; the function must not be used afterwards. Calling it again does nothing.
+     */
+    default void release() {
+    }
+
 
     interface ExactScoreFunction extends ScoreFunction {
         default boolean isExact() {
