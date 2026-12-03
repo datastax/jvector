@@ -1117,6 +1117,9 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
      * scores are distances, not this dot product.
      */
     public void landmarkTermsOfProjected(VectorFloat<?> projected, float[] out) {
+        if (quantizedDim != originalDimension) {
+            throw new UnsupportedOperationException("<mu, x> equals <A mu, A x> only for a square rotation: " + quantizedDim + " of " + originalDimension + " dimensions");
+        }
         if (similarityFunction == VectorSimilarityFunction.EUCLIDEAN) {
             throw new UnsupportedOperationException("landmark terms of a rotated vector are dot products; a EUCLIDEAN model's scores are distances");
         }

@@ -20,7 +20,6 @@ package io.github.jbellis.jvector.quantization;
 import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing.QuantizedVector;
-import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -30,6 +29,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.concurrent.ForkJoinPool;
 
 /**
@@ -37,9 +37,10 @@ import java.util.concurrent.ForkJoinPool;
  * section, say): one row per vector, the header (fp16 scale, fp16 offset, landmark) then the sign words and the
  * body, as {@link QuantizedVector#write} lays them out, then the code's centered offset (fp32), the per-code term
  * symmetric scoring needs, computed once at encode time. {@link #compressor} encodes vectors straight into rows,
- * for the writers of such stores; a {@link Run} reads rows back into a store the kernels score, so a run of rows
- * is scored against prepared queries ({@link CellScorer}) and its codes compared with the symmetric scorer like
- * any {@link ASHVectors}; a {@link Query} is a vector prepared once for many runs.
+ * for the writers of such stores, and {@link #rotatedVectors} writes the vectors themselves rotated by the model, the
+ * exact side the codes meet; a {@link Run} reads rows back into a store the kernels score, as {@link ASHVectors} for
+ * the library's scorers and packed for the block kernel ({@link CellScorer}), where the rows stand for queries and
+ * one rotated vector is scored against them all.
  */
 public final class ASHCodeRows {
     private static final VectorTypeSupport vectorTypeSupport = VectorizationProvider.getInstance().getVectorTypeSupport();
@@ -60,6 +61,9 @@ public final class ASHCodeRows {
      * orthonormal their dot products with each other are the vectors' own.
      */
     public static VectorCompressor<ByteSequence<?>> rotatedVectors(AsymmetricHashing ash) {
+        if (ash.quantizedDim != ash.originalDimension) {
+            throw new IllegalArgumentException("a rotated store keeps dot products only for a square rotation: " + ash.quantizedDim + " of " + ash.originalDimension + " dimensions");
+        }
         return new RotatedVectors(ash);
     }
 
@@ -67,6 +71,7 @@ public final class ASHCodeRows {
         private final AsymmetricHashing ash;
         private final int rowBytes;
         private final ThreadLocal<float[][]> inputs = ThreadLocal.withInitial(() -> new float[0][]);
+        private final ThreadLocal<VectorFloat<?>[]> views = ThreadLocal.withInitial(() -> new VectorFloat<?>[0]);   // over inputs, for the model's input form
         private final ThreadLocal<float[][]> outputs = ThreadLocal.withInitial(() -> new float[0][]);
 
         RotatedVectors(AsymmetricHashing ash) {
@@ -84,10 +89,21 @@ public final class ASHCodeRows {
             return arrays;
         }
 
+        /** The thread's input arrays and vectors viewing them, at least {@code count} of each. */
+        private VectorFloat<?>[] inputViews(float[][] in, int count) {
+            VectorFloat<?>[] v = views.get();
+            if (v.length < count) {
+                v = Arrays.copyOf(v, count);
+                for (int i = 0; i < count; i++) if (v[i] == null) v[i] = vectorTypeSupport.createFloatVector(in[i]);
+                views.set(v);
+            }
+            return v;
+        }
+
         @Override
         public void encodeTo(VectorFloat<?> v, ByteSequence<?> dest) {
             float[][] in = grown(inputs, 1, ash.originalDimension), out = grown(outputs, 1, ash.quantizedDim);
-            ash.loadQuery(v, in[0], null);
+            ash.loadQuery(v, in[0], inputViews(in, 1)[0]);
             ash.stiefelTransform.project(in[0], out[0]);
             writeRow(out[0], dest);
         }
@@ -95,10 +111,12 @@ public final class ASHCodeRows {
         @Override
         public void encodeTo(VectorFloat<?>[] vectors, int count, ByteSequence<?>[] codes) {
             float[][] in = grown(inputs, count, ash.originalDimension), out = grown(outputs, count, ash.quantizedDim);
+            VectorFloat<?>[] view = inputViews(in, count);
             int n = 0;
             for (int i = 0; i < count; i++) {
                 if (vectors[i] == null) continue;
-                ash.loadQuery(vectors[i], in[n++], null);
+                ash.loadQuery(vectors[i], in[n], view[n]);
+                n++;
             }
             ash.stiefelTransform.projectBatch(in, out, n);
             n = 0;
@@ -172,10 +190,6 @@ public final class ASHCodeRows {
     }
 
     /** Writes {@code code} as a row at {@code dst[off]}, its centered offset last. */
-    public static void write(AsymmetricHashing ash, QuantizedVector code, byte[] dst, int off) {
-        write(ash, code, dst, off, ash.centeredOffset(code));
-    }
-
     private static void write(AsymmetricHashing ash, QuantizedVector code, byte[] dst, int off, float centeredOffset) {
         int scale = AsymmetricHashing.floatToHalfBits(code.scale), offset = AsymmetricHashing.floatToHalfBits(code.offset);
         dst[off] = (byte) (scale >>> 8); dst[off + 1] = (byte) scale;
@@ -238,9 +252,6 @@ public final class ASHCodeRows {
             this.batch = ThreadLocal.withInitial(ash::newEncodingBatch);
         }
 
-        public AsymmetricHashing model() {
-            return ash;
-        }
 
         @Override
         public void encodeTo(VectorFloat<?> v, ByteSequence<?> dest) {
@@ -344,21 +355,16 @@ public final class ASHCodeRows {
         private final ASHCodes codes;
         private final float[] centered;     // each row's centered offset, read from the row
         private final QuantizedVector scratch;
-        private final byte[] row;
         private int size;
         private ASHVectors vectors;         // over the rows added so far; rebuilt when the size changes
         private int vectorsSize = -1;
+        private CellScorer scorer;
 
         public Run(AsymmetricHashing ash, int capacity) {
             this.ash = ash;
             this.codes = ASHCodes.allocate(Math.max(1, capacity), ash.quantizedDim, ash.bitsPerDimension);
             this.centered = new float[Math.max(1, capacity)];
             this.scratch = QuantizedVector.createEmpty(ash.quantizedDim, ash.bitsPerDimension);
-            this.row = new byte[rowBytes(ash)];
-        }
-
-        public AsymmetricHashing model() {
-            return ash;
         }
 
         public int capacity() {
@@ -377,15 +383,10 @@ public final class ASHCodeRows {
 
         /** Adds the row at {@code src[off]}. */
         public void add(byte[] src, int off) {
+            Objects.checkIndex(size, codes.size);
             read(ash, src, off, scratch);
             centered[size] = centeredOffset(ash, src, off);
             codes.set(size++, scratch);
-        }
-
-        /** Adds the row at absolute position {@code off} of {@code src}. */
-        public void add(ByteBuffer src, int off) {
-            src.duplicate().position(off).get(row, 0, row.length);
-            add(row, 0);
         }
 
         /**
@@ -400,142 +401,59 @@ public final class ASHCodeRows {
             return vectors;
         }
 
-        /** Scores every row added so far against prepared queries, each query's lookup table built once (see {@link Query}). */
+        /** The rows added so far packed for the block kernel; one scorer per run, its blocks sized to the capacity, repacked per call. */
         public CellScorer scorer() {
-            return new CellScorer(this);
-        }
-
-        ASHCodes codes() {
-            return codes;
-        }
-
-        public long ramBytesUsed() {
-            return codes.ramBytesUsed() + scratch.ramBytesUsed() + row.length + RamUsageEstimator.sizeOf(centered);
+            if (scorer == null) scorer = new CellScorer(this);
+            scorer.pack(size);
+            return scorer;
         }
     }
 
     /**
-     * A vector prepared once for scoring against any number of runs of this model's codes: its rotation and landmark
-     * terms (through the model's {@link ASHQueryPreparer}) and its lookup table, which is what a block kernel reads.
-     * About 3 KB plus the table at 384 dimensions; one per node of a walk's range.
-     */
-    public static final class Query {
-        final ASHScorer.QueryPrecompute prepared;
-        final float[] lut;
-
-        Query(AsymmetricHashing ash) {
-            this.prepared = new ASHScorer(ash).newQueryPrecompute();
-            this.lut = new float[Math.multiplyExact(FusedASHLayout.codeGroups(ash.quantizedDim, ash.bitsPerDimension), 16)];
-        }
-
-        public long ramBytesUsed() {
-            return RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.shallowSizeOf(prepared)
-                    + RamUsageEstimator.sizeOf(prepared.qProj) + RamUsageEstimator.sizeOf(prepared.dotQMuByLandmark) + RamUsageEstimator.sizeOf(lut);
-        }
-    }
-
-    /** Prepares {@link Query} instances of one model, from one thread; the scorer's scratch is reused across calls. */
-    public static final class QueryPreparer {
-        private final AsymmetricHashing ash;
-        private final ASHScorer scorer;
-        private final float[] input;
-
-        public QueryPreparer(AsymmetricHashing ash) {
-            this.ash = ash;
-            this.scorer = new ASHScorer(ash);
-            this.input = new float[ash.originalDimension];
-        }
-
-        public Query newQuery() {
-            return new Query(ash);
-        }
-
-        /** Prepares {@code vector} into {@code query}: rotation, landmark terms and lookup table. */
-        public void prepare(VectorFloat<?> vector, Query query) {
-            scorer.prepareQuery(vector, input, query.prepared);
-            FusedASHLayout.buildQueryLut(query.prepared.qProj, ash.quantizedDim, ash.bitsPerDimension, query.lut);
-        }
-
-        /** How many bytes one prepared query holds. */
-        public long queryBytes() {
-            return new Query(ash).ramBytesUsed();
-        }
-    }
-
-    /**
-     * Scores the rows of a {@link Run} against prepared queries: the run's codes are packed into the block kernel's
-     * layout once, when the scorer is made, and each {@link #score} applies one query's lookup table to every row.
-     * Multibit codes only (2 and 4 bits).
+     * A run's rows packed for the block kernel, 32 codes per block in the kernel's lane-interleaved layout, where the
+     * rows stand for the queries: {@link #scoreCodesAsQueries} scores one exact vector, given as its lookup table,
+     * against every row in one pass. Blocks are sized to the run's capacity once and repacked by {@link Run#scorer}.
      */
     public static final class CellScorer {
         private static final int BLOCK = 32;
-        private final AsymmetricHashing ash;
         private final ASHCodes codes;
-        private final int size;
-        private final int groups;
+        private final int groups, bytes;
         private final byte[][] blocks;
         private final ASHLutKernel kernel;
-        private final ASHScoreScale scale;
+        private int size;
 
         CellScorer(Run run) {
-            this.ash = run.ash;
+            AsymmetricHashing ash = run.ash;
             this.codes = run.codes;
-            this.size = run.size;
             this.groups = FusedASHLayout.codeGroups(ash.quantizedDim, ash.bitsPerDimension);
-            int bytes = FusedASHLayout.canonicalCodeBytes(ash.quantizedDim, ash.bitsPerDimension);
-            // the rows' bodies lane-interleaved per block of BLOCK codes, the layout the LUT kernel scores
-            this.blocks = new byte[(size + BLOCK - 1) / BLOCK][];
-            for (int block = 0; block < blocks.length; block++) {
-                byte[] body = new byte[bytes * BLOCK];
-                int base = block * BLOCK;
-                for (int lane = 0; lane < Math.min(BLOCK, size - base); lane++) {
+            this.bytes = FusedASHLayout.canonicalCodeBytes(ash.quantizedDim, ash.bitsPerDimension);
+            if (ash.bitsPerDimension == 1 || bytes > codes.bodyBytes) {
+                throw new IllegalArgumentException("the block kernel packs 2- and 4-bit projection codes, not " + ash.bitsPerDimension + "-bit codes");
+            }
+            this.blocks = new byte[(codes.size + BLOCK - 1) / BLOCK][bytes * BLOCK];
+            this.kernel = new ASHLutKernel();
+        }
+
+        /** Lays rows {@code [0, size)} into the blocks' lanes. */
+        void pack(int size) {
+            this.size = size;
+            for (int base = 0; base < size; base += BLOCK) {
+                byte[] body = blocks[base / BLOCK];
+                int lanes = Math.min(BLOCK, size - base);
+                for (int lane = 0; lane < lanes; lane++) {
                     byte[] page = codes.bodyPage(base + lane);
                     int at = codes.bodyOffset(base + lane);
                     for (int i = 0; i < bytes; i++) body[i * BLOCK + lane] = page[at + i];
                 }
-                blocks[block] = body;
             }
-            boolean simd = VectorizationProvider.getInstance().getVectorUtilSupport().supportsAshLutScoring();
-            this.kernel = new ASHLutKernel(simd);
-            this.scale = ash.scores();
-        }
-
-        public int size() {
-            return size;
-        }
-
-        public long ramBytesUsed() {
-            long bytes = RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.shallowSizeOf(blocks) + codes.ramBytesUsed();
-            for (byte[] b : blocks) bytes += RamUsageEstimator.sizeOf(b);
-            return bytes;
-        }
-
-        /** The similarity of {@code query}'s vector to every row, into {@code out[0..size)}. */
-        public void score(Query query, float[] out) {
-            final float[] lut = query.lut, dotQMu = query.prepared.dotQMuByLandmark;
-            for (int done = 0; done < size;) {
-                int lanes = Math.min(size - done, BLOCK);
-                kernel.score(blocks[done / BLOCK], 0, groups, BLOCK, 0, lanes, lut, out, done);
-                for (int i = 0; i < lanes; i++) {
-                    int node = done + i;
-                    out[node] = scale.similarity(codes.scales[node] * out[node] + dotQMu[codes.landmarks[node] & 255] + codes.offsets[node]);
-                }
-                done += lanes;
-            }
-        }
-
-        /** The similarity of {@code query}'s vector to one row; {@code one} is the caller's scratch of at least one float. */
-        public float score(Query query, int row, float[] one) {
-            kernel.score(blocks[row / BLOCK], 0, groups, BLOCK, row % BLOCK, 1, query.lut, one, 0);
-            return scale.similarity(codes.scales[row] * one[0] + query.prepared.dotQMuByLandmark[codes.landmarks[row] & 255] + codes.offsets[row]);
         }
 
         /**
-         * The roles swapped: the rows stand for queries and one exact vector for the row. {@code table} is the vector's
-         * lookup table ({@link #buildVectorTable}) and {@code landmarkDots[c]} its {@code <mu_c, vector>} (see
-         * {@link AsymmetricHashing#landmarkTermsOfProjected}); {@code out[i]} becomes the dot product of row {@code i}'s decoded
-         * vector with the exact vector, {@code landmarkDots[landmark_i] + scale_i * <c_i, A vector>}. One table thus
-         * serves every row in one kernel pass, where each row as a query would need a table of its own.
+         * The rows as queries against one exact vector: {@code table} is the vector's lookup table
+         * ({@link #buildVectorTable}) and {@code landmarkDots[c]} its {@code <mu_c, vector>} (see
+         * {@link AsymmetricHashing#landmarkTermsOfProjected}); {@code out[i]} becomes the dot product of row {@code i}'s
+         * decoded vector with the exact vector, {@code landmarkDots[landmark_i] + scale_i * <c_i, A vector>}. One table
+         * thus serves every row in one kernel pass, where each row as a query would need a table of its own.
          */
         public void scoreCodesAsQueries(float[] table, float[] landmarkDots, float[] out) {
             for (int done = 0; done < size;) {
@@ -548,6 +466,5 @@ public final class ASHCodeRows {
                 done += lanes;
             }
         }
-
     }
 }

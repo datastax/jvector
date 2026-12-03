@@ -75,6 +75,11 @@
   `(source, node)` gathered more than once just once, with its best score, before pruning, and a merge with a
   compressed sidecar under COSINE scores its cross-source searches through the PQ lookup table, as DOT_PRODUCT and
   EUCLIDEAN did, with exact rescoring after.
+- `OnDiskGraphIndexCompactor.withHubCodes(bits)` and `withWalkCodes(bits)` (experimental, off by default) run parts of
+  the merge on ASH codes: the hub map's cell assignment and probes against codes of the hubs, and the cell walk with
+  each probing node as a code against the rows, which the full-precision scratch store then holds rotated by the walk's
+  model. With walk codes the hubs use the walk's model at the walk's width. Also settable as
+  `-Djvector.compaction.hubAshBits` and `-Djvector.compaction.walkAshBits`.
 - `InlineVectors.recordWritten` is removed; a writer that serializes inline vectors itself writes them through
   `InlineVectors.writeInline`, which records the length. `VectorUtil.dotProductMulti` and its `VectorUtilSupport`
   default method, added in 4.0.2 for the compactor, are removed in favour of the bulk

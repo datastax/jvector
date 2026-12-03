@@ -1392,20 +1392,28 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
      */
     @Test
     public void testCellJoinMergeRecallAshHubs() throws Exception {
-        cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false, c -> c.withHubCodes(2));
+        double exact = cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false);
+        double coded = cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false, c -> c.withHubCodes(2));
+        assertTrue("hub codes at 2 bits: recall " + coded + " against " + exact + " exact", coded >= exact - 0.05);
         cellJoinMergeRecall(VectorSimilarityFunction.COSINE, true, c -> c.withHubCodes(4));
     }
 
     /**
      * The cell walk swept and the node pass scored on ASH codes ({@code withWalkCodes}): the join's candidates are
      * estimates of the node's vector against each row's code, the diversity test compares codes, and the merge still
-     * reaches the join's recall bar, at 2 bits (DOT_PRODUCT, full-precision sources) and 4 bits (COSINE, fused).
+     * stays close to the exact merge's recall, at 2 bits (DOT_PRODUCT, full-precision sources) and 4 bits (COSINE and
+     * EUCLIDEAN, fused).
      */
     @Test
     public void testCellJoinMergeRecallAshWalk() throws Exception {
-        cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false, c -> c.withWalkCodes(2));
-        cellJoinMergeRecall(VectorSimilarityFunction.COSINE, true, c -> c.withWalkCodes(4).withHubCodes(2));
-        // the direct-read sweep over the code store (the path a store larger than memory takes), with fixed budgets
+        // the same seeded sources merged exactly and on codes: the estimates may cost a little recall, not much
+        double exact = cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false);
+        double coded = cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false, c -> c.withWalkCodes(2));
+        assertTrue("walk codes at 2 bits: recall " + coded + " against " + exact + " exact", coded >= exact - 0.05);
+        cellJoinMergeRecall(VectorSimilarityFunction.COSINE, true, c -> c.withWalkCodes(4));
+        // EUCLIDEAN: the node pass scores codes, the sweep stays exact over the unrotated store
+        cellJoinMergeRecall(VectorSimilarityFunction.EUCLIDEAN, true, c -> c.withWalkCodes(4));
+        // the direct-read sweep over the rotated store (the path a store larger than memory takes), with fixed budgets
         cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false,
                             c -> c.withWalkCodes(2).withWalkDirectReads(true).withCellWalkBudgets(64L << 20, 64L << 20));
     }
@@ -1744,14 +1752,15 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
         for (var r : rss) r.close();
     }
 
-    private void cellJoinMergeRecall(VectorSimilarityFunction vsf, boolean fusedSources) throws Exception {
-        cellJoinMergeRecall(vsf, fusedSources, c -> c);
+    private double cellJoinMergeRecall(VectorSimilarityFunction vsf, boolean fusedSources) throws Exception {
+        return cellJoinMergeRecall(vsf, fusedSources, c -> c);
     }
 
     private int cellJoinRuns;   // numbers each run's files: a test's second run with the same similarity and sources must not rewrite the first's
 
-    private void cellJoinMergeRecall(VectorSimilarityFunction vsf, boolean fusedSources,
-                                     java.util.function.UnaryOperator<OnDiskGraphIndexCompactor> configure) throws Exception {
+    /** Merges three seeded sources with the cell join configured by {@code configure}; returns the merged graph's recall against exhaustive ground truth. */
+    private double cellJoinMergeRecall(VectorSimilarityFunction vsf, boolean fusedSources,
+                                       java.util.function.UnaryOperator<OnDiskGraphIndexCompactor> configure) throws Exception {
         String run = "_run" + cellJoinRuns++;
         int perSource = 3000;
         int nSrc = 3;
@@ -1806,6 +1815,7 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
         // same sources; that is no longer a mode of the compactor.
         assertTrue("cell-join recall " + joinRecall + " against ground truth", joinRecall >= 0.30);
         for (var r : rss) r.close();
+        return joinRecall;
     }
 
     /**

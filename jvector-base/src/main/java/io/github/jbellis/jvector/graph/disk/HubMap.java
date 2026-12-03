@@ -16,14 +16,12 @@
 
 package io.github.jbellis.jvector.graph.disk;
 
-import io.github.jbellis.jvector.quantization.ASHVectors;
-import io.github.jbellis.jvector.quantization.ASHQueryPreparer;
-import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
-import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
-import java.util.concurrent.ForkJoinPool;
-import io.github.jbellis.jvector.quantization.AsymmetricHashing;
-import io.github.jbellis.jvector.graph.similarity.QueryPreparer;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
+import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
+import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.quantization.ASHQueryPreparer;
+import io.github.jbellis.jvector.quantization.ASHVectors;
+import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteOrder;
@@ -34,6 +32,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.*;
+import java.util.concurrent.ForkJoinPool;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
@@ -87,6 +86,7 @@ final class HubMap implements AutoCloseable {
     // The hubs as ASH codes, per level (see encodeHubs): the beams and descents then score a node's exact vector
     // against hub codes with the asymmetric kernel, in place of a float dot product per hub; null = exact vectors.
     AsymmetricHashing ash;
+    private boolean ownsModel;        // the model is this map's (counted here), not the merge's
     ASHVectors[] codes;               // per level: the hubs' codes, scored by the model's per-code kernel
     // level-1 vectors: read-only file mapping, row = position, in chunks
     private MappedByteBuffer[] level1Chunks;
@@ -204,7 +204,10 @@ final class HubMap implements AutoCloseable {
             }
         }
 
-        /** Higher is closer. */
+        /**
+         * Higher is closer. Comparable only among this scorer's scores: hub codes give the similarity on its own scale,
+         * exact hubs a raw dot product, cosine or negative squared distance; the beams and descents only rank.
+         */
         float score(int level, int position) {
             if (codes != null) {
                 return codeScores[level].similarityTo(position);
@@ -240,8 +243,12 @@ final class HubMap implements AutoCloseable {
     void encodeHubs(AsymmetricHashing model, int bitsPerDimension, ForkJoinPool pool) throws IOException {
         long t0 = System.nanoTime();
         if (model != null) {
-            ash = model;   // the merge's model, trained on its level-0 sample: the hubs are level-0 nodes too
+            // the merge's model, trained on its level-0 sample (the hubs are level-0 nodes too); bitsPerDimension is
+            // the model's: the walk's rotated queries must meet hub codes in the same rotation
+            ash = model;
+            ownsModel = false;
         } else {
+            ownsModel = true;
             int encodedBits = AsymmetricHashing.HEADER_BITS + bitsPerDimension * dimension;
             ash = AsymmetricHashing.initialize(new HubVectors(1), similarityFunction, AsymmetricHashing.ITQ, encodedBits, 1,
                                                bitsPerDimension, pool);
@@ -477,6 +484,7 @@ final class HubMap implements AutoCloseable {
                 if (n != null) size += RamUsageEstimator.sizeOf(n);
             }
         }
+        if (ash != null && ownsModel) size += ash.ramBytesUsed();
         if (codes != null) {
             for (var c : codes) {
                 if (c != null) size += c.ramBytesUsed();

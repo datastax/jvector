@@ -26,7 +26,6 @@ import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import org.junit.Test;
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -36,8 +35,8 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * ASH codes as rows: a row holds what {@link AsymmetricHashing.QuantizedVector#write} writes, plus the centered offset;
- * a {@link ASHCodeRows.Run} over rows scores like the {@link ASHVectors} the model encodes directly, asymmetrically
- * through a {@link ASHCodeRows.CellScorer} and symmetrically through {@link ASHSymmetricScorer}.
+ * a {@link ASHCodeRows.Run} over rows scores like the {@link ASHVectors} the model encodes directly, and symmetrically
+ * through {@link ASHSymmetricScorer}; packed for the block kernel, the rows stand for queries against a rotated vector.
  */
 @com.carrotsearch.randomizedtesting.annotations.ThreadLeakScope(com.carrotsearch.randomizedtesting.annotations.ThreadLeakScope.Scope.NONE)
 public class TestASHCodeRows extends RandomizedTest {
@@ -74,7 +73,7 @@ public class TestASHCodeRows extends RandomizedTest {
                 byte[] expected = java.util.Arrays.copyOf(out.getBuffer().array(), rowBytes - Float.BYTES);
                 assertArrayEquals("row " + i + " at " + bits + " bits", expected, java.util.Arrays.copyOfRange(rows, i * rowBytes, i * rowBytes + rowBytes - Float.BYTES));
                 assertEquals(ash.centeredOffset(code), ASHCodeRows.centeredOffset(ash, rows, i * rowBytes), 0f);
-                if (i % 2 == 0) run.add(rows, i * rowBytes); else run.add(ByteBuffer.wrap(rows), i * rowBytes);
+                run.add(rows, i * rowBytes);
             }
             assertEquals(n, run.size());
             // the block encoder (the pre-encode's path) writes the same rows as one vector at a time
@@ -86,24 +85,14 @@ public class TestASHCodeRows extends RandomizedTest {
                 for (int b = 0; b < rowBytes; b++) assertEquals("block row " + i + " byte " + b, rows[i * rowBytes + b], blockRows[i].get(b));
             }
 
-            // The rows carry fp16 headers, as the model's own serialization does, so the reference is the model's score
-            // function over the same rows' codes (an ASHVectors over the run), and the in-memory encoding agrees to the
-            // header rounding.
+            // The rows carry fp16 headers, as the model's own serialization does, so the run's vectors score like the
+            // model's own in-memory encoding to the header rounding.
             ASHVectors fromRows = run.vectors();
-            var preparer = new ASHCodeRows.QueryPreparer(ash);
-            var query = preparer.newQuery();
-            var scores = new float[n];
-            var one = new float[1];
-            var cell = run.scorer();
             for (int q = 0; q < 5; q++) {
-                preparer.prepare(vectors.get(q), query);
-                cell.score(query, scores);
                 var reference = fromRows.scoreFunctionFor(vectors.get(q), VectorSimilarityFunction.DOT_PRODUCT);
                 var inMemory = direct.scoreFunctionFor(vectors.get(q), VectorSimilarityFunction.DOT_PRODUCT);
                 for (int i = 0; i < n; i++) {
-                    assertEquals("asymmetric " + q + " vs " + i, reference.similarityTo(i), scores[i], 1e-5f);
-                    assertEquals("row vs in-memory " + q + " vs " + i, inMemory.similarityTo(i), scores[i], 0.02f * Math.abs(inMemory.similarityTo(i)) + 1e-3f);
-                    assertEquals(scores[i], cell.score(query, i, one), 1e-6f);
+                    assertEquals("row vs in-memory " + q + " vs " + i, inMemory.similarityTo(i), reference.similarityTo(i), 0.02f * Math.abs(inMemory.similarityTo(i)) + 1e-3f);
                 }
             }
             // symmetric: the run's stored centered offsets give the same pair scores as offsets computed from the rows' codes

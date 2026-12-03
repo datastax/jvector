@@ -38,6 +38,7 @@ import io.github.jbellis.jvector.management.GraphIndexBuilderConfig;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedFeature;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
+import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.util.*;
@@ -49,6 +50,7 @@ import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.quantization.ASHCodeRows;
 import io.github.jbellis.jvector.quantization.ASHSymmetricScorer;
 import io.github.jbellis.jvector.quantization.ASHVectors;
+import io.github.jbellis.jvector.quantization.ASHQueryPreparer;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.graph.diversity.VamanaDiversityProvider;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
@@ -267,7 +269,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
     // Whether the cell walk reads the store with direct I/O: null = decided by size (see walkReadsDirect).
     private Boolean walkDirectSetting;
-    private final java.util.IdentityHashMap<PreEncodedCodeCache, Boolean> walkDirect = new java.util.IdentityHashMap<>();   // the decision per store, made once per compaction
+    private volatile Boolean walkDirect;        // the decision for the walk's store, made once per compaction
 
     // ---- Sparse sources: the same-source join ----
     // A node keeps only its LIVE same-source edges. When most of a source is live that is nearly all
@@ -287,12 +289,13 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     // The on-disk format version of the output.
     private int version = OnDiskGraphIndex.CURRENT_VERSION;
     // Bits per dimension of the ASH codes the hub map scores with (see HubMap.encodeHubs); 0 = the hubs' exact
-    // vectors. Default from -Djvector.compaction.hubAshBits, so a benchmark can switch it without new parameters.
-    private int hubCodeBits = Integer.getInteger("jvector.compaction.hubAshBits", 0);
+    // vectors. Default from -Djvector.compaction.hubAshBits (validated as withHubCodes does), so a benchmark can
+    // switch it without new parameters.
+    private int hubCodeBits = checkHubBits(Integer.getInteger("jvector.compaction.hubAshBits", 0));
     // Bits per dimension of the ASH codes the cell walk sweeps and the node pass scores (the second store of the
     // pre-encode, in place of the wide PQ); 0 = the sweeps on the vectors themselves, the wide PQ for diversity.
-    // Default from -Djvector.compaction.walkAshBits.
-    private int walkCodeBits = Integer.getInteger("jvector.compaction.walkAshBits", 0);
+    // Default from -Djvector.compaction.walkAshBits (validated as withWalkCodes does).
+    private int walkCodeBits = checkWalkBits(Integer.getInteger("jvector.compaction.walkAshBits", 0));
     private AsymmetricHashing ashWalk;          // the walk's ASH model, trained once per compaction (shared by shards)
     private boolean ashWalkMode;                // level 0 sweeps and scores on the ASH code store (diversityCache)
     private boolean storeRotated;               // the vector store's rows are the vectors rotated by the walk's model (DOT_PRODUCT, COSINE)
@@ -403,12 +406,23 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     /**
      * Scores the merged hub map (cell assignment and the cell walk's probes) against ASH codes of the hubs,
      * {@code bitsPerDimension} bits per dimension (1 to 9), instead of their exact vectors; 0 keeps the exact vectors.
+     * With {@link #withWalkCodes} the hubs are encoded by the walk's model at the walk's width instead, whatever is
+     * set here: the walk's queries reach the hub codes rotated by that model.
      */
     @Experimental
     public OnDiskGraphIndexCompactor withHubCodes(int bitsPerDimension) {
-        if (bitsPerDimension < 0 || bitsPerDimension > 9) throw new IllegalArgumentException("bitsPerDimension must be 0 (exact) or 1..9");
-        this.hubCodeBits = bitsPerDimension;
+        this.hubCodeBits = checkHubBits(bitsPerDimension);
         return this;
+    }
+
+    private static int checkHubBits(int bitsPerDimension) {
+        if (bitsPerDimension < 0 || bitsPerDimension > 9) throw new IllegalArgumentException("bitsPerDimension must be 0 (exact) or 1..9");
+        return bitsPerDimension;
+    }
+
+    private static int checkWalkBits(int bitsPerDimension) {
+        if (bitsPerDimension != 0 && bitsPerDimension != 2 && bitsPerDimension != 4) throw new IllegalArgumentException("bitsPerDimension must be 0 (exact), 2 or 4");
+        return bitsPerDimension;
     }
 
     /**
@@ -419,8 +433,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      */
     @Experimental
     public OnDiskGraphIndexCompactor withWalkCodes(int bitsPerDimension) {
-        if (bitsPerDimension != 0 && bitsPerDimension != 2 && bitsPerDimension != 4) throw new IllegalArgumentException("bitsPerDimension must be 0 (exact), 2 or 4");
-        this.walkCodeBits = bitsPerDimension;
+        this.walkCodeBits = checkWalkBits(bitsPerDimension);
         return this;
     }
 
@@ -484,10 +497,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      * their rate); a direct read lands in the thread's own buffer and leaves the page cache alone.
      */
     private boolean walkReadsDirect(PreEncodedCodeCache store) {
-        synchronized (walkDirect) {
-            Boolean known = walkDirect.get(store);
-            if (known != null) return known;
-        }
+        Boolean known = walkDirect;
+        if (known != null) return known;
         long storeBytes = store.sectionBytes();
         long beyondHeap = memoryBeyondHeap();
         boolean direct;
@@ -501,8 +512,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         log.info("Cell walk: store of {} MB, {} MB of memory beyond the heap: the walk reads the store {}",
                  storeBytes >> 20, beyondHeap < 0 ? "unknown" : String.valueOf(beyondHeap >> 20),
                  direct ? "with direct I/O" : "through its mapping");
-        synchronized (walkDirect) {
-            walkDirect.put(store, direct);
+        {
+            walkDirect = direct;
         }
         return direct;
     }
@@ -716,11 +727,12 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         }
     }
 
-    /** The wide diversity code (see {@link #wideSubspaces}), trained on the live nodes. */
+    /** The walk's ASH model at {@link #walkCodeBits}, trained on a sample of the live nodes. */
     private AsymmetricHashing trainWalkAsh() {
         return new PQRetrainer(sources, liveNodes, dimension).trainAsh(similarityFunction, walkCodeBits, executor);
     }
 
+    /** The wide diversity code (see {@link #wideSubspaces}), trained on the live nodes. */
     private ProductQuantization trainWide() {
         return new PQRetrainer(sources, liveNodes, dimension).train(wideSubspaces());
     }
@@ -1358,6 +1370,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     candidateStore = null;   // the strategy unmaps it with its own cache
                     codedDiversity = false;
                     ashWalkMode = false;
+                    ashSweep = false;
+                    storeRotated = false;
                     sidecarCodes = null;
                 }
                 if (cellMap != null) {
@@ -1738,6 +1752,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         log.info("Merged cells: hub map from the merged upper layers (levels 1..{}, {} level-1 nodes, {} MB of level-1 vectors mapped) in {} ms",
                  topLevel, h.nodes[1].length, ((long) h.nodes[1].length * 4 * dimension) >> 20, (System.nanoTime() - t0) / 1_000_000);
         if ((hubCodeBits > 0 || ashWalk != null) && h.nodes[1].length > 0) {
+            if (ashWalk != null && hubCodeBits > 0 && hubCodeBits != walkCodeBits) {
+                log.warn("Hub codes at {} bits were asked for, but with walk codes the hubs are encoded by the walk's model at {} bits", hubCodeBits, walkCodeBits);
+            }
             h.encodeHubs(ashWalk, hubCodeBits, executor);   // the walk's model when there is one, else a hub model at hubCodeBits
         }
         return h;
@@ -1810,8 +1827,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         if (ashWalkMode) {
             // the node's vector rotated once: every candidate's score and threshold is this query against the candidate's code
             if (scratch.preparer == null) {
-                scratch.preparer = new ASHCodeRows.QueryPreparer(ashWalk);
-                scratch.nodeQuery = scratch.preparer.newQuery();
+                scratch.preparer = new ASHQueryPreparer(ashWalk);
+                scratch.nodeQuery = scratch.preparer.newState();
             }
             scratch.preparer.prepare(scratch.baseVec, scratch.nodeQuery);
         }
@@ -2418,6 +2435,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         if (join != null) size += join.ramBytesUsed();
         var store = candidateStore;
         if (store != null) size += store.ramBytesUsed();
+        var walk = ashWalk;
+        if (walk != null) size += walk.ramBytesUsed();   // the hub map shares it and does not count it
         var codes = diversityCache;
         if (codes != null) size += codes.ramBytesUsed();
         size += scratchHeap.sum();
@@ -2478,10 +2497,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             final ASHVectors codes = run.vectors();
             // every candidate scored here with the node's query: the join's survivors too, whose sweep scores were
             // their decoded vectors against this node's, so that one estimator ranks the whole list
-            float[] scored = scratch.bulkScores(candSize);
-            run.scorer().score(scratch.nodeQuery, scored);   // the whole run, in the kernel's blocks of 32
-            System.arraycopy(scored, 0, scratch.candScore, 0, candSize);
-            final var symmetric = new ASHSymmetricScorer(codes);   // the rows carry their centered offsets: no per-code work
+            var asymmetric = codes.scoreFunctionFor(scratch.nodeQuery);
+            for (int ci = 0; ci < candSize; ci++) scratch.candScore[ci] = asymmetric.similarityTo(ci);
+            final var symmetric = new ASHSymmetricScorer(codes, ASHSymmetricScorer.Kernel.AUTO);   // the rows carry their centered offsets: no per-code work
             var provider = new VamanaDiversityProvider(ci -> symmetric.scoreFunctionFor(ci), DIVERSITY_ALPHA);
             int k = scratch.diversity.select(scratch.candSrc, scratch.candNode, scratch.candScore, null, provider, candSize, maxDegree, scratch.chosen);
             for (int i = 0; i < k; i++) {
@@ -2804,7 +2822,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
     /**
      * Node range size of the cell walk for source {@code src}: at most {@link #EXACT_JOIN_MAX_RANGE}
-     * nodes, query vectors within a sixteenth of the heap (at least {@link #EXACT_JOIN_QUERY_BYTES_MIN}),
+     * nodes, the probing nodes' state (each node's query, its vector or with the coded sweep its code row, and its
+     * share of the join's top-k heaps) within a sixteenth of the heap (at least {@link #EXACT_JOIN_QUERY_BYTES_MIN}),
      * and (cell, node) pairs within an eighth of the heap, so pairs with their growth slack, the
      * per-target sort copy and the queries stay around a third. Every range streams the targets'
      * store once, so the range is as large as the heap allows: a store larger than RAM is read
@@ -2820,7 +2839,10 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     private int exactJoinRange(int src, long measuredNodes, long measuredPairs, long measuredMaxTarget) {
         long heap = Runtime.getRuntime().maxMemory();
         long queryBudget = walkQueryBytes > 0 ? walkQueryBytes : Math.max(EXACT_JOIN_QUERY_BYTES_MIN, heap / 16);
-        long byQueries = queryBudget / (ashSweep ? ashNodeBytes : 4L * dimension);   // per probing node: its code row, or its vector
+        // per probing node: its code row or its vector, and the join's top-k heap, size and threshold per target
+        long perNode = (ashSweep ? ashNodeBytes : 4L * dimension)
+                + (long) sources.size() * (searchTopK(maxDegrees.get(0)) * Long.BYTES + Integer.BYTES + Float.BYTES);
+        long byQueries = queryBudget / perNode;
         long pairBudget = walkPairBytes > 0 ? walkPairBytes : Math.max(EXACT_JOIN_PAIR_BYTES_MIN, Math.min(EXACT_JOIN_PAIR_BYTES_MAX, heap / 8));
         long pairsPerNode, maxTargetPerNode;
         if (measuredNodes > 0) {
@@ -2976,7 +2998,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             pairTotal += total;
             maxTargetPairs = Math.max(maxTargetPairs, total);
             final int[] starts = cellStart[target];
-            final int rowBytes = candidateStore.codeSize();
             final boolean self = target == src;   // the source as its own target: a node is not its own candidate
             // split the sorted pairs into contiguous cell ranges for the workers
             int tasks2 = Math.max(1, Math.min(taskWindowSize * 8, total / 4096));
@@ -3263,8 +3284,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         // pass, the node's prepared query, one row's bytes
         ASHCodeRows.Run cellRun, candRun;
         float[] cellScores;
-        ASHCodeRows.QueryPreparer preparer;
-        ASHCodeRows.Query nodeQuery;
+        ASHQueryPreparer preparer;
+        PreparedQuery nodeQuery;
         // coded sweep: one store row's table and landmark terms, and its floats when the row is not array-backed
         float[] sweepTable, sweepLandmarkDots, sweepFloats;
         private byte[] rowBuf;
