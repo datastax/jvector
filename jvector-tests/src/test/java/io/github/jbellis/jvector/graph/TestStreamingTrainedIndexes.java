@@ -54,6 +54,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import static org.junit.Assert.*;
 
@@ -516,6 +517,35 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
                 for (var q : queries) assertExactResults(index, data, q, vsf, Set.of(), 10);
                 index.close();
             }
+        }
+    }
+
+    /** With default options each type trains at its documented count: no sooner, and on the insert that reaches it. */
+    @Test
+    public void eachTypeTrainsAtItsDefaultTrainingCount() {
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        int pqClusters = 32;
+        int pqCount = StreamingPQIndex.DEFAULT_POINTS_PER_CLUSTER * pqClusters;
+        int ashCount = 10 * DIM;
+        int aint8Count = StreamingAffineInt8Index.DEFAULT_TRAINING_COUNT;
+        var data = vectors(Math.max(pqCount, Math.max(ashCount, aint8Count)), 15);
+        var vectors = new ListRandomAccessVectorValues(data, DIM);
+        List<AbstractTrainedStreamingIndex<?>> indexes = List.of(
+                StreamingPQIndex.coldStart(vectors, vsf, 8, pqClusters, builders(false), new StreamingPQIndex.Options()),
+                StreamingASHIndex.coldStart(vectors, vsf, AsymmetricHashing.HEADER_BITS + 24 * 4, 4, builders(false),
+                        new StreamingASHIndex.Options()),
+                StreamingAffineInt8Index.coldStart(vectors, vsf, builders(false),
+                        new StreamingAffineInt8Index.Options()));
+        int[] counts = {pqCount, ashCount, aint8Count};
+        for (int k = 0; k < indexes.size(); k++) {
+            var index = indexes.get(k);
+            String what = index.getClass().getSimpleName() + " at " + counts[k];
+            IntStream.range(0, counts[k] - 1).parallel().forEach(index::add);
+            assertFalse(what, index.isTraining() || index.hasModel());
+            index.add(counts[k] - 1);
+            awaitTraining(index);
+            assertTrue(what, index.hasModel());
+            index.close();
         }
     }
 
