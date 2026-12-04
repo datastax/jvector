@@ -238,6 +238,12 @@ HWY_INLINE hn::Vec<D> LoadDup256(D d, const float *HWY_RESTRICT ptr)
     }
 }
 #endif  // !HWY_HAVE_SCALABLE
+
+// Everything from here on is compiled once per ISA tier. It must stay inside JV_ISA: an inline function or template
+// whose signature names no per-tier type would otherwise get the same symbol in every tier, and the linker would
+// keep one tier's copy for all of them (unoptimized builds call it instead of inlining it).
+namespace JV_ISA {
+
 // =============================================================================
 // Base Fp32 kernels
 // =============================================================================
@@ -411,8 +417,6 @@ HWY_INLINE float L2SquareDistance(const float *a,
 #endif
     return L2SquareDistanceImpl<LoadB, LoadA>(hn::ScalableTag<float>{}, a, b, length);
 }
-
-namespace JV_ISA {
 
 #include "ash_neighborhood-inl.h"
 #include "ash_projection-inl.h"
