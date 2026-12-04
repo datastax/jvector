@@ -19,6 +19,7 @@ package io.github.jbellis.jvector.graph;
 import com.carrotsearch.randomizedtesting.RandomizedTest;
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakScope;
 import io.github.jbellis.jvector.TestUtil;
+import io.github.jbellis.jvector.disk.BufferedRandomAccessWriter;
 import io.github.jbellis.jvector.disk.SimpleMappedReader;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexWriter;
@@ -147,12 +148,17 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
                     String what = "INT8 " + (hierarchy ? "hierarchy" : "flat") + " v" + version;
                     Path path = Files.createTempFile("streaming-int8-v" + version, ".graph");
                     try {
-                        var builder = new OnDiskGraphIndexWriter.Builder(graph, path).withVersion(version)
-                                .with(new InlineByteVectors(DIM));
                         if (version < 7) {
-                            assertThrows(what, IllegalArgumentException.class, builder::build);
+                            // the test owns the output, so it is closed when the writer is rejected
+                            try (var out = new BufferedRandomAccessWriter(path)) {
+                                var rejected = new OnDiskGraphIndexWriter.Builder(graph, out).withVersion(version)
+                                        .with(new InlineByteVectors(DIM));
+                                assertThrows(what, IllegalArgumentException.class, rejected::build);
+                            }
                             continue;
                         }
+                        var builder = new OnDiskGraphIndexWriter.Builder(graph, path).withVersion(version)
+                                .with(new InlineByteVectors(DIM));
                         try (var writer = builder.build()) {
                             var states = new EnumMap<FeatureId, IntFunction<Feature.State>>(FeatureId.class);
                             states.put(FeatureId.INLINE_BYTE_VECTORS, n -> new InlineByteVectors.State(stored.get(n)));
