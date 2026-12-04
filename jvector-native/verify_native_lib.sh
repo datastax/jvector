@@ -70,6 +70,7 @@ REQUIRED_SYMBOLS=(
   calculate_partial_sums_euclidean_f32
   calculate_partial_sums_self_magnitude_f32
   calculate_partial_sums_transposed_f32
+  closest_centroids_transposed_f32
   nvq_quantize_8bit
   nvq_loss
   nvq_uniform_loss
