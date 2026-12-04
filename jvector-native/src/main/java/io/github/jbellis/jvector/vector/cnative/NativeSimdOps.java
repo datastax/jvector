@@ -4806,5 +4806,68 @@ public class NativeSimdOps {
     public static int WINT_MAX() {
         return WINT_MAX;
     }
+    private static class dot_rows_i8 {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.ofVoid(
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("dot_rows_i8");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * void dot_rows_i8(const int8_t *q, size_t qoffset, const int8_t *rows, size_t stride, size_t count, size_t length, int32_t *out)
+     * }
+     */
+    public static FunctionDescriptor dot_rows_i8$descriptor() {
+        return dot_rows_i8.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * void dot_rows_i8(const int8_t *q, size_t qoffset, const int8_t *rows, size_t stride, size_t count, size_t length, int32_t *out)
+     * }
+     */
+    public static MethodHandle dot_rows_i8$handle() {
+        return dot_rows_i8.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * void dot_rows_i8(const int8_t *q, size_t qoffset, const int8_t *rows, size_t stride, size_t count, size_t length, int32_t *out)
+     * }
+     */
+    public static MemorySegment dot_rows_i8$address() {
+        return dot_rows_i8.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * void dot_rows_i8(const int8_t *q, size_t qoffset, const int8_t *rows, size_t stride, size_t count, size_t length, int32_t *out)
+     * }
+     */
+    public static void dot_rows_i8(MemorySegment q, long qoffset, MemorySegment rows, long stride, long count, long length, MemorySegment out) {
+        var mh$ = dot_rows_i8.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("dot_rows_i8", q, qoffset, rows, stride, count, length, out);
+            }
+            mh$.invokeExact(q, qoffset, rows, stride, count, length, out);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
 }
 

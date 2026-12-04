@@ -72,6 +72,7 @@ class PanamaNoBoxingTest {
             "pqDecodeCompare4", "pqDecodeCompare8", "pqDecodeCompare12", "pqDecodeCompare6", "pqDecodeCompareNarrow",
             "decodeDot4", "decodeDot8", "decodeDot12", "decodeDot6", "decodeDotNarrow",
             "rowDot", "rowSquareDistance",
+            "int8Dot512", "int8Dot256", "int8DotRows512", "int8DotRows256",
             // Copies of the heap kernels above for vectors stored in native memory, one per byte order. Not listed, as
             // their originals are not: cosineLE/BE (the original cosine is below the limit).
             "dotProductPreferredLE", "dotProductPreferredBE", "dotProduct4LE", "dotProduct4BE",

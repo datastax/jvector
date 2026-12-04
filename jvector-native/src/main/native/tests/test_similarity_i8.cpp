@@ -227,3 +227,27 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<KernelTestParam>& info) {
         return info.param.description;
     });
+
+// dot_rows_i8 must give each row's exact int8 dot product with the query, at every
+// length path (unrolled blocks, single blocks, masked tail) and with -128 values.
+TEST(DotRowsI8, MatchesScalarDotProducts) {
+    for (size_t n : {size_t(1), size_t(3), size_t(16), size_t(63), size_t(64), size_t(65), size_t(255),
+                     size_t(256), size_t(257), size_t(384), size_t(768), size_t(1024), size_t(1031), size_t(3072)}) {
+        for (size_t count : {size_t(0), size_t(1), size_t(5)}) {
+            const size_t stride = n + 7;
+            auto q = make_vec_i8(n + 3, 5);
+            std::vector<int8_t> rows(count * stride + 1);
+            for (size_t i = 0; i < rows.size(); ++i) rows[i] = static_cast<int8_t>((i * 37 + 11) & 0xff);
+            q[3] = -128;
+            if (count > 0) rows[0] = -128;
+            std::vector<int32_t> out(count + 1, 12345);
+            dot_rows_i8(q.data(), 3, rows.data(), stride, count, n, out.data());
+            for (size_t r = 0; r < count; ++r) {
+                int64_t want = 0;
+                for (size_t i = 0; i < n; ++i) want += int64_t(q[3 + i]) * rows[r * stride + i];
+                EXPECT_EQ(out[r], want) << "n=" << n << " row=" << r;
+            }
+            EXPECT_EQ(out[count], 12345);
+        }
+    }
+}

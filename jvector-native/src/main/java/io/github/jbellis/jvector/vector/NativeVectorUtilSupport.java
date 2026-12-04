@@ -250,6 +250,48 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
     }
 
     @Override
+    public int int8DotProduct(byte[] a, int aOffset, byte[] b, int bOffset, int length) {
+        java.util.Objects.checkFromIndexSize(aOffset, length, a.length);
+        java.util.Objects.checkFromIndexSize(bOffset, length, b.length);
+        // Two heap segments keep the downcall small enough to inline, so they are not allocated. The kernel's float
+        // result is the exact int up to 2^24, and within float rounding beyond that.
+        return (int) NativeSimdOps.dot_product_i8(MemorySegment.ofArray(a), aOffset, MemorySegment.ofArray(b), bOffset, length);
+    }
+
+    /**
+     * This thread's heap segments over the arrays of its last int8 batch. The downcall takes three segments, which
+     * makes it too large for the JIT to inline, so segments made for each call would be allocated; a search or an
+     * insert passes the same query and scratch arrays for many batches, so they are reused instead.
+     */
+    private static final class Int8RowSegments {
+        byte[] query, rows;
+        int[] out;
+        MemorySegment querySegment, rowsSegment, outSegment;
+    }
+
+    private static final ThreadLocal<Int8RowSegments> INT8_ROW_SEGMENTS = ThreadLocal.withInitial(Int8RowSegments::new);
+
+    @Override
+    public void int8DotProducts(byte[] query, int queryOffset, byte[] rows, int stride, int count, int length, int[] out) {
+        VectorUtilSupport.checkInt8Rows(query, queryOffset, rows, stride, count, length, out);
+        if (count == 0) return;
+        var s = INT8_ROW_SEGMENTS.get();
+        if (s.query != query) {
+            s.query = query;
+            s.querySegment = MemorySegment.ofArray(query);
+        }
+        if (s.rows != rows) {
+            s.rows = rows;
+            s.rowsSegment = MemorySegment.ofArray(rows);
+        }
+        if (s.out != out) {
+            s.out = out;
+            s.outSegment = MemorySegment.ofArray(out);
+        }
+        NativeSimdOps.dot_rows_i8(s.querySegment, queryOffset, s.rowsSegment, stride, count, length, s.outSegment);
+    }
+
+    @Override
     public float squareDistance(ByteSequence<?> a, ByteSequence<?> b) {
         return NativeSimdOps.euclidean_i8(
                 ((MemorySegmentByteSequence) a).get(), (long) a.offset(),

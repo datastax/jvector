@@ -2311,13 +2311,9 @@ HWY_FLATTEN int64_t nvq_cosine_8bit_packed(const float   *HWY_RESTRICT vector,
 // 64 bytes per VPDPBUSD clock in a single instruction.
 // =============================================================================
 
-// Horizontal dot product of two signed int8 vectors.
-HWY_FLATTEN float dot_product_i8(const int8_t *HWY_RESTRICT a, size_t aoffset,
-                                  const int8_t *HWY_RESTRICT b, size_t boffset,
-                                  size_t length)
+// Horizontal dot product of two signed int8 vectors, as an exact int32.
+HWY_INLINE int32_t DotProductI8(const int8_t *HWY_RESTRICT a, const int8_t *HWY_RESTRICT b, size_t length)
 {
-    a += aoffset;
-    b += boffset;
     const hn::ScalableTag<int8_t>                     d8;
     const hn::RepartitionToWideX2<decltype(d8)>       d32; // int32, lanes = len(d8)/4
     const hn::Repartition<int16_t, decltype(d32)>     d16; // int16
@@ -2365,7 +2361,25 @@ HWY_FLATTEN float dot_product_i8(const int8_t *HWY_RESTRICT a, size_t aoffset,
     }
     int32_t result = hn::ReduceSum(d32, acc);
     for (; i < length; i++) result += (int32_t)a[i] * (int32_t)b[i];
-    return (float)result;
+    return result;
+}
+
+HWY_FLATTEN float dot_product_i8(const int8_t *HWY_RESTRICT a, size_t aoffset,
+                                  const int8_t *HWY_RESTRICT b, size_t boffset,
+                                  size_t length)
+{
+    return (float)DotProductI8(a + aoffset, b + boffset, length);
+}
+
+// The exact int8 dot products of a query with `count` rows `stride` bytes apart, for scoring a gathered batch of
+// int8-quantized vectors in one call.
+HWY_FLATTEN void dot_rows_i8(const int8_t *HWY_RESTRICT q, size_t qoffset, const int8_t *HWY_RESTRICT rows,
+                             size_t stride, size_t count, size_t length, int32_t *HWY_RESTRICT out)
+{
+    q += qoffset;
+    for (size_t r = 0; r < count; ++r) {
+        out[r] = DotProductI8(q, rows + r * stride, length);
+    }
 }
 
 // Sum of squared differences of two signed int8 vectors.

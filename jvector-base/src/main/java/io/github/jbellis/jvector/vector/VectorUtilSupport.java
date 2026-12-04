@@ -602,6 +602,43 @@ public interface VectorUtilSupport {
   float assembleAndSumPQ(VectorFloat<?> codebookPartialSums, int subspaceCount, ByteSequence<?> vector1Ordinals, int vector1OrdinalOffset, ByteSequence<?> node2Ordinals, int node2OrdinalOffset, int clusterCount);
 
   /**
+   * The dot product of the signed int8 values {@code a[aOffset, aOffset + length)} and
+   * {@code b[bOffset, bOffset + length)}: exact while its magnitude is at most 2^24, and within float rounding beyond
+   * (the native kernel returns a float). {@link #int8DotProducts} is always exact.
+   */
+  default int int8DotProduct(byte[] a, int aOffset, byte[] b, int bOffset, int length) {
+    java.util.Objects.checkFromIndexSize(aOffset, length, a.length);
+    java.util.Objects.checkFromIndexSize(bOffset, length, b.length);
+    int sum = 0;
+    for (int i = 0; i < length; i++) {
+      sum += a[aOffset + i] * b[bOffset + i];
+    }
+    return sum;
+  }
+
+  /**
+   * The exact dot products of the signed int8 query {@code query[queryOffset, queryOffset + length)} with
+   * {@code count} rows of {@code length} values, the first at {@code rows[0]} and each {@code stride} bytes after the
+   * last: {@code out[i]} for row {@code i}. Scores a gathered batch of int8 vectors in one call.
+   */
+  default void int8DotProducts(byte[] query, int queryOffset, byte[] rows, int stride, int count, int length, int[] out) {
+    checkInt8Rows(query, queryOffset, rows, stride, count, length, out);
+    for (int r = 0; r < count; r++) {
+      out[r] = int8DotProduct(query, queryOffset, rows, r * stride, length);
+    }
+  }
+
+  /** Checks the arguments of {@link #int8DotProducts}. */
+  static void checkInt8Rows(byte[] query, int queryOffset, byte[] rows, int stride, int count, int length, int[] out) {
+    java.util.Objects.checkFromIndexSize(queryOffset, length, query.length);
+    if (count < 0 || stride < length || count > out.length
+        || (count > 0 && (long) (count - 1) * stride + length > rows.length)) {
+      throw new IndexOutOfBoundsException("int8 rows: count " + count + ", stride " + stride + ", length " + length
+                                          + " in " + rows.length + " bytes, " + out.length + " outputs");
+    }
+  }
+
+  /**
    * Calculates the dot product of two signed int8 byte vectors.
    * The default is a scalar fallback; implementations should override it with a faster version.
    */

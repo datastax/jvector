@@ -476,6 +476,16 @@ public final class VectorUtil {
     return impl.assembleAndSumPQ(data, subspaceCount, dataOffsets1, dataOffsetsOffset1, dataOffsets2, dataOffsetsOffset2, clusterCount);
   }
 
+  /** See {@link VectorUtilSupport#int8DotProduct}. */
+  public static int int8DotProduct(byte[] a, int aOffset, byte[] b, int bOffset, int length) {
+    return impl.int8DotProduct(a, aOffset, b, bOffset, length);
+  }
+
+  /** See {@link VectorUtilSupport#int8DotProducts}. */
+  public static void int8DotProducts(byte[] query, int queryOffset, byte[] rows, int stride, int count, int length, int[] out) {
+    impl.int8DotProducts(query, queryOffset, rows, stride, count, length, out);
+  }
+
   /**
    * Returns the dot product of two signed int8 byte vectors.
    *
