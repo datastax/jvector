@@ -63,7 +63,11 @@ import java.util.function.Function;
 public final class StreamingASHIndex extends AbstractTrainedStreamingIndex<MutableASHVectors> {
     /** Settings for a streaming index; the defaults suit most data. */
     public static final class Options {
-        /** Vectors a cold index takes before it trains its model; 0 means 10 times the dimension. */
+        /**
+         * Vectors a cold index takes before it trains its model; 0 means 10 times the dimension, the training size of
+         * the ASH paper (M. Tepper and T. Willke, arXiv:2606.07870, Section 3): 10x oversampling, enough for the
+         * cross-covariance the projection is learned from to converge to its expected value.
+         */
         public int trainingCount = 0;
         /** The optimizer of the trained model. */
         public int optimizer = AsymmetricHashing.ITQ;
