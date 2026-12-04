@@ -32,6 +32,7 @@ import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
+import io.github.jbellis.jvector.quantization.AffineInt8Vectors;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.NVQuantization;
 import io.github.jbellis.jvector.util.Bits;
@@ -62,7 +63,8 @@ import static org.junit.Assert.assertTrue;
  * A streaming index's graph written at on-disk versions 4 through 7, for each live type, in every layout the version
  * supports for it, reads back as the same graph and searches as well as it did in memory. FP and the trained types
  * write inline FP or NVQ vectors from the caller's vectors at every version; PQ also writes its live codes fused (6 and
- * later), ASH its live codes fused (7); INT8 writes its vectors inline (7), and older versions reject them.
+ * later), ASH its live codes fused (7); INT8 writes its vectors inline (7), and older versions reject them. AINT8
+ * also writes its live rows beside the graph, which search the graph read back and rerank from its inline vectors.
  */
 @ThreadLeakScope(ThreadLeakScope.Scope.NONE)
 public class TestStreamingFlushRoundTrip extends RandomizedTest {
@@ -85,14 +87,16 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
             try (var fp = StreamingExactIndex.forFloats(vectors, VSF, builders);
                  var pq = StreamingPQIndex.coldStart(vectors, VSF, 8, 256, builders, pqOptions());
                  var ash = StreamingASHIndex.coldStart(vectors, VSF, AsymmetricHashing.HEADER_BITS + 24 * 4, 4,
-                         builders, ashOptions())) {
-                for (StreamingIndex<?> index : List.<StreamingIndex<?>>of(fp, pq, ash)) {
+                         builders, ashOptions());
+                 var aint8 = StreamingAffineInt8Index.coldStart(vectors, VSF, builders, aint8Options())) {
+                for (StreamingIndex<?> index : List.<StreamingIndex<?>>of(fp, pq, ash, aint8)) {
                     IntStream.range(0, SIZE).parallel().forEach(index::add);
                     index.prepareForFlush();
                     index.builder().cleanup();
                 }
                 assertTrue("PQ trained before the flush", pq.hasModel());
                 assertTrue("ASH trained before the flush", ash.hasModel());
+                assertTrue("AINT8 trained before the flush", aint8.hasModel());
 
                 for (int version : VERSIONS) {
                     String where = (hierarchy ? "hierarchy" : "flat") + " v" + version;
@@ -111,6 +115,11 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
                                 n -> new FusedASH.State(ash.graph().getView(), ash.codes()::get, n), ash, queries,
                                 truth);
                     }
+                    roundTrip("AINT8 " + where, aint8.graph(), version, Layout.INLINE, vectors, null, null, null, queries,
+                            truth);
+                    roundTrip("AINT8 " + where, aint8.graph(), version, Layout.NVQ, vectors, null, null, null, queries,
+                            truth);
+                    rowsBesideTheGraph("AINT8 " + where, aint8, version, vectors, queries, truth);
                 }
                 // The fused features read the live codes, which must be the ones the graph was built with.
                 var pqCodes = pq.codes();
@@ -251,6 +260,55 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
         }
     }
 
+    /**
+     * Writes the graph of {@code index} at {@code version} with inline vectors and its live AINT8 rows to a file of
+     * their own, loads both, and checks that a search of the graph read back, scored with the rows loaded and reranked
+     * from the inline vectors, finds what the live index finds.
+     */
+    private static void rowsBesideTheGraph(String what, StreamingAffineInt8Index index, int version,
+                                           RandomAccessVectorValues vectors, List<VectorFloat<?>> queries,
+                                           List<Set<Integer>> truth) throws Exception {
+        what += " rows beside the graph";
+        var graph = index.graph();
+        Path graphPath = Files.createTempFile("streaming-aint8-v" + version, ".graph");
+        Path rowsPath = Files.createTempFile("streaming-aint8-v" + version, ".rows");
+        try {
+            try (var writer = new OnDiskGraphIndexWriter.Builder(graph, graphPath).withVersion(version)
+                    .with(new InlineVectors(DIM)).build()) {
+                var states = new EnumMap<FeatureId, IntFunction<Feature.State>>(FeatureId.class);
+                states.put(FeatureId.INLINE_VECTORS, n -> new InlineVectors.State(vectors.getVector(n)));
+                writer.write(states);
+            }
+            try (var out = TestUtil.openBufferedWriter(rowsPath)) {
+                index.codes().write(out, version);
+            }
+            try (var graphReaders = new SimpleMappedReader.Supplier(graphPath);
+                 var rowsReaders = new SimpleMappedReader.Supplier(rowsPath);
+                 var rowsReader = rowsReaders.get();
+                 var onDisk = OnDiskGraphIndex.load(graphReaders);
+                 var view = onDisk.getView();
+                 var searcher = new GraphSearcher(onDisk)) {
+                TestUtil.assertGraphEquals(graph, onDisk);
+                var rows = AffineInt8Vectors.load(rowsReader);
+                int memoryHits = 0, diskHits = 0;
+                for (int i = 0; i < queries.size(); i++) {
+                    var q = queries.get(i);
+                    memoryHits += hits(index.search(q, TOP_K, RERANK_K, Bits.ALL), truth.get(i));
+                    var ssp = new DefaultSearchScoreProvider(rows.precomputedScoreFunctionFor(q, VSF),
+                            view.rerankerFor(q, VSF));
+                    diskHits += hits(searcher.search(ssp, TOP_K, RERANK_K, Float.NEGATIVE_INFINITY,
+                            Float.NEGATIVE_INFINITY, Bits.ALL), truth.get(i));
+                }
+                double scale = TOP_K * queries.size();
+                assertTrue(what + ": on-disk recall " + diskHits / scale + " vs in-memory " + memoryHits / scale,
+                        diskHits >= memoryHits - 0.05 * scale);
+            }
+        } finally {
+            Files.deleteIfExists(graphPath);
+            Files.deleteIfExists(rowsPath);
+        }
+    }
+
     private static int hits(SearchResult result, Set<Integer> truth) {
         int hits = 0;
         for (var ns : result.getNodes()) if (truth.contains(ns.node)) hits++;
@@ -259,6 +317,12 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
 
     private static StreamingPQIndex.Options pqOptions() {
         var options = new StreamingPQIndex.Options();
+        options.trainingCount = 1000;
+        return options;
+    }
+
+    private static StreamingAffineInt8Index.Options aint8Options() {
+        var options = new StreamingAffineInt8Index.Options();
         options.trainingCount = 1000;
         return options;
     }
