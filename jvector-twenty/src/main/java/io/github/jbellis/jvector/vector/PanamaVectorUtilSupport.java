@@ -3581,6 +3581,161 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // int8 dot products for scalar-quantized vectors
+    // -----------------------------------------------------------------------
+    // Each int8 is converted to a float and multiplied with an FMA, two instructions per lane, where widening to
+    // ints needs a slow 32-bit multiply. A lane's products are integers of magnitude at most 2^14, so while a lane
+    // sums at most 2^10 of them (length <= 1024 * lanes) every partial sum is an integer below 2^24 and exact in a
+    // float; the lanes are converted to ints before they are added together, so the result is the exact int. Longer
+    // rows take the scalar path. Rows are scored four at a time, so each query block is converted once for four rows.
+
+    private static final Class<?> INT8_FLOATS_512 = FloatVector.SPECIES_512.vectorType();
+    private static final Class<?> INT8_FLOATS_256 = FloatVector.SPECIES_256.vectorType();
+
+    @Override
+    public int int8DotProduct(byte[] a, int aOffset, byte[] b, int bOffset, int length) {
+        Objects.checkFromIndexSize(aOffset, length, a.length);
+        Objects.checkFromIndexSize(bOffset, length, b.length);
+        if (PREFERRED_BIT_SIZE == 512 && length <= 16 * 1024) return int8Dot512(a, aOffset, b, bOffset, length);
+        if (PREFERRED_BIT_SIZE == 256 && length <= 8 * 1024) return int8Dot256(a, aOffset, b, bOffset, length);
+        return VectorUtilSupport.super.int8DotProduct(a, aOffset, b, bOffset, length);
+    }
+
+    @Override
+    public void int8DotProducts(byte[] query, int queryOffset, byte[] rows, int stride, int count, int length, int[] out) {
+        VectorUtilSupport.checkInt8Rows(query, queryOffset, rows, stride, count, length, out);
+        if (PREFERRED_BIT_SIZE == 512 && length <= 16 * 1024) int8DotRows512(query, queryOffset, rows, stride, count, length, out);
+        else if (PREFERRED_BIT_SIZE == 256 && length <= 8 * 1024) int8DotRows256(query, queryOffset, rows, stride, count, length, out);
+        else VectorUtilSupport.super.int8DotProducts(query, queryOffset, rows, stride, count, length, out);
+    }
+
+    private static int int8Dot512(byte[] a, int aOffset, byte[] b, int bOffset, int length) {
+        int limit = ByteVector.SPECIES_128.loopBound(length);
+        var s0 = (FloatVector) INT8_FLOATS_512.cast(FloatVector.zero(FloatVector.SPECIES_512));
+        var s1 = s0;
+        int i = 0;
+        for (; i + 32 <= limit; i += 32) {
+            var a0 = (FloatVector) INT8_FLOATS_512.cast(ByteVector.fromArray(ByteVector.SPECIES_128, a, aOffset + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_512, 0));
+            var b0 = (FloatVector) INT8_FLOATS_512.cast(ByteVector.fromArray(ByteVector.SPECIES_128, b, bOffset + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_512, 0));
+            var a1 = (FloatVector) INT8_FLOATS_512.cast(ByteVector.fromArray(ByteVector.SPECIES_128, a, aOffset + i + 16).convertShape(VectorOperators.B2F, FloatVector.SPECIES_512, 0));
+            var b1 = (FloatVector) INT8_FLOATS_512.cast(ByteVector.fromArray(ByteVector.SPECIES_128, b, bOffset + i + 16).convertShape(VectorOperators.B2F, FloatVector.SPECIES_512, 0));
+            s0 = (FloatVector) INT8_FLOATS_512.cast(a0.lanewise(VectorOperators.FMA, b0, s0));
+            s1 = (FloatVector) INT8_FLOATS_512.cast(a1.lanewise(VectorOperators.FMA, b1, s1));
+        }
+        if (i < limit) {
+            var a0 = (FloatVector) INT8_FLOATS_512.cast(ByteVector.fromArray(ByteVector.SPECIES_128, a, aOffset + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_512, 0));
+            var b0 = (FloatVector) INT8_FLOATS_512.cast(ByteVector.fromArray(ByteVector.SPECIES_128, b, bOffset + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_512, 0));
+            s0 = (FloatVector) INT8_FLOATS_512.cast(a0.lanewise(VectorOperators.FMA, b0, s0));
+            i += 16;
+        }
+        int sum = ((IntVector) s0.convertShape(VectorOperators.F2I, IntVector.SPECIES_512, 0)).reduceLanes(VectorOperators.ADD)
+                + ((IntVector) s1.convertShape(VectorOperators.F2I, IntVector.SPECIES_512, 0)).reduceLanes(VectorOperators.ADD);
+        for (; i < length; i++) sum += a[aOffset + i] * b[bOffset + i];
+        return sum;
+    }
+
+    private static int int8Dot256(byte[] a, int aOffset, byte[] b, int bOffset, int length) {
+        int limit = ByteVector.SPECIES_64.loopBound(length);
+        var s0 = (FloatVector) INT8_FLOATS_256.cast(FloatVector.zero(FloatVector.SPECIES_256));
+        var s1 = s0;
+        int i = 0;
+        for (; i + 16 <= limit; i += 16) {
+            var a0 = (FloatVector) INT8_FLOATS_256.cast(ByteVector.fromArray(ByteVector.SPECIES_64, a, aOffset + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_256, 0));
+            var b0 = (FloatVector) INT8_FLOATS_256.cast(ByteVector.fromArray(ByteVector.SPECIES_64, b, bOffset + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_256, 0));
+            var a1 = (FloatVector) INT8_FLOATS_256.cast(ByteVector.fromArray(ByteVector.SPECIES_64, a, aOffset + i + 8).convertShape(VectorOperators.B2F, FloatVector.SPECIES_256, 0));
+            var b1 = (FloatVector) INT8_FLOATS_256.cast(ByteVector.fromArray(ByteVector.SPECIES_64, b, bOffset + i + 8).convertShape(VectorOperators.B2F, FloatVector.SPECIES_256, 0));
+            s0 = (FloatVector) INT8_FLOATS_256.cast(a0.lanewise(VectorOperators.FMA, b0, s0));
+            s1 = (FloatVector) INT8_FLOATS_256.cast(a1.lanewise(VectorOperators.FMA, b1, s1));
+        }
+        if (i < limit) {
+            var a0 = (FloatVector) INT8_FLOATS_256.cast(ByteVector.fromArray(ByteVector.SPECIES_64, a, aOffset + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_256, 0));
+            var b0 = (FloatVector) INT8_FLOATS_256.cast(ByteVector.fromArray(ByteVector.SPECIES_64, b, bOffset + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_256, 0));
+            s0 = (FloatVector) INT8_FLOATS_256.cast(a0.lanewise(VectorOperators.FMA, b0, s0));
+            i += 8;
+        }
+        int sum = ((IntVector) s0.convertShape(VectorOperators.F2I, IntVector.SPECIES_256, 0)).reduceLanes(VectorOperators.ADD)
+                + ((IntVector) s1.convertShape(VectorOperators.F2I, IntVector.SPECIES_256, 0)).reduceLanes(VectorOperators.ADD);
+        for (; i < length; i++) sum += a[aOffset + i] * b[bOffset + i];
+        return sum;
+    }
+
+    private static void int8DotRows512(byte[] q, int qOffset, byte[] rows, int stride, int count, int length, int[] out) {
+        int limit = ByteVector.SPECIES_128.loopBound(length);
+        int r = 0;
+        for (; r + 4 <= count; r += 4) {
+            int b0 = r * stride, b1 = b0 + stride, b2 = b1 + stride, b3 = b2 + stride;
+            var s0 = (FloatVector) INT8_FLOATS_512.cast(FloatVector.zero(FloatVector.SPECIES_512));
+            var s1 = s0;
+            var s2 = s0;
+            var s3 = s0;
+            int i = 0;
+            for (; i < limit; i += 16) {
+                var a = (FloatVector) INT8_FLOATS_512.cast(ByteVector.fromArray(ByteVector.SPECIES_128, q, qOffset + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_512, 0));
+                s0 = (FloatVector) INT8_FLOATS_512.cast(a.lanewise(VectorOperators.FMA, (FloatVector) INT8_FLOATS_512.cast(ByteVector.fromArray(ByteVector.SPECIES_128, rows, b0 + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_512, 0)), s0));
+                s1 = (FloatVector) INT8_FLOATS_512.cast(a.lanewise(VectorOperators.FMA, (FloatVector) INT8_FLOATS_512.cast(ByteVector.fromArray(ByteVector.SPECIES_128, rows, b1 + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_512, 0)), s1));
+                s2 = (FloatVector) INT8_FLOATS_512.cast(a.lanewise(VectorOperators.FMA, (FloatVector) INT8_FLOATS_512.cast(ByteVector.fromArray(ByteVector.SPECIES_128, rows, b2 + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_512, 0)), s2));
+                s3 = (FloatVector) INT8_FLOATS_512.cast(a.lanewise(VectorOperators.FMA, (FloatVector) INT8_FLOATS_512.cast(ByteVector.fromArray(ByteVector.SPECIES_128, rows, b3 + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_512, 0)), s3));
+            }
+            int t0 = ((IntVector) s0.convertShape(VectorOperators.F2I, IntVector.SPECIES_512, 0)).reduceLanes(VectorOperators.ADD);
+            int t1 = ((IntVector) s1.convertShape(VectorOperators.F2I, IntVector.SPECIES_512, 0)).reduceLanes(VectorOperators.ADD);
+            int t2 = ((IntVector) s2.convertShape(VectorOperators.F2I, IntVector.SPECIES_512, 0)).reduceLanes(VectorOperators.ADD);
+            int t3 = ((IntVector) s3.convertShape(VectorOperators.F2I, IntVector.SPECIES_512, 0)).reduceLanes(VectorOperators.ADD);
+            for (; i < length; i++) {
+                int qi = q[qOffset + i];
+                t0 += qi * rows[b0 + i];
+                t1 += qi * rows[b1 + i];
+                t2 += qi * rows[b2 + i];
+                t3 += qi * rows[b3 + i];
+            }
+            out[r] = t0;
+            out[r + 1] = t1;
+            out[r + 2] = t2;
+            out[r + 3] = t3;
+        }
+        for (; r < count; r++) {
+            out[r] = int8Dot512(q, qOffset, rows, r * stride, length);
+        }
+    }
+
+    private static void int8DotRows256(byte[] q, int qOffset, byte[] rows, int stride, int count, int length, int[] out) {
+        int limit = ByteVector.SPECIES_64.loopBound(length);
+        int r = 0;
+        for (; r + 4 <= count; r += 4) {
+            int b0 = r * stride, b1 = b0 + stride, b2 = b1 + stride, b3 = b2 + stride;
+            var s0 = (FloatVector) INT8_FLOATS_256.cast(FloatVector.zero(FloatVector.SPECIES_256));
+            var s1 = s0;
+            var s2 = s0;
+            var s3 = s0;
+            int i = 0;
+            for (; i < limit; i += 8) {
+                var a = (FloatVector) INT8_FLOATS_256.cast(ByteVector.fromArray(ByteVector.SPECIES_64, q, qOffset + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_256, 0));
+                s0 = (FloatVector) INT8_FLOATS_256.cast(a.lanewise(VectorOperators.FMA, (FloatVector) INT8_FLOATS_256.cast(ByteVector.fromArray(ByteVector.SPECIES_64, rows, b0 + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_256, 0)), s0));
+                s1 = (FloatVector) INT8_FLOATS_256.cast(a.lanewise(VectorOperators.FMA, (FloatVector) INT8_FLOATS_256.cast(ByteVector.fromArray(ByteVector.SPECIES_64, rows, b1 + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_256, 0)), s1));
+                s2 = (FloatVector) INT8_FLOATS_256.cast(a.lanewise(VectorOperators.FMA, (FloatVector) INT8_FLOATS_256.cast(ByteVector.fromArray(ByteVector.SPECIES_64, rows, b2 + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_256, 0)), s2));
+                s3 = (FloatVector) INT8_FLOATS_256.cast(a.lanewise(VectorOperators.FMA, (FloatVector) INT8_FLOATS_256.cast(ByteVector.fromArray(ByteVector.SPECIES_64, rows, b3 + i).convertShape(VectorOperators.B2F, FloatVector.SPECIES_256, 0)), s3));
+            }
+            int t0 = ((IntVector) s0.convertShape(VectorOperators.F2I, IntVector.SPECIES_256, 0)).reduceLanes(VectorOperators.ADD);
+            int t1 = ((IntVector) s1.convertShape(VectorOperators.F2I, IntVector.SPECIES_256, 0)).reduceLanes(VectorOperators.ADD);
+            int t2 = ((IntVector) s2.convertShape(VectorOperators.F2I, IntVector.SPECIES_256, 0)).reduceLanes(VectorOperators.ADD);
+            int t3 = ((IntVector) s3.convertShape(VectorOperators.F2I, IntVector.SPECIES_256, 0)).reduceLanes(VectorOperators.ADD);
+            for (; i < length; i++) {
+                int qi = q[qOffset + i];
+                t0 += qi * rows[b0 + i];
+                t1 += qi * rows[b1 + i];
+                t2 += qi * rows[b2 + i];
+                t3 += qi * rows[b3 + i];
+            }
+            out[r] = t0;
+            out[r + 1] = t1;
+            out[r + 2] = t2;
+            out[r + 3] = t3;
+        }
+        for (; r < count; r++) {
+            out[r] = int8Dot256(q, qOffset, rows, r * stride, length);
+        }
+    }
+
     @Override
     public int hammingDistance(long[] a, long[] b) {
         var sum = LongVector.zero(LongVector.SPECIES_PREFERRED);
