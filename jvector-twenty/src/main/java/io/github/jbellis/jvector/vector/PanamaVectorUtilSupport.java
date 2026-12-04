@@ -3920,26 +3920,27 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(vector.length());
 
         FloatVector squaredSumVec = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        float scale = constant / delta;
-        float invScale = delta / constant;
+        // The per-call constants as vectors, built once and cast where used (see NVQ_EXPONENT_MASK). The casts keep
+        // this body above C2's 325-bytecode inline limit, so it compiles on its own: inlined deep in a caller, a smaller
+        // version lost its vector types and put vectors on the heap.
+        var vMinValue = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, minValue);
+        var vScale = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, constant / delta);
+        var vInvScale = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, delta / constant);
 
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            // The constants are broadcast here, through the species, so each comes straight from an intrinsic in every
-            // compile (C2 hoists them); only the accumulator, carried across iterations, has its class cast. This keeps
-            // the method under C2's 325-bytecode inline limit, as before: check its size when editing it.
-            var arr = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i);
-            var vMinValue = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, minValue);
-            var recArr = arr.lanewise(VectorOperators.SUB, vMinValue)
-                    .lanewise(VectorOperators.MUL, FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, scale))
-                    .lanewise(VectorOperators.ADD, const05f)
+            var arr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i));
+            var recArr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(arr.lanewise(VectorOperators.SUB, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vMinValue))
+                    .lanewise(VectorOperators.MUL, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vScale)));
+            recArr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(recArr.lanewise(VectorOperators.ADD, const05f)
                     .convertShape(VectorOperators.F2I, IntVector.SPECIES_PREFERRED, 0)
                     .reinterpretAsInts()
                     .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0)
-                    .reinterpretAsFloats()
-                    .lanewise(VectorOperators.FMA, FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, invScale), vMinValue);
+                    .reinterpretAsFloats());
+            recArr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(recArr.lanewise(VectorOperators.FMA,
+                    (FloatVector) PREFERRED_FLOAT_CLASS.cast(vInvScale), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vMinValue)));
 
-            var diff = arr.lanewise(VectorOperators.SUB, recArr);
-            squaredSumVec = diff.lanewise(VectorOperators.FMA, diff, (FloatVector) PREFERRED_FLOAT_CLASS.cast(squaredSumVec));
+            var diff = (FloatVector) PREFERRED_FLOAT_CLASS.cast(arr.lanewise(VectorOperators.SUB, recArr));
+            squaredSumVec = (FloatVector) PREFERRED_FLOAT_CLASS.cast(diff.lanewise(VectorOperators.FMA, diff, (FloatVector) PREFERRED_FLOAT_CLASS.cast(squaredSumVec)));
         }
 
         float squaredSum = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(squaredSumVec)).reduceLanes(VectorOperators.ADD);
