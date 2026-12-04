@@ -28,6 +28,7 @@ import io.github.jbellis.jvector.graph.disk.feature.FeatureSource;
 import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.disk.feature.FusedFeature;
+import io.github.jbellis.jvector.graph.disk.feature.InlineAffineInt8Vectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
@@ -958,6 +959,9 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
                 };
             } else if (features.containsKey(FeatureId.NVQ_VECTORS)) {
                 return ((NVQ) features.get(FeatureId.NVQ_VECTORS)).rerankerFor(queryVector, vsf, this);
+            } else if (features.containsKey(FeatureId.INLINE_AINT8_VECTORS)) {
+                return ((InlineAffineInt8Vectors) features.get(FeatureId.INLINE_AINT8_VECTORS))
+                        .rerankerFor(queryVector, vsf, this);
             } else if (features.containsKey(FeatureId.INLINE_BYTE_VECTORS)) {
                 // A float query cannot score int8 vectors; they are reranked by an int8 query.
                 throw new UnsupportedOperationException("This graph stores int8 vectors; rerank with byteVectorRerankerFor");

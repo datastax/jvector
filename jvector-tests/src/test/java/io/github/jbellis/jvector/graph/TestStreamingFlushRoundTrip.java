@@ -27,11 +27,13 @@ import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
+import io.github.jbellis.jvector.graph.disk.feature.InlineAffineInt8Vectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
+import io.github.jbellis.jvector.quantization.AffineInt8Quantization;
 import io.github.jbellis.jvector.quantization.AffineInt8Vectors;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.NVQuantization;
@@ -64,7 +66,8 @@ import static org.junit.Assert.assertTrue;
  * supports for it, reads back as the same graph and searches as well as it did in memory. FP and the trained types
  * write inline FP or NVQ vectors from the caller's vectors at every version; PQ also writes its live codes fused (6 and
  * later), ASH its live codes fused (7); INT8 writes its vectors inline (7), and older versions reject them. AINT8
- * also writes its live rows beside the graph, which search the graph read back and rerank from its inline vectors.
+ * also writes its live rows beside the graph, which search the graph read back and rerank from its inline vectors;
+ * and inline AINT8 rows (7) rerank fused PQ and ASH codes, while older versions reject them.
  */
 @ThreadLeakScope(ThreadLeakScope.Scope.NONE)
 public class TestStreamingFlushRoundTrip extends RandomizedTest {
@@ -72,7 +75,7 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
     private static final int[] VERSIONS = {4, 5, 6, 7};
     private static final VectorSimilarityFunction VSF = VectorSimilarityFunction.DOT_PRODUCT;
 
-    private enum Layout { INLINE, NVQ, FUSED_PQ, FUSED_ASH }
+    private enum Layout { INLINE, NVQ, AINT8, FUSED_PQ, FUSED_ASH }
 
     @Test
     public void floatAndTrainedIndexesRoundTripAtEveryVersion() throws Exception {
@@ -114,11 +117,28 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
                                 new FusedASH(ash.graph().maxDegree(), ash.model()),
                                 n -> new FusedASH.State(ash.graph().getView(), ash.codes()::get, n), ash, queries,
                                 truth);
+                        roundTrip("PQ " + where, pq.graph(), version, Layout.AINT8, vectors,
+                                new FusedPQ(pq.graph().maxDegree(), pq.model()),
+                                n -> new FusedPQ.State(pq.graph().getView(), pq.codes(), n), pq, queries, truth);
+                        roundTrip("ASH " + where, ash.graph(), version, Layout.AINT8, vectors,
+                                new FusedASH(ash.graph().maxDegree(), ash.model()),
+                                n -> new FusedASH.State(ash.graph().getView(), ash.codes()::get, n), ash, queries,
+                                truth);
+                    } else {
+                        Path path = Files.createTempFile("streaming-aint8-rows-v" + version, ".graph");
+                        // the test owns the output, so it is closed when the writer is rejected
+                        try (var out = new BufferedRandomAccessWriter(path)) {
+                            var rejected = new OnDiskGraphIndexWriter.Builder(ash.graph(), out).withVersion(version)
+                                    .with(new InlineAffineInt8Vectors(aint8.codes().getCompressor()));
+                            assertThrows("AINT8 rows at v" + version, IllegalArgumentException.class, rejected::build);
+                        } finally {
+                            Files.deleteIfExists(path);
+                        }
                     }
-                    roundTrip("AINT8 " + where, aint8.graph(), version, Layout.INLINE, vectors, null, null, null, queries,
-                            truth);
-                    roundTrip("AINT8 " + where, aint8.graph(), version, Layout.NVQ, vectors, null, null, null, queries,
-                            truth);
+                    roundTrip("AINT8 " + where, aint8.graph(), version, Layout.INLINE, vectors, null, null, null,
+                            queries, truth);
+                    roundTrip("AINT8 " + where, aint8.graph(), version, Layout.NVQ, vectors, null, null, null,
+                            queries, truth);
                     rowsBesideTheGraph("AINT8 " + where, aint8, version, vectors, queries, truth);
                 }
                 // The fused features read the live codes, which must be the ones the graph was built with.
@@ -219,6 +239,12 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
                 var nvq = NVQuantization.compute(vectors, 2);
                 builder.with(new NVQ(nvq));
                 states.put(FeatureId.NVQ_VECTORS, n -> new NVQ.State(nvq.encode(vectors.getVector(n))));
+            } else if (layout == Layout.AINT8) {
+                var aint8 = new AffineInt8Quantization(DIM, VSF, AffineInt8Quantization.meanOf(vectors,
+                        IntStream.range(0, vectors.size()).toArray(), VSF));
+                builder.with(new InlineAffineInt8Vectors(aint8));
+                states.put(FeatureId.INLINE_AINT8_VECTORS,
+                        n -> new InlineAffineInt8Vectors.State(aint8.encode(vectors.getVector(n))));
             } else {
                 builder.with(new InlineVectors(DIM));
                 states.put(FeatureId.INLINE_VECTORS, n -> new InlineVectors.State(vectors.getVector(n)));
