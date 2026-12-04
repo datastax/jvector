@@ -20,7 +20,12 @@ import com.carrotsearch.randomizedtesting.RandomizedTest;
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakScope;
 import io.github.jbellis.jvector.TestUtil;
 import io.github.jbellis.jvector.disk.SimpleMappedReader;
+import io.github.jbellis.jvector.graph.GraphIndexBuilder;
+import io.github.jbellis.jvector.graph.GraphSearcher;
 import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
+import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
+import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
+import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
@@ -30,8 +35,11 @@ import org.junit.Test;
 
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ForkJoinPool;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -65,6 +73,42 @@ public class TestAffineInt8Vectors extends RandomizedTest {
 
     private static AffineInt8Vectors encodeAll(List<VectorFloat<?>> data, int dimension, VectorSimilarityFunction vsf) {
         return quantization(data, dimension, vsf).encodeAll(new ListRandomAccessVectorValues(data, dimension), ForkJoinPool.commonPool());
+    }
+
+    /**
+     * A bulk build: every vector encoded at once, a graph built with AINT8 scores, searched with them and reranked
+     * exactly, finds the exact nearest neighbors, for every similarity and with and without hierarchy.
+     */
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testBulkBuildFindsTheNearestNeighbors() throws Exception {
+        int dimension = 48, k = 10;
+        var data = vectors(2000, dimension, 2);
+        var queries = vectors(30, dimension, 2);
+        var ravv = new ListRandomAccessVectorValues(data, dimension);
+        for (var vsf : VectorSimilarityFunction.values()) {
+            var codes = encodeAll(data, dimension, vsf);
+            for (boolean hierarchy : new boolean[]{false, true}) {
+                var scores = BuildScoreProvider.aint8BuildScoreProvider(codes);
+                int hits = 0;
+                try (var builder = new GraphIndexBuilder(scores, dimension, 16, 64, 1.2f, 1.2f, hierarchy, false);
+                     var searcher = new GraphSearcher(builder.build(ravv))) {
+                    for (var q : queries) {
+                        Set<Integer> exact = IntStream.range(0, data.size()).boxed()
+                                .sorted(Comparator.comparingDouble(i -> -vsf.compare(q, data.get(i))))
+                                .limit(k).collect(Collectors.toSet());
+                        var provider = new DefaultSearchScoreProvider(codes.precomputedScoreFunctionFor(q, vsf),
+                                ravv.rerankerFor(q, vsf));
+                        for (var ns : searcher.search(provider, k, 4 * k, Float.NEGATIVE_INFINITY,
+                                Float.NEGATIVE_INFINITY, Bits.ALL).getNodes()) {
+                            if (exact.contains(ns.node)) hits++;
+                        }
+                    }
+                }
+                double recall = hits / (double) (k * queries.size());
+                assertTrue(vsf + (hierarchy ? " hierarchy" : " flat") + " recall@10 " + recall, recall >= 0.9);
+            }
+        }
     }
 
     /** Approximate scores are close to exact ones, for every similarity, with or without a shared offset. */
