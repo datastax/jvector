@@ -50,8 +50,6 @@ public class FusedPQ extends AbstractFeature implements FusedFeature {
     private static final VectorTypeSupport vectorTypeSupport = VectorizationProvider.getInstance().getVectorTypeSupport();
     private final ProductQuantization pq;
     private final int maxDegree;
-    private final ThreadLocal<VectorFloat<?>> reusableResults;
-    private final ExplicitThreadLocal<ByteSequence<?>> reusableNeighborCodes;
     private final ExplicitThreadLocal<ByteSequence<?>> pqCodeScratch;
 
     public FusedPQ(int maxDegree, ProductQuantization pq) {
@@ -60,8 +58,6 @@ public class FusedPQ extends AbstractFeature implements FusedFeature {
         }
         this.maxDegree = maxDegree;
         this.pq = pq;
-        this.reusableResults = ThreadLocal.withInitial(() -> vectorTypeSupport.createFloatVector(maxDegree));
-        this.reusableNeighborCodes = ExplicitThreadLocal.withInitial(() -> vectorTypeSupport.createByteSequence(pq.compressedVectorSize() * maxDegree));
         this.pqCodeScratch = ExplicitThreadLocal.withInitial(() -> vectorTypeSupport.createByteSequence(pq.compressedVectorSize()));
     }
 
@@ -133,7 +129,8 @@ public class FusedPQ extends AbstractFeature implements FusedFeature {
     public ScoreFunction.ApproximateScoreFunction approximateScoreFunctionFor(VectorFloat<?> queryVector, VectorSimilarityFunction vsf, OnDiskGraphIndex.View view, ScoreFunction.ExactScoreFunction esf) {
         var neighbors = new PackedNeighbors(view);
         var hierarchyCachedFeatures = view.getInlineSourceFeatures();
-        return FusedPQDecoder.newDecoder(neighbors, pq, hierarchyCachedFeatures, queryVector, reusableNeighborCodes.get(), reusableResults.get(), vsf, esf);
+        // The decoder borrows its neighbor codes with its query table for this search; it reads no results buffer.
+        return FusedPQDecoder.newDecoder(neighbors, pq, hierarchyCachedFeatures, queryVector, null, null, vsf, esf);
     }
 
     /** For compaction use. See {@link FusedFeature#createCompactionStrategy}. */
