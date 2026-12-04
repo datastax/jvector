@@ -32,6 +32,7 @@ import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.disk.feature.PageAlignment;
+import io.github.jbellis.jvector.graph.disk.feature.SeparatedByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedFeature;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.Accountable;
@@ -725,10 +726,10 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
 
         /**
          * Returns the signed int8 vector stored for {@code node} via the
-         * {@link FeatureId#INLINE_BYTE_VECTORS} feature.
+         * {@link FeatureId#INLINE_BYTE_VECTORS} or {@link FeatureId#SEPARATED_BYTE_VECTORS} feature.
          *
          * @throws UnsupportedOperationException if the graph was not written with
-         *         {@link InlineByteVectors}
+         *         {@link InlineByteVectors} or {@link SeparatedByteVectors}
          */
         public ByteSequence<?> getByteVector(int node) {
             ByteSequence<?> vec = vectorTypeSupport.createByteSequence(dimension);
@@ -742,14 +743,18 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
          * to avoid allocating a new vector per read.
          *
          * @throws UnsupportedOperationException if the graph was not written with
-         *         {@link InlineByteVectors}
+         *         {@link InlineByteVectors} or {@link SeparatedByteVectors}
          */
         public void getByteVectorInto(int node, ByteSequence<?> destination) {
-            if (!features.containsKey(FeatureId.INLINE_BYTE_VECTORS)) {
-                throw new UnsupportedOperationException("No inline byte vectors in this graph");
+            var feature = features.get(FeatureId.INLINE_BYTE_VECTORS);
+            if (feature == null) {
+                feature = features.get(FeatureId.SEPARATED_BYTE_VECTORS);
+            }
+            if (feature == null) {
+                throw new UnsupportedOperationException("No byte vectors in this graph");
             }
             try {
-                long diskOffset = offsetFor(node, FeatureId.INLINE_BYTE_VECTORS);
+                long diskOffset = offsetFor(node, feature.id());
                 reader.seek(diskOffset);
                 vectorTypeSupport.readByteSequence(reader, destination);
             } catch (IOException e) {
@@ -953,6 +958,9 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
                 };
             } else if (features.containsKey(FeatureId.NVQ_VECTORS)) {
                 return ((NVQ) features.get(FeatureId.NVQ_VECTORS)).rerankerFor(queryVector, vsf, this);
+            } else if (features.containsKey(FeatureId.INLINE_BYTE_VECTORS)) {
+                // A float query cannot score int8 vectors; they are reranked by an int8 query.
+                throw new UnsupportedOperationException("This graph stores int8 vectors; rerank with byteVectorRerankerFor");
             } else {
                 throw new UnsupportedOperationException("No reranker available for this graph");
             }

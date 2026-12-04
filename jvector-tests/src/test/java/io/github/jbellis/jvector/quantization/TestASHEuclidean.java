@@ -404,7 +404,7 @@ public class TestASHEuclidean {
         VectorFloat<?>[] data = siftLike(3000, 61);
         VectorFloat<?>[] queries = siftLike(20, 62);
         var options = new StreamingASHIndex.Options();
-        options.coldStartSize = 256;
+        options.trainingCount = 256;
         var index = StreamingASHIndex.coldStart(new ListRandomAccessVectorValues(Arrays.asList(data), DIM), L2,
                 encodedBits(32, 4), 4, scores -> new GraphIndexBuilder(scores, DIM, 16, 64, 1.2f, 1.2f, false, false),
                 options);
@@ -417,8 +417,7 @@ public class TestASHEuclidean {
             for (var ns : index.search(q, 10, 50, Bits.ALL).getNodes()) if (expected.contains(ns.node)) hits++;
         }
         double recall = hits / (10.0 * queries.length);
-        // Without an executor the index keeps its first, random-projection model; compare with that model's codes
-        // built into a graph in one pass.
+        // Compare with the index's trained model's codes built into a graph in one pass.
         var model = index.model();
         assertEquals(L2, model.similarityFunction());
         var values = MockVectorValues.fromValues(data);

@@ -23,7 +23,11 @@ import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.lang.management.ManagementFactory;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -72,6 +76,14 @@ public final class PanamaAllocationProbe {
         names.add("exact4-dot-768");
         names.add("exact4-euclidean-768");
         names.add("exact4-cosine-768");
+        for (String f : new String[]{"dot", "euclidean", "cosine"}) {
+            for (String order : new String[]{"le", "be"}) {
+                for (int dim : new int[]{100, 768}) {
+                    names.add("inplace-" + f + "-" + order + "-" + dim);
+                    names.add("inplace4-" + f + "-" + order + "-" + dim);
+                }
+            }
+        }
         names.add("nvq-dot-768");
         names.add("nvq-euclidean-768");
         names.add("nvq-cosine-768");
@@ -230,6 +242,8 @@ public final class PanamaAllocationProbe {
             case "pqpair": return pqPairCase(parts[1], n, random);
             case "exact": return exactCase(parts[1], n, random);
             case "exact4": return exact4Case(parts[1], n, random);
+            case "inplace": return inPlaceCase(parts[1], parts[2], false, n, random);
+            case "inplace4": return inPlaceCase(parts[1], parts[2], true, n, random);
             case "nvq": return nvqCase(parts[1], n, random);
             case "ash": return ashCase(parts[1], n, random);
             case "int8": return int8Case(parts[1], n, random);
@@ -313,6 +327,28 @@ public final class PanamaAllocationProbe {
             case "euclidean": op = i -> { IMPL.squareDistance(q, targets, 8, results); return results[i & 7]; }; break;
             default: op = i -> { IMPL.cosine(q, targets, 8, results); return results[i & 7]; }; break;
         }
+        return new Case(op, 8);
+    }
+
+    /**
+     * Vectors stored off-heap, one byte past an aligned address, scored in place one at a time (as a reranker does) or
+     * eight per bulk call (as batch scoring does).
+     */
+    private static Case inPlaceCase(String function, String order, boolean bulk, int dim, Random random) {
+        ByteOrder byteOrder = order.equals("be") ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN;
+        var layout = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(byteOrder);
+        var q = randomVector(random, dim);
+        int count = 16;
+        MemorySegment stored = Arena.global().allocate(4L * dim * count + 1, 8);
+        for (long i = 0; i < (long) dim * count; i++) stored.set(layout, 1 + 4 * i, (float) random.nextGaussian());
+        long base = stored.address() + 1;
+        long[] targets = new long[8];
+        for (int j = 0; j < targets.length; j++) targets[j] = base + 4L * dim * ((j * 5) % count);
+        float[] results = new float[8];
+        VectorSimilarityFunction vsf = function.equals("dot") ? VectorSimilarityFunction.DOT_PRODUCT
+                : function.equals("euclidean") ? VectorSimilarityFunction.EUCLIDEAN : VectorSimilarityFunction.COSINE;
+        Op op = bulk ? i -> { vsf.compare(q, targets, byteOrder, 8, results); return results[i & 7]; }
+                : i -> vsf.compare(q, base + 4L * dim * (i & 15), byteOrder);
         return new Case(op, 8);
     }
 
