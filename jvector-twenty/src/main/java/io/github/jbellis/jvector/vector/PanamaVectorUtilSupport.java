@@ -1180,6 +1180,17 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     static final ThreadLocal<int[]> scratchInt512 = ThreadLocal.withInitial(() -> new int[IntVector.SPECIES_512.length()]);
     static final ThreadLocal<int[]> scratchInt256 = ThreadLocal.withInitial(() -> new int[IntVector.SPECIES_256.length()]);
 
+    // Exact classes for the PQ gather kernels (assembleAndSum, pqDecodedCosineSimilarity): every vector held in a local
+    // or carried across iterations is cast to its class, so a compile that cannot see where it came from (one entered
+    // mid-loop, for example) still knows its shape. The lane numbers are loaded as a vector because addIndex, like the
+    // other scalar forms, goes through a method every vector shape shares, which some JVMs compile into its allocating
+    // fallback once other shapes have used it.
+    private static final Class<?> FLOAT_512_CLASS = FloatVector.SPECIES_512.vectorType();
+    private static final Class<?> FLOAT_256_CLASS = FloatVector.SPECIES_256.vectorType();
+    private static final Class<?> INT_512_CLASS = IntVector.SPECIES_512.vectorType();
+    private static final Class<?> INT_256_CLASS = IntVector.SPECIES_256.vectorType();
+    private static final int[] GATHER_LANE_NUMBERS = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+
     /** The backing array of an array-backed vector (heap or the native provider's heap-backed segments). */
     private static float[] arr(VectorFloat<?> v) {
         return ((FloatArray) v).array();
@@ -2376,21 +2387,23 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             FloatVector sum = FloatVector.zero(FloatVector.SPECIES_512);
             int i = 0;
             int limit = ByteVector.SPECIES_128.loopBound(baseOffsetsLength);
-            var scale = IntVector.zero(IntVector.SPECIES_512).addIndex(dataBase);
+            var scale = (IntVector) INT_512_CLASS.cast(IntVector.fromArray(IntVector.SPECIES_512, GATHER_LANE_NUMBERS, 0)
+                    .lanewise(VectorOperators.MUL, IntVector.broadcast(IntVector.SPECIES_512, dataBase)));
 
             for (; i < limit; i += ByteVector.SPECIES_128.length()) {
                 ByteVector.fromArray(ByteVector.SPECIES_128, (byte[]) baseOffsets.get(), i + baseOffsets.offset() + baseOffsetsOffset)
                         .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
                         .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_512)
                         .reinterpretAsInts()
-                        .add(scale)
+                        .lanewise(VectorOperators.ADD, (IntVector) INT_512_CLASS.cast(scale))
                         .intoArray(convOffsets, 0);
 
                 var offset = i * dataBase;
-                sum = sum.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_512, arr(data), offset, convOffsets, 0));
+                var gathered = (FloatVector) FLOAT_512_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_512, arr(data), offset, convOffsets, 0));
+                sum = (FloatVector) FLOAT_512_CLASS.cast(((FloatVector) FLOAT_512_CLASS.cast(sum)).lanewise(VectorOperators.ADD, gathered));
             }
 
-            float res = sum.reduceLanes(VectorOperators.ADD);
+            float res = ((FloatVector) FLOAT_512_CLASS.cast(sum)).reduceLanes(VectorOperators.ADD);
 
             //Process tail
             for (; i < baseOffsetsLength; i++)
@@ -2403,7 +2416,8 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
             int i = 0;
             int limit = ByteVector.SPECIES_64.loopBound(baseOffsetsLength);
-            var scale = IntVector.zero(IntVector.SPECIES_256).addIndex(dataBase);
+            var scale = (IntVector) INT_256_CLASS.cast(IntVector.fromArray(IntVector.SPECIES_256, GATHER_LANE_NUMBERS, 0)
+                    .lanewise(VectorOperators.MUL, IntVector.broadcast(IntVector.SPECIES_256, dataBase)));
 
             for (; i < limit; i += ByteVector.SPECIES_64.length()) {
 
@@ -2411,14 +2425,15 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                         .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
                         .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_256)
                         .reinterpretAsInts()
-                        .add(scale)
+                        .lanewise(VectorOperators.ADD, (IntVector) INT_256_CLASS.cast(scale))
                         .intoArray(convOffsets, 0);
 
                 var offset = i * dataBase;
-                sum = sum.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_256, arr(data), offset, convOffsets, 0));
+                var gathered = (FloatVector) FLOAT_256_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_256, arr(data), offset, convOffsets, 0));
+                sum = (FloatVector) FLOAT_256_CLASS.cast(((FloatVector) FLOAT_256_CLASS.cast(sum)).lanewise(VectorOperators.ADD, gathered));
             }
 
-            float res = sum.reduceLanes(VectorOperators.ADD);
+            float res = ((FloatVector) FLOAT_256_CLASS.cast(sum)).reduceLanes(VectorOperators.ADD);
 
             // Process tail
             for (; i < baseOffsetsLength; i++)
@@ -3605,14 +3620,15 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     @Override
     public float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude) {
         if (PREFERRED_BIT_SIZE == 512) {
-            var sum = FloatVector.zero(FloatVector.SPECIES_512);
-            var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_512);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_512);
+            FloatVector vaMagnitude = FloatVector.zero(FloatVector.SPECIES_512);
 
             int[] convOffsets = scratchInt512.get();
             int i = 0;
             int limit = i + ByteVector.SPECIES_128.loopBound(encodedLength);
 
-            var scale = IntVector.zero(IntVector.SPECIES_512).addIndex(clusterCount);
+            var scale = (IntVector) INT_512_CLASS.cast(IntVector.fromArray(IntVector.SPECIES_512, GATHER_LANE_NUMBERS, 0)
+                    .lanewise(VectorOperators.MUL, IntVector.broadcast(IntVector.SPECIES_512, clusterCount)));
 
             for (; i < limit; i += ByteVector.SPECIES_128.length()) {
 
@@ -3620,16 +3636,18 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                         .convertShape(VectorOperators.B2I, IntVector.SPECIES_512, 0)
                         .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_512)
                         .reinterpretAsInts()
-                        .add(scale)
+                        .lanewise(VectorOperators.ADD, (IntVector) INT_512_CLASS.cast(scale))
                         .intoArray(convOffsets, 0);
 
                 var offset = i * clusterCount;
-                sum = sum.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_512, arr(partialSums), offset, convOffsets, 0));
-                vaMagnitude = vaMagnitude.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_512, arr(aMagnitude), offset, convOffsets, 0));
+                var partial = (FloatVector) FLOAT_512_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_512, arr(partialSums), offset, convOffsets, 0));
+                var magnitude = (FloatVector) FLOAT_512_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_512, arr(aMagnitude), offset, convOffsets, 0));
+                sum = (FloatVector) FLOAT_512_CLASS.cast(((FloatVector) FLOAT_512_CLASS.cast(sum)).lanewise(VectorOperators.ADD, partial));
+                vaMagnitude = (FloatVector) FLOAT_512_CLASS.cast(((FloatVector) FLOAT_512_CLASS.cast(vaMagnitude)).lanewise(VectorOperators.ADD, magnitude));
             }
 
-            float sumResult = sum.reduceLanes(VectorOperators.ADD);
-            float aMagnitudeResult = vaMagnitude.reduceLanes(VectorOperators.ADD);
+            float sumResult = ((FloatVector) FLOAT_512_CLASS.cast(sum)).reduceLanes(VectorOperators.ADD);
+            float aMagnitudeResult = ((FloatVector) FLOAT_512_CLASS.cast(vaMagnitude)).reduceLanes(VectorOperators.ADD);
 
             for (; i < encodedLength; i++) {
                 int offset = clusterCount * i + Byte.toUnsignedInt(encoded.get(i + encodedOffset));
@@ -3640,14 +3658,15 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             return (float) (sumResult / Math.sqrt(aMagnitudeResult * bMagnitude));
         }
         if (PREFERRED_BIT_SIZE == 256) {
-            var sum = FloatVector.zero(FloatVector.SPECIES_256);
-            var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_256);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
+            FloatVector vaMagnitude = FloatVector.zero(FloatVector.SPECIES_256);
 
             int[] convOffsets = scratchInt256.get();
             int i = 0;
             int limit = ByteVector.SPECIES_64.loopBound(encodedLength);
 
-            var scale = IntVector.zero(IntVector.SPECIES_256).addIndex(clusterCount);
+            var scale = (IntVector) INT_256_CLASS.cast(IntVector.fromArray(IntVector.SPECIES_256, GATHER_LANE_NUMBERS, 0)
+                    .lanewise(VectorOperators.MUL, IntVector.broadcast(IntVector.SPECIES_256, clusterCount)));
 
             for (; i < limit; i += ByteVector.SPECIES_64.length()) {
 
@@ -3655,16 +3674,18 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                         .convertShape(VectorOperators.B2I, IntVector.SPECIES_256, 0)
                         .lanewise(VectorOperators.AND, BYTE_TO_INT_MASK_256)
                         .reinterpretAsInts()
-                        .add(scale)
+                        .lanewise(VectorOperators.ADD, (IntVector) INT_256_CLASS.cast(scale))
                         .intoArray(convOffsets, 0);
 
                 var offset = i * clusterCount;
-                sum = sum.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_256, arr(partialSums), offset, convOffsets, 0));
-                vaMagnitude = vaMagnitude.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_256, arr(aMagnitude), offset, convOffsets, 0));
+                var partial = (FloatVector) FLOAT_256_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_256, arr(partialSums), offset, convOffsets, 0));
+                var magnitude = (FloatVector) FLOAT_256_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_256, arr(aMagnitude), offset, convOffsets, 0));
+                sum = (FloatVector) FLOAT_256_CLASS.cast(((FloatVector) FLOAT_256_CLASS.cast(sum)).lanewise(VectorOperators.ADD, partial));
+                vaMagnitude = (FloatVector) FLOAT_256_CLASS.cast(((FloatVector) FLOAT_256_CLASS.cast(vaMagnitude)).lanewise(VectorOperators.ADD, magnitude));
             }
 
-            float sumResult = sum.reduceLanes(VectorOperators.ADD);
-            float aMagnitudeResult = vaMagnitude.reduceLanes(VectorOperators.ADD);
+            float sumResult = ((FloatVector) FLOAT_256_CLASS.cast(sum)).reduceLanes(VectorOperators.ADD);
+            float aMagnitudeResult = ((FloatVector) FLOAT_256_CLASS.cast(vaMagnitude)).reduceLanes(VectorOperators.ADD);
 
             for (; i < encodedLength; i++) {
                 int offset = clusterCount * i + Byte.toUnsignedInt(encoded.get(i + encodedOffset));
@@ -3697,6 +3718,19 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
     static final FloatVector const1f = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, 1.f);
     static final FloatVector const05f = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, 0.5f);
+    // nvqLoss's bit-level constants as vectors, and the integer class for its casts: as in the PQ gather kernels, the
+    // scalar forms and uncast loop values let some JVMs compile the loop into its allocating fallback. Conversions name
+    // their output species (convertShape) because convert looks it up at run time, which some compiles cannot fold.
+    // Shift counts stay ints: the int form is the JDK's own shift path, while a vector count is masked in the JDK
+    // through the scalar AND these kernels avoid.
+    static final IntVector NVQ_EXPONENT_MASK = IntVector.broadcast(IntVector.SPECIES_PREFERRED, 0x7f800000);
+    static final IntVector NVQ_EXPONENT_BIAS = IntVector.broadcast(IntVector.SPECIES_PREFERRED, 128);
+    static final IntVector NVQ_MANTISSA_MASK = IntVector.broadcast(IntVector.SPECIES_PREFERRED, 0x007fffff);
+    static final IntVector NVQ_ONE_BITS = IntVector.broadcast(IntVector.SPECIES_PREFERRED, 0x3f800000);
+    static final IntVector NVQ_LOW_BYTE = IntVector.broadcast(IntVector.SPECIES_PREFERRED, 0xff);
+    private static final Class<?> PREFERRED_INT_CLASS = IntVector.SPECIES_PREFERRED.vectorType();
+    private static final Class<?> PREFERRED_BYTE_CLASS = ByteVector.SPECIES_PREFERRED.vectorType();
+    private static final Class<?> PREFERRED_BYTE_MASK_CLASS = ByteVector.SPECIES_PREFERRED.maskAll(true).getClass();
 
     float logisticNQT(float value, float alpha, float x0) {
         float temp = Math.fma(value, alpha, -alpha * x0);
@@ -3733,22 +3767,30 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         var scaledX0 = x0 * delta;
         var logisticBias = logisticNQT(minValue, scaledAlpha, scaledX0);
         var invLogisticScale = 255 / (logisticNQT(maxValue, scaledAlpha, scaledX0) - logisticBias);
+        // The per-call constants as vectors, built once and cast where used (see NVQ_EXPONENT_MASK).
+        var vScaledAlpha = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, scaledAlpha);
+        var vAlphaOffset = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, -scaledAlpha * scaledX0);
+        var vLogisticBias = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, logisticBias);
+        var vInvLogisticScale = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, invLogisticScale);
 
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
             // logisticNQT, written out in place (see the scalar version)
-            var x = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i);
-            var lt = x.lanewise(VectorOperators.FMA, scaledAlpha, -scaledAlpha * scaledX0);
-            var lp = lt.lanewise(VectorOperators.ADD, 1, lt.test(VectorOperators.IS_NEGATIVE).not())
-                    .convert(VectorOperators.F2I, 0).reinterpretAsInts();
-            var lm = lt.lanewise(VectorOperators.SUB, lp.convert(VectorOperators.I2F, 0).reinterpretAsFloats()).lanewise(VectorOperators.FMA, 0.5f, 1).reinterpretAsInts();
-            lt = lm.lanewise(VectorOperators.ADD, lp.lanewise(VectorOperators.LSHL, 23)).reinterpretAsFloats();
-            var arr = lt.lanewise(VectorOperators.DIV, lt.lanewise(VectorOperators.ADD, 1));
-            arr = arr.lanewise(VectorOperators.SUB, logisticBias).lanewise(VectorOperators.MUL, invLogisticScale);
-            var bytes = arr.lanewise(VectorOperators.ADD, const05f)
+            var x = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i));
+            var lt = (FloatVector) PREFERRED_FLOAT_CLASS.cast(x.lanewise(VectorOperators.FMA, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vScaledAlpha), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vAlphaOffset)));
+            var lp = (IntVector) PREFERRED_INT_CLASS.cast(lt.lanewise(VectorOperators.ADD, const1f, lt.test(VectorOperators.IS_NEGATIVE).not())
+                    .convertShape(VectorOperators.F2I, IntVector.SPECIES_PREFERRED, 0).reinterpretAsInts());
+            var lm = (IntVector) PREFERRED_INT_CLASS.cast(lt.lanewise(VectorOperators.SUB, lp.convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0).reinterpretAsFloats())
+                    .lanewise(VectorOperators.FMA, const05f, const1f).reinterpretAsInts());
+            lt = (FloatVector) PREFERRED_FLOAT_CLASS.cast(lm.lanewise(VectorOperators.ADD, lp.lanewise(VectorOperators.LSHL, 23)).reinterpretAsFloats());
+            var arr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(lt.lanewise(VectorOperators.DIV, lt.lanewise(VectorOperators.ADD, const1f)));
+            arr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(arr.lanewise(VectorOperators.SUB, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticBias)).lanewise(VectorOperators.MUL, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vInvLogisticScale)));
+            var bytes = (ByteVector) PREFERRED_BYTE_CLASS.cast(arr.lanewise(VectorOperators.ADD, const05f)
                     .convertShape(VectorOperators.F2B, ByteVector.SPECIES_PREFERRED, 0)
-                    .reinterpretAsBytes();
+                    .reinterpretAsBytes());
+            @SuppressWarnings("unchecked")
+            var m = (VectorMask<Byte>) PREFERRED_BYTE_MASK_CLASS.cast(mask);
 
-            bytes.intoArray((byte[]) destination.get(), i, mask);
+            bytes.intoArray((byte[]) destination.get(), i, m);
         }
 
         // Process the tail
@@ -3777,33 +3819,49 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         var logisticScale = (logisticNQT(maxValue, scaledAlpha, scaledX0) - logisticBias) / constant;
         var invLogisticScale = 1 / logisticScale;
 
+        // The per-call constants as vectors, built once; each is cast where the loop uses it (see NVQ_EXPONENT_MASK).
+        var vScaledAlpha = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, scaledAlpha);
+        var vAlphaOffset = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, -scaledAlpha * scaledX0);
+        var vLogisticBias = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, logisticBias);
+        var vInvLogisticScale = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, invLogisticScale);
+        var vLogisticScale = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, logisticScale);
+        var vInvScaledAlpha = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, invScaledAlpha);
+        var vScaledX0 = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, scaledX0);
+
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
             // logisticNQT, written out in place (see the scalar version)
-            var arr = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i);
-            var lt = arr.lanewise(VectorOperators.FMA, scaledAlpha, -scaledAlpha * scaledX0);
-            var lp = lt.lanewise(VectorOperators.ADD, 1, lt.test(VectorOperators.IS_NEGATIVE).not())
-                    .convert(VectorOperators.F2I, 0).reinterpretAsInts();
-            var lm = lt.lanewise(VectorOperators.SUB, lp.convert(VectorOperators.I2F, 0).reinterpretAsFloats()).lanewise(VectorOperators.FMA, 0.5f, 1).reinterpretAsInts();
-            lt = lm.lanewise(VectorOperators.ADD, lp.lanewise(VectorOperators.LSHL, 23)).reinterpretAsFloats();
-            var lr = lt.lanewise(VectorOperators.DIV, lt.lanewise(VectorOperators.ADD, 1));
-            var rq = lr.lanewise(VectorOperators.SUB, logisticBias).lanewise(VectorOperators.MUL, invLogisticScale).lanewise(VectorOperators.ADD, const05f)
-                    .convert(VectorOperators.F2I, 0)
+            var arr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i));
+            var lt = (FloatVector) PREFERRED_FLOAT_CLASS.cast(arr.lanewise(VectorOperators.FMA,
+                    (FloatVector) PREFERRED_FLOAT_CLASS.cast(vScaledAlpha), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vAlphaOffset)));
+            var lp = (IntVector) PREFERRED_INT_CLASS.cast(lt.lanewise(VectorOperators.ADD, const1f, lt.test(VectorOperators.IS_NEGATIVE).not())
+                    .convertShape(VectorOperators.F2I, IntVector.SPECIES_PREFERRED, 0).reinterpretAsInts());
+            var lm = (IntVector) PREFERRED_INT_CLASS.cast(lt.lanewise(VectorOperators.SUB, lp.convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0).reinterpretAsFloats())
+                    .lanewise(VectorOperators.FMA, const05f, const1f).reinterpretAsInts());
+            lt = (FloatVector) PREFERRED_FLOAT_CLASS.cast(lm.lanewise(VectorOperators.ADD, lp.lanewise(VectorOperators.LSHL, 23)).reinterpretAsFloats());
+            var lr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(lt.lanewise(VectorOperators.DIV, lt.lanewise(VectorOperators.ADD, const1f)));
+            var rq = (FloatVector) PREFERRED_FLOAT_CLASS.cast(lr.lanewise(VectorOperators.SUB, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticBias))
+                    .lanewise(VectorOperators.MUL, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vInvLogisticScale)).lanewise(VectorOperators.ADD, const05f)
+                    .convertShape(VectorOperators.F2I, IntVector.SPECIES_PREFERRED, 0)
                     .reinterpretAsInts()
-                    .convert(VectorOperators.I2F, 0)
-                    .reinterpretAsFloats()
-                    .fma(logisticScale, logisticBias);
+                    .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0)
+                    .reinterpretAsFloats());
+            rq = (FloatVector) PREFERRED_FLOAT_CLASS.cast(rq.lanewise(VectorOperators.FMA,
+                    (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticScale), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticBias)));
             // logitNQT, written out in place (see the scalar version)
-            var zrecArr = rq.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, rq)).reinterpretAsInts();
-            var precArr = zrecArr.lanewise(VectorOperators.AND, 0x7f800000).lanewise(VectorOperators.LSHR, 23).lanewise(VectorOperators.SUB, 128)
-                    .convert(VectorOperators.I2F, 0).reinterpretAsFloats();
-            var recArr = zrecArr.lanewise(VectorOperators.AND, 0x007fffff).lanewise(VectorOperators.ADD, 0x3f800000).reinterpretAsFloats()
-                    .add(precArr).lanewise(VectorOperators.FMA, invScaledAlpha, scaledX0);
+            var zrecArr = (IntVector) PREFERRED_INT_CLASS.cast(rq.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, rq)).reinterpretAsInts());
+            var precArr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(zrecArr.lanewise(VectorOperators.AND, NVQ_EXPONENT_MASK)
+                    .lanewise(VectorOperators.LSHR, 23).lanewise(VectorOperators.SUB, NVQ_EXPONENT_BIAS)
+                    .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0).reinterpretAsFloats());
+            var recArr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(zrecArr.lanewise(VectorOperators.AND, NVQ_MANTISSA_MASK)
+                    .lanewise(VectorOperators.ADD, NVQ_ONE_BITS).reinterpretAsFloats()
+                    .lanewise(VectorOperators.ADD, precArr)
+                    .lanewise(VectorOperators.FMA, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vInvScaledAlpha), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vScaledX0)));
 
-            var diff = arr.lanewise(VectorOperators.SUB, recArr);
-            squaredSumVec = diff.lanewise(VectorOperators.FMA, diff, squaredSumVec);
+            var diff = (FloatVector) PREFERRED_FLOAT_CLASS.cast(arr.lanewise(VectorOperators.SUB, recArr));
+            squaredSumVec = (FloatVector) PREFERRED_FLOAT_CLASS.cast(diff.lanewise(VectorOperators.FMA, diff, (FloatVector) PREFERRED_FLOAT_CLASS.cast(squaredSumVec)));
         }
 
-        float squaredSum = squaredSumVec.reduceLanes(VectorOperators.ADD);
+        float squaredSum = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(squaredSumVec)).reduceLanes(VectorOperators.ADD);
 
         // Process the tail
         float value, recValue;
@@ -3830,22 +3888,28 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(vector.length());
 
         FloatVector squaredSumVec = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        float scale = constant / delta;
+        float invScale = delta / constant;
 
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
+            // The constants are broadcast here, through the species, so each comes straight from an intrinsic in every
+            // compile (C2 hoists them); only the accumulator, carried across iterations, has its class cast.
             var arr = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i);
-            var recArr = arr.lanewise(VectorOperators.SUB, minValue).lanewise(VectorOperators.MUL, constant / delta);
-            recArr = recArr.lanewise(VectorOperators.ADD, const05f)
-                    .convert(VectorOperators.F2I, 0)
+            var vMinValue = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, minValue);
+            var recArr = arr.lanewise(VectorOperators.SUB, vMinValue)
+                    .lanewise(VectorOperators.MUL, FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, scale))
+                    .lanewise(VectorOperators.ADD, const05f)
+                    .convertShape(VectorOperators.F2I, IntVector.SPECIES_PREFERRED, 0)
                     .reinterpretAsInts()
-                    .convert(VectorOperators.I2F, 0)
-                    .reinterpretAsFloats();
-            recArr = recArr.lanewise(VectorOperators.FMA, delta / constant, minValue);
+                    .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0)
+                    .reinterpretAsFloats()
+                    .lanewise(VectorOperators.FMA, FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, invScale), vMinValue);
 
             var diff = arr.lanewise(VectorOperators.SUB, recArr);
-            squaredSumVec = diff.lanewise(VectorOperators.FMA, diff, squaredSumVec);
+            squaredSumVec = diff.lanewise(VectorOperators.FMA, diff, (FloatVector) PREFERRED_FLOAT_CLASS.cast(squaredSumVec));
         }
 
-        float squaredSum = squaredSumVec.reduceLanes(VectorOperators.ADD);
+        float squaredSum = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(squaredSumVec)).reduceLanes(VectorOperators.ADD);
 
         // Process the tail
         float value, recValue;
@@ -3876,28 +3940,36 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         var scaledX0 = x0 * delta;
         var logisticBias = logisticNQT(minValue, scaledAlpha, scaledX0);
         var logisticScale = (logisticNQT(maxValue, scaledAlpha, scaledX0) - logisticBias) / 255;
+        // The per-call constants as vectors, built once and cast where used (see NVQ_EXPONENT_MASK).
+        var vLogisticScale = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, logisticScale);
+        var vLogisticBias = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, logisticBias);
+        var vInvScaledAlpha = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, invScaledAlpha);
+        var vScaledX0 = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, scaledX0);
 
         for (int i = 0; i < vectorizedLength; i += ByteVector.SPECIES_PREFERRED.length()) {
-            var byteArr = ByteVector.fromArray(ByteVector.SPECIES_PREFERRED, (byte[]) quantizedVector.get(), i);
+            var byteArr = (ByteVector) PREFERRED_BYTE_CLASS.cast(ByteVector.fromArray(ByteVector.SPECIES_PREFERRED, (byte[]) quantizedVector.get(), i));
 
             for (int j = 0; j < 4; j++) {
-                var v1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i + floatStep * j);
+                var v1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i + floatStep * j));
                 // Byte j of each int lane (see the note above nvqQuantize8bit), scaled back from 0..255
-                var qv2 = byteArr.reinterpretAsInts().lanewise(VectorOperators.LSHR, 8 * j).lanewise(VectorOperators.AND, 0xff)
-                        .convert(VectorOperators.I2F, 0).reinterpretAsFloats().lanewise(VectorOperators.FMA, logisticScale, logisticBias);
+                var qv2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(((IntVector) PREFERRED_INT_CLASS.cast(byteArr.reinterpretAsInts()))
+                        .lanewise(VectorOperators.LSHR, 8 * j).lanewise(VectorOperators.AND, NVQ_LOW_BYTE)
+                        .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0).reinterpretAsFloats()
+                        .lanewise(VectorOperators.FMA, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticScale), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticBias)));
                 // logitNQT, written out in place (see the scalar version)
-                var zv2 = qv2.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, qv2)).reinterpretAsInts();
-                var pv2 = zv2.lanewise(VectorOperators.AND, 0x7f800000).lanewise(VectorOperators.LSHR, 23).lanewise(VectorOperators.SUB, 128)
-                        .convert(VectorOperators.I2F, 0).reinterpretAsFloats();
-                var v2 = zv2.lanewise(VectorOperators.AND, 0x007fffff).lanewise(VectorOperators.ADD, 0x3f800000).reinterpretAsFloats()
-                        .add(pv2).lanewise(VectorOperators.FMA, invScaledAlpha, scaledX0);
+                var zv2 = (IntVector) PREFERRED_INT_CLASS.cast(qv2.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, qv2)).reinterpretAsInts());
+                var pv2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(zv2.lanewise(VectorOperators.AND, NVQ_EXPONENT_MASK).lanewise(VectorOperators.LSHR, 23)
+                        .lanewise(VectorOperators.SUB, NVQ_EXPONENT_BIAS)
+                        .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0).reinterpretAsFloats());
+                var v2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(zv2.lanewise(VectorOperators.AND, NVQ_MANTISSA_MASK).lanewise(VectorOperators.ADD, NVQ_ONE_BITS).reinterpretAsFloats()
+                        .lanewise(VectorOperators.ADD, pv2).lanewise(VectorOperators.FMA, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vInvScaledAlpha), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vScaledX0)));
 
-                var diff = v1.lanewise(VectorOperators.SUB, v2);
-                squaredSumVec = diff.lanewise(VectorOperators.FMA, diff, squaredSumVec);
+                var diff = (FloatVector) PREFERRED_FLOAT_CLASS.cast(v1.lanewise(VectorOperators.SUB, v2));
+                squaredSumVec = (FloatVector) PREFERRED_FLOAT_CLASS.cast(diff.lanewise(VectorOperators.FMA, diff, (FloatVector) PREFERRED_FLOAT_CLASS.cast(squaredSumVec)));
             }
         }
 
-        float squaredSum = squaredSumVec.reduceLanes(VectorOperators.ADD);
+        float squaredSum = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(squaredSumVec)).reduceLanes(VectorOperators.ADD);
 
         // Process the tail
         float value2, diff;
@@ -3926,26 +3998,34 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         var scaledX0 = x0 * delta;
         var logisticBias = logisticNQT(minValue, scaledAlpha, scaledX0);
         var logisticScale = (logisticNQT(maxValue, scaledAlpha, scaledX0) - logisticBias) / 255;
+        // The per-call constants as vectors, built once and cast where used (see NVQ_EXPONENT_MASK).
+        var vLogisticScale = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, logisticScale);
+        var vLogisticBias = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, logisticBias);
+        var vInvScaledAlpha = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, invScaledAlpha);
+        var vScaledX0 = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, scaledX0);
 
         for (int i = 0; i < vectorizedLength; i += ByteVector.SPECIES_PREFERRED.length()) {
-            var byteArr = ByteVector.fromArray(ByteVector.SPECIES_PREFERRED, (byte[]) quantizedVector.get(), i);
+            var byteArr = (ByteVector) PREFERRED_BYTE_CLASS.cast(ByteVector.fromArray(ByteVector.SPECIES_PREFERRED, (byte[]) quantizedVector.get(), i));
 
             for (int j = 0; j < 4; j++) {
-                var v1 = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i + floatStep * j);
+                var v1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i + floatStep * j));
                 // Byte j of each int lane (see the note above nvqQuantize8bit), scaled back from 0..255
-                var qv2 = byteArr.reinterpretAsInts().lanewise(VectorOperators.LSHR, 8 * j).lanewise(VectorOperators.AND, 0xff)
-                        .convert(VectorOperators.I2F, 0).reinterpretAsFloats().lanewise(VectorOperators.FMA, logisticScale, logisticBias);
+                var qv2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(((IntVector) PREFERRED_INT_CLASS.cast(byteArr.reinterpretAsInts()))
+                        .lanewise(VectorOperators.LSHR, 8 * j).lanewise(VectorOperators.AND, NVQ_LOW_BYTE)
+                        .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0).reinterpretAsFloats()
+                        .lanewise(VectorOperators.FMA, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticScale), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticBias)));
                 // logitNQT, written out in place (see the scalar version)
-                var zv2 = qv2.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, qv2)).reinterpretAsInts();
-                var pv2 = zv2.lanewise(VectorOperators.AND, 0x7f800000).lanewise(VectorOperators.LSHR, 23).lanewise(VectorOperators.SUB, 128)
-                        .convert(VectorOperators.I2F, 0).reinterpretAsFloats();
-                var v2 = zv2.lanewise(VectorOperators.AND, 0x007fffff).lanewise(VectorOperators.ADD, 0x3f800000).reinterpretAsFloats()
-                        .add(pv2).lanewise(VectorOperators.FMA, invScaledAlpha, scaledX0);
-                dotProdVec = v1.lanewise(VectorOperators.FMA, v2, dotProdVec);
+                var zv2 = (IntVector) PREFERRED_INT_CLASS.cast(qv2.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, qv2)).reinterpretAsInts());
+                var pv2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(zv2.lanewise(VectorOperators.AND, NVQ_EXPONENT_MASK).lanewise(VectorOperators.LSHR, 23)
+                        .lanewise(VectorOperators.SUB, NVQ_EXPONENT_BIAS)
+                        .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0).reinterpretAsFloats());
+                var v2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(zv2.lanewise(VectorOperators.AND, NVQ_MANTISSA_MASK).lanewise(VectorOperators.ADD, NVQ_ONE_BITS).reinterpretAsFloats()
+                        .lanewise(VectorOperators.ADD, pv2).lanewise(VectorOperators.FMA, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vInvScaledAlpha), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vScaledX0)));
+                dotProdVec = (FloatVector) PREFERRED_FLOAT_CLASS.cast(v1.lanewise(VectorOperators.FMA, v2, (FloatVector) PREFERRED_FLOAT_CLASS.cast(dotProdVec)));
             }
         }
 
-        float dotProd = dotProdVec.reduceLanes(VectorOperators.ADD);
+        float dotProd = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(dotProdVec)).reduceLanes(VectorOperators.ADD);
 
         // Process the tail
         float value2;
@@ -3973,37 +4053,45 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         var scaledX0 = x0 * delta;
         var logisticBias = logisticNQT(minValue, scaledAlpha, scaledX0);
         var logisticScale = (logisticNQT(maxValue, scaledAlpha, scaledX0) - logisticBias) / 255;
+        // The per-call constants as vectors, built once and cast where used (see NVQ_EXPONENT_MASK).
+        var vLogisticScale = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, logisticScale);
+        var vLogisticBias = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, logisticBias);
+        var vInvScaledAlpha = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, invScaledAlpha);
+        var vScaledX0 = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, scaledX0);
 
-        var vsum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vbMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector vsum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector vbMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
 
         int vectorizedLength = ByteVector.SPECIES_PREFERRED.loopBound(vector.length());
         int floatStep = FloatVector.SPECIES_PREFERRED.length();
 
         for (int i = 0; i < vectorizedLength; i += ByteVector.SPECIES_PREFERRED.length()) {
-            var byteArr = ByteVector.fromArray(ByteVector.SPECIES_PREFERRED, (byte[]) quantizedVector.get(), i);
+            var byteArr = (ByteVector) PREFERRED_BYTE_CLASS.cast(ByteVector.fromArray(ByteVector.SPECIES_PREFERRED, (byte[]) quantizedVector.get(), i));
 
             for (int j = 0; j < 4; j++) {
-                var va = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i + floatStep * j);
+                var va = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i + floatStep * j));
                 // Byte j of each int lane (see the note above nvqQuantize8bit), scaled back from 0..255
-                var qvd = byteArr.reinterpretAsInts().lanewise(VectorOperators.LSHR, 8 * j).lanewise(VectorOperators.AND, 0xff)
-                        .convert(VectorOperators.I2F, 0).reinterpretAsFloats().lanewise(VectorOperators.FMA, logisticScale, logisticBias);
+                var qvd = (FloatVector) PREFERRED_FLOAT_CLASS.cast(((IntVector) PREFERRED_INT_CLASS.cast(byteArr.reinterpretAsInts()))
+                        .lanewise(VectorOperators.LSHR, 8 * j).lanewise(VectorOperators.AND, NVQ_LOW_BYTE)
+                        .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0).reinterpretAsFloats()
+                        .lanewise(VectorOperators.FMA, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticScale), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticBias)));
                 // logitNQT, written out in place (see the scalar version)
-                var zvd = qvd.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, qvd)).reinterpretAsInts();
-                var pvd = zvd.lanewise(VectorOperators.AND, 0x7f800000).lanewise(VectorOperators.LSHR, 23).lanewise(VectorOperators.SUB, 128)
-                        .convert(VectorOperators.I2F, 0).reinterpretAsFloats();
-                var vd = zvd.lanewise(VectorOperators.AND, 0x007fffff).lanewise(VectorOperators.ADD, 0x3f800000).reinterpretAsFloats()
-                        .add(pvd).lanewise(VectorOperators.FMA, invScaledAlpha, scaledX0);
+                var zvd = (IntVector) PREFERRED_INT_CLASS.cast(qvd.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, qvd)).reinterpretAsInts());
+                var pvd = (FloatVector) PREFERRED_FLOAT_CLASS.cast(zvd.lanewise(VectorOperators.AND, NVQ_EXPONENT_MASK).lanewise(VectorOperators.LSHR, 23)
+                        .lanewise(VectorOperators.SUB, NVQ_EXPONENT_BIAS)
+                        .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0).reinterpretAsFloats());
+                var vd = (FloatVector) PREFERRED_FLOAT_CLASS.cast(zvd.lanewise(VectorOperators.AND, NVQ_MANTISSA_MASK).lanewise(VectorOperators.ADD, NVQ_ONE_BITS).reinterpretAsFloats()
+                        .lanewise(VectorOperators.ADD, pvd).lanewise(VectorOperators.FMA, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vInvScaledAlpha), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vScaledX0)));
 
-                var vb = vd.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(centroid), i + floatStep * j));
+                var vb = (FloatVector) PREFERRED_FLOAT_CLASS.cast(vd.lanewise(VectorOperators.ADD, (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(centroid), i + floatStep * j))));
 
-                vsum = va.lanewise(VectorOperators.FMA, vb, vsum);
-                vbMagnitude = vb.lanewise(VectorOperators.FMA, vb, vbMagnitude);
+                vsum = (FloatVector) PREFERRED_FLOAT_CLASS.cast(va.lanewise(VectorOperators.FMA, vb, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vsum)));
+                vbMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(vb.lanewise(VectorOperators.FMA, vb, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vbMagnitude)));
             }
         }
 
-        float sum = vsum.reduceLanes(VectorOperators.ADD);
-        float bMagnitude = vbMagnitude.reduceLanes(VectorOperators.ADD);
+        float sum = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vsum)).reduceLanes(VectorOperators.ADD);
+        float bMagnitude = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vbMagnitude)).reduceLanes(VectorOperators.ADD);
 
         // Process the tail
         float value2;
