@@ -59,12 +59,23 @@
     KERNEL_ENTRY(float, cosine_f32, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
     KERNEL_ENTRY(float, dot_product_f32, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
     KERNEL_ENTRY(float, euclidean_f32, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
+    /* The three above with b stored big-endian, at any address. */ \
+    KERNEL_ENTRY(float, cosine_f32_be, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
+    KERNEL_ENTRY(float, dot_product_f32_be, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
+    KERNEL_ENTRY(float, euclidean_f32_be, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
+    KERNEL_ENTRY(float, cosine_f32_be_be, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
+    KERNEL_ENTRY(float, dot_product_f32_be_be, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
+    KERNEL_ENTRY(float, euclidean_f32_be_be, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
     /* One query against two targets: score(q, t0) in the low 32 bits, score(q, t1) in the high; bit-identical to single-pair calls. */ \
     /* Keep three pointer arguments: the JDK 22 downcall stub is then 319 bytes, under C2's FreqInlineSize of 325, so it inlines */ \
     /* and heap segments are scalar-replaced; a fourth pointer makes it 408 bytes. */ \
     KERNEL_ENTRY(uint64_t, cosine_f32_x2, (const float *q, const float *t0, const float *t1, size_t length), (q, t0, t1, length)) \
     KERNEL_ENTRY(uint64_t, dot_product_f32_x2, (const float *q, const float *t0, const float *t1, size_t length), (q, t0, t1, length)) \
     KERNEL_ENTRY(uint64_t, euclidean_f32_x2, (const float *q, const float *t0, const float *t1, size_t length), (q, t0, t1, length)) \
+    /* The three above with t0 and t1 stored big-endian, at any address. */ \
+    KERNEL_ENTRY(uint64_t, cosine_f32_x2_be, (const float *q, const float *t0, const float *t1, size_t length), (q, t0, t1, length)) \
+    KERNEL_ENTRY(uint64_t, dot_product_f32_x2_be, (const float *q, const float *t0, const float *t1, size_t length), (q, t0, t1, length)) \
+    KERNEL_ENTRY(uint64_t, euclidean_f32_x2_be, (const float *q, const float *t0, const float *t1, size_t length), (q, t0, t1, length)) \
     /* Element-wise arithmetic and reductions */ \
     KERNEL_ENTRY(void, add_in_place_f32, (float *v1, const float *v2, size_t length), (v1, v2, length)) \
     KERNEL_ENTRY(void, add_scalar_in_place_f32, (float *v1, float value, size_t length), (v1, value, length)) \
@@ -126,7 +137,9 @@
     /* Int8 byte-vector similarity (VNNI-accelerated on AVX3_DL+) */ \
     KERNEL_ENTRY(float, dot_product_i8, (const int8_t *a, size_t aoffset, const int8_t *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
     KERNEL_ENTRY(float, euclidean_i8, (const int8_t *a, size_t aoffset, const int8_t *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
-    KERNEL_ENTRY(float, cosine_i8, (const int8_t *a, size_t aoffset, const int8_t *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length))
+    KERNEL_ENTRY(float, cosine_i8, (const int8_t *a, size_t aoffset, const int8_t *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
+    /* Exact int8 dot products of q[qoffset..) with count rows stride bytes apart: a gathered batch in one call. */ \
+    KERNEL_ENTRY(void, dot_rows_i8, (const int8_t *q, size_t qoffset, const int8_t *rows, size_t stride, size_t count, size_t length, int32_t *out), (q, qoffset, rows, stride, count, length, out))
     /* ── ADD NEW KERNEL_ENTRY LINES ABOVE THIS LINE ── */
 // clang-format on
 

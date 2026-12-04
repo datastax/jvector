@@ -80,6 +80,10 @@ import static java.lang.Math.*;
  * and the mapping is published through {@link #ordinalMappers()} once {@link #compact} has run.
  * The upper layers are merged first, with a greedy descent to the layer followed by a beam search
  * in every other source; their merged level 1 is the cell hierarchy the rest of the merge uses.
+ * <p>
+ * Sources store float vectors, inline ({@link FeatureId#INLINE_VECTORS}) or separated
+ * ({@link FeatureId#SEPARATED_VECTORS}), and the output stores them the same way. Sources with int8 vectors
+ * ({@link FeatureId#INLINE_BYTE_VECTORS}, {@link FeatureId#SEPARATED_BYTE_VECTORS}) are not supported.
  */
 public final class OnDiskGraphIndexCompactor implements Accountable {
     private static final VectorTypeSupport vectorTypeSupport = VectorizationProvider.getInstance().getVectorTypeSupport();
@@ -565,8 +569,13 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         if (!sameFeatures) {
             throw new IllegalArgumentException("Each source must have the same features");
         }
-        if (!refKeys.contains(FeatureId.INLINE_VECTORS)) {
-            throw new IllegalArgumentException("Each source must have the INLINE_VECTORS feature");
+        if (refKeys.contains(FeatureId.INLINE_BYTE_VECTORS) || refKeys.contains(FeatureId.SEPARATED_BYTE_VECTORS)) {
+            // The merge scores and selects neighbors with float similarities; int8 graphs are built with
+            // ByteVectorSimilarityFunction, whose scores differ, so merging them needs its own scoring path.
+            throw new IllegalArgumentException("Compacting int8 vectors is not supported");
+        }
+        if (!refKeys.contains(FeatureId.INLINE_VECTORS) && !refKeys.contains(FeatureId.SEPARATED_VECTORS)) {
+            throw new IllegalArgumentException("Each source must have the INLINE_VECTORS or SEPARATED_VECTORS feature");
         }
         if (refKeys.contains(FeatureId.PAGE_ALIGNMENT)) {
             throw new IllegalArgumentException("Compacting page-aligned indexes is not supported");
@@ -951,7 +960,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
         log.info("Writing compacted graph : {} total nodes, maxOrdinal={}, dimension={}, degree={}",
                 numTotalNodes, maxOrdinal, dimension, maxDegrees.get(0));
-        try (CompactWriter writer = new CompactWriter(outputPath, version, maxOrdinal, numTotalNodes, 0, layerInfo, entryNode, dimension, maxDegrees, outputFusedFeature)) {
+        // The output stores the vectors as the sources do; inline when they have both, as the view reads them.
+        boolean separatedVectors = !sources.get(0).getFeatures().containsKey(FeatureId.INLINE_VECTORS);
+        try (CompactWriter writer = new CompactWriter(outputPath, version, maxOrdinal, numTotalNodes, 0, layerInfo, entryNode, dimension, maxDegrees, outputFusedFeature, separatedVectors)) {
             // Header has to be written first so the writer's position is past the header
             // before any strategy that mmaps past the projected end of the output runs.
             writer.writeHeader();
@@ -1285,6 +1296,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                                               CompactionParams params) throws IOException {
 
         List<WriteResult> out = new ArrayList<>(bs.end - bs.start);
+        List<WriteResult> separated = null;
         // Each node's own record read (adjacency + vector) is fully predictable, while search reads
         // into other sources are data-dependent and stay demand-faulted. A batch whose ordinals form
         // a dense range is streamed into the page cache whole; a region-ordered batch is scattered
@@ -1318,8 +1330,15 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 int ahead = bs.nodes[i + recordAnnounceAhead];
                 if (liveNodes.get(bs.sourceIdx).get(ahead)) sources.get(bs.sourceIdx).announceL0Record(ahead);
             }
-            out.add(processBaseNode(node, bs.sourceIdx, scratch, writer, params));
+            WriteResult r = processBaseNode(node, bs.sourceIdx, scratch, writer, params);
+            out.add(r);
+            if (r.separated != null) {
+                if (separated == null) separated = new ArrayList<>(bs.end - bs.start);
+                separated.add(r.separated);
+            }
         }
+        // Separated vectors follow the records, so each stays one contiguous run for the writer.
+        if (separated != null) out.addAll(separated);
 
         return out;
     }
@@ -2509,11 +2528,14 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         final int newOrdinal;
         final long fileOffset;
         final ByteBuffer data;
+        // The node's vector, written to the separated block, or null when the record holds it
+        final WriteResult separated;
 
-        WriteResult(int newOrdinal, long fileOffset, ByteBuffer data) {
+        WriteResult(int newOrdinal, long fileOffset, ByteBuffer data, WriteResult separated) {
             this.newOrdinal = newOrdinal;
             this.fileOffset = fileOffset;
             this.data = data;
+            this.separated = separated;
         }
     };
 

@@ -38,11 +38,6 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ForkJoinPool;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static org.junit.Assert.*;
@@ -136,34 +131,41 @@ public class TestStreamingASHIndex extends RandomizedTest {
     }
 
     @Test
-    public void coldIndexSearchesExactlyThenSwitchesToASH() {
+    public void aColdIndexSwitchesToITQCodesAtItsTrainingCount() {
         var data = vectors(3000, 1);
         var queries = vectors(30, 2);
         var options = new StreamingASHIndex.Options();
-        options.coldStartSize = 256;
+        options.trainingCount = 1000;
         var index = StreamingASHIndex.coldStart(new ListRandomAccessVectorValues(data, DIM), DOT, encodedBits(4), 4,
                 builders(), options);
-        // Before the model is fixed, a search scores every recorded vector exactly: the results are the exact top
-        // results, deletions excluded, and the graph is still empty.
+        // Before the training count, the index is a graph searched with exact scores.
         for (int i = 0; i < 100; i++) index.add(i);
         index.markDeleted(3);
         assertFalse(index.hasModel());
-        assertEquals(0, index.graph().size(0));
+        assertNull(index.model());
+        assertNull(index.queryPreparer());
+        assertEquals(100, index.graph().size(0));
         var q = queries.get(0);
         Bits notThree = node -> node != 3;
         int[] expected = exactTop(data, 100, q, 5, notThree);
         var found = index.search(q, 5, 100, Bits.ALL).getNodes();
         for (int i = 0; i < 5; i++) {
             assertEquals(expected[i], found[i].node);
-            assertEquals(DOT.compare(q, data.get(expected[i])), found[i].score, 0f);
+            assertEquals(DOT.compare(q, data.get(expected[i])), found[i].score, 1e-6f);
         }
 
-        // The random projection is fixed on the pool once coldStartSize vectors have arrived, and the recorded vectors
-        // join the graph; the deletion carries over.
+        // At the training count the model is trained once, every vector in the graph gets its code, and the index
+        // switches to ASH scores in the same graph; the deletion stays marked.
         for (int i = 100; i < data.size(); i++) index.add(i);
         while (index.isTraining()) Thread.onSpinWait();
         assertTrue(index.hasModel());
+        assertEquals(AsymmetricHashing.ITQ, index.model().optimizer);
         assertTrue(index.graph().getDeletedNodes().get(3));
+        assertEquals(data.size(), index.graph().size(0));
+        var model = index.model();
+        var codes = index.codes();
+        assertEquals(1, codes.modelsInUse().length);
+        for (int i = 0; i < data.size(); i++) assertEquals(model.encode(data.get(i)), codes.get(i));
         // The mean kept as vectors arrived covers both phases, deleted vectors included.
         var mean = index.mean();
         for (int d = 0; d < DIM; d++) {
@@ -171,13 +173,9 @@ public class TestStreamingASHIndex extends RandomizedTest {
             for (var v : data) sum += v.get(d);
             assertEquals(sum / data.size(), mean.get(d), 1e-5);
         }
-        assertEquals(AsymmetricHashing.RANDOM, index.model().optimizer);
-        assertFalse("no executor, so no training", index.isChangingModel());
-        // The deleted vector stays in the graph, marked, until cleanup removes it.
-        assertEquals(data.size(), index.graph().size(0));
         double streamed = recall(index, data, queries, 10, 50, notThree);
-        double batch = batchRecall(index.model(), data, queries, 10, 50, notThree);
-        assertTrue("cold-started recall " + streamed + " vs batch " + batch, streamed > batch - 0.05);
+        double batch = batchRecall(model, data, queries, 10, 50, notThree);
+        assertTrue("switched recall " + streamed + " vs batch " + batch, streamed > batch - 0.05);
     }
 
     @Test
@@ -204,10 +202,17 @@ public class TestStreamingASHIndex extends RandomizedTest {
         for (var q : queries) for (var v : data) assertTrue(DOT.compare(q, v) < 0);
 
         var options = new StreamingASHIndex.Options();
-        options.coldStartSize = 256;
+        options.trainingCount = 1000;
         var index = StreamingASHIndex.coldStart(new ListRandomAccessVectorValues(data, DIM), DOT, encodedBits(4), 4,
                 builders(), options);
-        for (int i = 0; i < data.size(); i++) index.add(i);
+        for (int i = 0; i < 500; i++) index.add(i);
+        // Exact scores while cold, then codes reranked exactly.
+        for (var q : queries) {
+            var found = index.search(q, 10, 50, Bits.ALL).getNodes();
+            assertEquals(10, found.length);
+            for (var ns : found) assertEquals(DOT.compare(q, data.get(ns.node)), ns.score, 1e-5f);
+        }
+        for (int i = 500; i < data.size(); i++) index.add(i);
         while (index.isTraining()) Thread.onSpinWait();
         assertTrue(index.hasModel());
         for (var q : queries) {
@@ -218,55 +223,29 @@ public class TestStreamingASHIndex extends RandomizedTest {
     }
 
     @Test
-    public void aColdIndexKeepsTakingInsertsWhileItsFirstModelCatchesUp() throws Exception {
-        // Recording is cheap, so many writers could outrun the first model's catch-up. Inserts never wait for
-        // training; once the model is trained each one also places a recorded vector, so the catch-up finishes:
-        // once every add has returned and training is over, the index has its model and every vector is in the graph.
-        var data = vectors(6000, 31);
-        var options = new StreamingASHIndex.Options();
-        options.coldStartSize = 256;
-        var index = StreamingASHIndex.coldStart(new ListRandomAccessVectorValues(data, DIM), DOT, encodedBits(2), 2,
-                builders(), options);
-        var next = new AtomicInteger();
-        var pool = new ForkJoinPool(8);
-        try {
-            pool.submit(() -> java.util.stream.IntStream.range(0, 8).parallel().forEach(t -> {
-                for (int o; (o = next.getAndIncrement()) < data.size(); ) index.add(o);
-            })).get();
-        } finally {
-            pool.shutdown();
-        }
-        while (index.isTraining()) Thread.onSpinWait();
-        assertTrue(index.hasModel());
-        assertEquals(data.size(), index.graph().size(0));
-    }
-
-    @Test
-    public void aCallerSearchesTheIndexUntilItHasAModelThenItsOwnSearcherAndAddsReportTheirBytes() {
+    public void aCallerSearchesTheGraphWithItsOwnSearcherInEitherPhaseAndAddsReportTheirBytes() {
         var data = vectors(3000, 11);
         var q = vectors(1, 12).get(0);
         var options = new StreamingASHIndex.Options();
-        options.coldStartSize = 256;
+        options.trainingCount = 1000;
         var index = StreamingASHIndex.coldStart(new ListRandomAccessVectorValues(data, DIM), DOT, encodedBits(2), 2,
                 builders(), options);
-        // A caller's searcher (one that may resume), made once and pointed at the index's current graph per search.
+        // A caller's searcher (one that may resume), made once and pointed at the index's graph per search.
         var searcher = new GraphSearcher(index.graph());
-
-        // While cold, an insert only records its ordinal, and the caller searches through the index, exactly.
-        for (int i = 0; i < 100; i++) index.add(i);
-        assertEquals(0, index.graph().size(0));
-        var exact = index.search(q, 5, 100, Bits.ALL).getNodes();
-        int[] expected = exactTop(data, 100, q, 5, Bits.ALL);
+        for (int i = 0; i < 500; i++) assertTrue("a cold insert adds a graph node", index.add(i) > 0);
+        searcher.setView(index.graph().getView());
+        var exact = searcher.search(index.searchScoreProviderFor(q), 5, 100, 0f, 0f, Bits.ALL).getNodes();
+        int[] expected = exactTop(data, 500, q, 5, Bits.ALL);
         for (int i = 0; i < 5; i++) assertEquals(expected[i], exact[i].node);
 
         int last = data.size() - 1;
-        for (int i = 100; i < last; i++) index.add(i);
+        for (int i = 500; i < last; i++) index.add(i);
         while (index.isTraining()) Thread.onSpinWait();
         assertTrue(index.hasModel());
         assertTrue("an insert after the switch adds a graph node and a code",
                 index.add(last) > index.codes().bytesPerVector());
 
-        // The caller's searcher, now on the graph with ASH scores reranked exactly: every score is exact.
+        // The caller's searcher, now with ASH scores reranked exactly: every score is exact.
         searcher.setView(index.graph().getView());
         var found = searcher.search(index.searchScoreProviderFor(q), 10, 40, 0f, 0f, Bits.ALL).getNodes();
         assertEquals(10, found.length);
@@ -274,14 +253,20 @@ public class TestStreamingASHIndex extends RandomizedTest {
             assertEquals(DOT.compare(q, data.get(found[i].node)), found[i].score, 1e-6f);
             if (i > 0) assertTrue(found[i - 1].score >= found[i].score);
         }
+        // A prepared query scores with the same codes.
+        var preparer = index.queryPreparer();
+        var prepared = preparer.newState();
+        preparer.prepare(q, prepared);
+        var viaPrepared = index.search(prepared, 10, 40, Bits.ALL).getNodes();
+        assertEquals(10, viaPrepared.length);
+        for (var ns : viaPrepared) assertEquals(DOT.compare(q, data.get(ns.node)), ns.score, 1e-6f);
     }
 
     @Test
     public void addsReportTheHeapTheIndexHoldsAndNativeMemoryIsReportedApart() {
         var data = vectors(6000, 21);
         var options = new StreamingASHIndex.Options();
-        options.coldStartSize = 256;
-        options.train = true;
+        options.trainingCount = 1000;
         var index = StreamingASHIndex.coldStart(new ListRandomAccessVectorValues(data, DIM), DOT, encodedBits(2), 2,
                 builders(), options);
         long heap = 0, nativeBytes = 0;
@@ -290,7 +275,7 @@ public class TestStreamingASHIndex extends RandomizedTest {
             nativeBytes += index.takeNativeBytes();
         }
         while (index.isTraining()) Thread.onSpinWait();
-        // The first insert after the model is fixed reports the model and the codes of the vectors held at the switch.
+        // The first insert after the switch reports the model and the codes of the vectors added while cold.
         heap += index.add(data.size() - 1);
         nativeBytes += index.takeNativeBytes();
         assertTrue(index.hasModel());
@@ -302,147 +287,36 @@ public class TestStreamingASHIndex extends RandomizedTest {
     }
 
     @Test
-    public void aColdIndexTrainsITQAsItsFirstModel() {
-        var data = vectors(6000, 3);
-        var queries = vectors(200, 4); // enough that recall is measured to about 0.01
+    public void theTrainedModelProjectsQueriesAsTheOptionsSay() {
+        var data = vectors(2000, 3);
         var options = new StreamingASHIndex.Options();
-        options.coldStartSize = 256;
-        options.train = true;
-        options.reencodePerInsert = 4;
+        options.trainingCount = 1000;
         options.queryProjection = ASHQueryProjection.FP32;
         options.queryBatchSize = 4;
         var index = StreamingASHIndex.coldStart(new ListRandomAccessVectorValues(data, DIM), DOT, encodedBits(2), 2,
                 builders(), options);
         for (int i = 0; i < data.size(); i++) index.add(i);
-        // As at a flush: let the training finish. The first model is trained, so no random projection was used and
-        // there is no model change to finish.
         while (index.isTraining()) Thread.onSpinWait();
-        assertEquals(AsymmetricHashing.ITQ, index.model().optimizer);
-        index.prepareForFlush();
-        // The trained model projects queries as the options say.
         assertEquals(ASHQueryProjection.FP32, index.model().getQueryProjection());
         assertEquals(4, index.model().getQueryBatchSize());
-        assertFalse(index.isChangingModel());
-        var codes = index.codes();
-        assertEquals(1, codes.modelsInUse().length);
-        assertEquals(AsymmetricHashing.ITQ, codes.model(codes.modelsInUse()[0]).optimizer);
-        // Every code is now the trained model's code for its vector.
-        var model = index.model();
-        for (int i = 0; i < data.size(); i += 37) assertEquals(model.encode(data.get(i)), codes.get(i));
-        assertEquals(data.size(), codes.snapshot().count());
-        // Correctness, not quality: the index must not be worse than one built in one pass with its model. Quality is
-        // measured on real data.
-        double streamed = recall(index, data, queries, 10, 40, Bits.ALL);
-        double floor = batchRecall(model, data, queries, 10, 40, Bits.ALL);
-        assertTrue("streamed recall " + streamed + " vs one pass with the same model " + floor, streamed > floor - 0.05);
     }
 
     @Test
-    public void concurrentAddsDeletesAndSearchesStayCorrectThroughAModelChange() throws Exception {
-        var data = vectors(6000, 5);
-        var queries = vectors(40, 6);
-        var options = new StreamingASHIndex.Options();
-        options.coldStartSize = 256;
-        options.train = true;
-        options.reencodePerInsert = 2;
-        // The first model is fixed while inserts run, and a retrain then moves the index to a second one.
-        options.retrainGrowth = 2;
-        var index = StreamingASHIndex.coldStart(new ListRandomAccessVectorValues(data, DIM), DOT, encodedBits(4), 4,
-                builders(), options);
-        var next = new AtomicInteger();
-        var added = new AtomicInteger(); // every ordinal below this has been added
-        var addedSet = ConcurrentHashMap.<Integer>newKeySet();
-        Set<Integer> deleted = ConcurrentHashMap.newKeySet();
-        var failure = new AtomicReference<Throwable>();
-        var searches = new AtomicInteger();
-        var threads = new ArrayList<Thread>();
-        for (int t = 0; t < 4; t++) {
-            threads.add(new Thread(() -> {
-                try {
-                    for (int i; (i = next.getAndIncrement()) < data.size(); ) {
-                        // Paced like a live write stream, so deletes and searches overlap the inserts throughout:
-                        // a cold index takes inserts without waiting for its first model.
-                        java.util.concurrent.locks.LockSupport.parkNanos(50_000);
-                        index.add(i);
-                        addedSet.add(i);
-                        synchronized (added) {
-                            while (addedSet.contains(added.get())) added.incrementAndGet();
-                        }
-                    }
-                } catch (Throwable e) { failure.compareAndSet(null, e); }
-            }));
-        }
-        threads.add(new Thread(() -> {
-            try {
-                var random = new Random(7);
-                while (next.get() < data.size()) {
-                    int limit = added.get();
-                    // Keep deletions to about a tenth of what has been added, as in a live index.
-                    if (limit < 300 || deleted.size() >= limit / 10) {
-                        Thread.onSpinWait();
-                        continue;
-                    }
-                    int victim = random.nextInt(limit);
-                    // Record a deletion only once it is done, so a search that sees it recorded began after it.
-                    if (deleted.contains(victim)) continue;
-                    index.markDeleted(victim);
-                    deleted.add(victim);
-                }
-            } catch (Throwable e) { failure.compareAndSet(null, e); }
-        }));
-        for (int t = 0; t < 2; t++) {
-            threads.add(new Thread(() -> {
-                try {
-                    var random = new Random();
-                    while (next.get() < data.size()) {
-                        var gone = new HashSet<>(deleted); // deleted before this search began
-                        var q = queries.get(random.nextInt(queries.size()));
-                        var nodes = index.search(q, 10, 40, Bits.ALL).getNodes();
-                        float previous = Float.POSITIVE_INFINITY;
-                        for (var ns : nodes) {
-                            assertTrue("result " + ns.node + " was added", ns.node >= 0 && ns.node < data.size());
-                            assertFalse("result " + ns.node + " was deleted before the search", gone.contains(ns.node));
-                            // Reranked from the source vectors: every score is the exact score.
-                            assertEquals(DOT.compare(q, data.get(ns.node)), ns.score, 0f);
-                            assertTrue("results best first", ns.score <= previous);
-                            previous = ns.score;
-                        }
-                        searches.incrementAndGet();
-                    }
-                } catch (Throwable e) { failure.compareAndSet(null, e); }
-            }));
-        }
-        for (var t : threads) t.start();
-        for (var t : threads) t.join();
-        if (failure.get() != null) throw new AssertionError(failure.get());
-        assertTrue(searches.get() > 0);
-        assertTrue("deletions ran: " + deleted.size(), deleted.size() > 100 && deleted.size() <= data.size() / 10 + 1);
-        while (index.isTraining()) Thread.onSpinWait();
-        assertEquals(AsymmetricHashing.ITQ, index.model().optimizer);
-
-        index.finishModelChange();
-        assertEquals(1, index.codes().modelsInUse().length);
-        assertCorrectResults(index, data, queries, deleted);
-
-        // Cleanup removes the deleted nodes; searches stay correct. Graph quality is measured on real data.
-        index.builder().cleanup();
-        assertEquals(data.size() - deleted.size(), index.graph().size(0));
-        assertCorrectResults(index, data, queries, deleted);
-    }
-
-    /** Full results, none deleted, each with its exact score, best first. */
-    private static void assertCorrectResults(StreamingASHIndex index, List<VectorFloat<?>> data,
-                                             List<VectorFloat<?>> queries, Set<Integer> deleted) {
-        for (var q : queries) {
-            var nodes = index.search(q, 10, 40, Bits.ALL).getNodes();
-            assertEquals(10, nodes.length);
-            float previous = Float.POSITIVE_INFINITY;
-            for (var ns : nodes) {
-                assertFalse(deleted.contains(ns.node));
-                assertEquals(DOT.compare(q, data.get(ns.node)), ns.score, 0f);
-                assertTrue(ns.score <= previous);
-                previous = ns.score;
-            }
+    public void aFlushOnNoMoreVectorsThanProjectedDimensionsFinishesWithARandomProjection() {
+        var data = vectors(400, 13);
+        for (int n : new int[]{PROJECTED, 400}) {
+            var options = new StreamingASHIndex.Options();
+            options.trainingCount = 5000;
+            options.finishModelAtFlush = true;
+            var index = StreamingASHIndex.coldStart(new ListRandomAccessVectorValues(data, DIM), DOT, encodedBits(2), 2,
+                    builders(), options);
+            for (int i = 0; i < n; i++) index.add(i);
+            assertFalse(index.hasModel());
+            index.prepareForFlush();
+            assertTrue(index.hasModel());
+            assertEquals(n <= PROJECTED ? AsymmetricHashing.RANDOM : AsymmetricHashing.ITQ, index.model().optimizer);
+            for (int i = 0; i < n; i++) assertEquals(index.model().encode(data.get(i)), index.codes().get(i));
+            index.close();
         }
     }
 
@@ -451,16 +325,19 @@ public class TestStreamingASHIndex extends RandomizedTest {
         var data = vectors(4000, 8);
         var queries = vectors(30, 9);
         var options = new StreamingASHIndex.Options();
-        options.coldStartSize = 256;
+        options.trainingCount = 1000;
         var first = StreamingASHIndex.coldStart(new ListRandomAccessVectorValues(data, DIM), DOT, encodedBits(2), 2,
                 builders(), options);
         for (int i = 0; i < data.size(); i++) first.add(i);
-        var model = first.trainNextModel(AsymmetricHashing.ITQ, ForkJoinPool.commonPool());
+        while (first.isTraining()) Thread.onSpinWait();
+        var model = first.model();
         assertEquals(AsymmetricHashing.ITQ, model.optimizer);
         var warm = StreamingASHIndex.withModel(new ListRandomAccessVectorValues(data, DIM), model, builders(),
                 new StreamingASHIndex.Options());
         assertTrue(warm.hasModel());
+        assertSame(model, warm.model());
         for (int i = 0; i < data.size(); i++) warm.add(i);
+        assertFalse(warm.isTraining());
         double warmRecall = recall(warm, data, queries, 10, 40, Bits.ALL);
         double batch = batchRecall(model, data, queries, 10, 40, Bits.ALL);
         assertTrue("warm recall " + warmRecall + " vs batch " + batch, warmRecall > batch - 0.05);

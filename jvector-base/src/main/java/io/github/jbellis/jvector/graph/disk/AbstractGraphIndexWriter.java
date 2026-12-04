@@ -20,10 +20,12 @@ import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
+import io.github.jbellis.jvector.graph.disk.feature.InlineAffineInt8Vectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.disk.feature.PageAlignment;
+import io.github.jbellis.jvector.graph.disk.feature.SeparatedByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedFeature;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedNVQ;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedVectors;
@@ -321,8 +323,12 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
                 dimension = ((NVQ) features.get(FeatureId.NVQ_VECTORS)).dimension();
             } else if (features.containsKey(FeatureId.SEPARATED_VECTORS)) {
                 dimension = ((SeparatedVectors) features.get(FeatureId.SEPARATED_VECTORS)).dimension();
+            } else if (features.containsKey(FeatureId.SEPARATED_BYTE_VECTORS)) {
+                dimension = ((SeparatedByteVectors) features.get(FeatureId.SEPARATED_BYTE_VECTORS)).dimension();
             } else if (features.containsKey(FeatureId.SEPARATED_NVQ)) {
                 dimension = ((SeparatedNVQ) features.get(FeatureId.SEPARATED_NVQ)).dimension();
+            } else if (features.containsKey(FeatureId.INLINE_AINT8_VECTORS)) {
+                dimension = ((InlineAffineInt8Vectors) features.get(FeatureId.INLINE_AINT8_VECTORS)).dimension();
             } else {
                 throw new IllegalArgumentException("Inline or separated vector feature must be provided");
             }
