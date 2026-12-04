@@ -54,8 +54,13 @@ import java.util.function.Function;
  */
 @Experimental
 public final class StreamingPQIndex extends AbstractTrainedStreamingIndex<MutablePQVectors> {
-    /** Points per cluster in the default training count. */
-    public static final int DEFAULT_POINTS_PER_CLUSTER = 39;
+    /**
+     * Points per cluster in the default training count. k-means is commonly trained on 39 to 256 points per cluster
+     * (FAISS warns below 39 and samples at most 256). 64 gives each cluster well over the minimum while a cold index
+     * switches to codes early (16,384 vectors for 256 clusters); bulk training ({@link ProductQuantization#compute})
+     * still samples up to {@link ProductQuantization#MAX_PQ_TRAINING_SET_SIZE}.
+     */
+    public static final int DEFAULT_POINTS_PER_CLUSTER = 64;
 
     /** Settings for a streaming index; the defaults suit most data. */
     public static final class Options {
