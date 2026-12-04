@@ -22,6 +22,7 @@ import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
 import io.github.jbellis.jvector.graph.disk.feature.IndexSimilarity;
+import io.github.jbellis.jvector.graph.disk.feature.InlineAffineInt8Vectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
@@ -365,6 +366,8 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
                 dimension = ((SeparatedByteVectors) features.get(FeatureId.SEPARATED_BYTE_VECTORS)).dimension();
             } else if (features.containsKey(FeatureId.SEPARATED_NVQ)) {
                 dimension = ((SeparatedNVQ) features.get(FeatureId.SEPARATED_NVQ)).dimension();
+            } else if (features.containsKey(FeatureId.INLINE_AINT8_VECTORS)) {
+                dimension = ((InlineAffineInt8Vectors) features.get(FeatureId.INLINE_AINT8_VECTORS)).dimension();
             } else {
                 throw new IllegalArgumentException("Inline or separated vector feature must be provided");
             }
