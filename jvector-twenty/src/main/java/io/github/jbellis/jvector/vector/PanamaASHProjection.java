@@ -55,6 +55,13 @@ final class PanamaASHProjection implements VectorUtilSupport.AshProjection {
     private static final VectorShuffle<Short> SPREAD2;
     private static final VectorMask<Byte> FB_LANES = FB.indexInRange(0, F.length());
     private static final VectorMask<Short> FS_LANES = FS.indexInRange(0, F.length());
+    // Half-float decode constants as vectors: the scalar forms (lanewise or compare with a scalar) go through methods
+    // every vector shape shares, which some JVMs compile into their allocating fallback.
+    private static final IntVector HALF_BITS = IntVector.broadcast(I, 0xFFFF), HALF_SIGN = IntVector.broadcast(I, 0x8000),
+            HALF_EXPONENT = IntVector.broadcast(I, 31), HALF_MANTISSA = IntVector.broadcast(I, 0x3FF),
+            EXPONENT_REBIAS = IntVector.broadcast(I, 112), FLOAT_INFINITY_BITS = IntVector.broadcast(I, 0x7F800000),
+            TWO_TO_23_BITS = IntVector.broadcast(I, 0x4B000000), INT_ZERO = IntVector.zero(I);
+    private static final FloatVector TWO_TO_23 = FloatVector.broadcast(F, 0x1p23f), TWO_TO_MINUS_24 = FloatVector.broadcast(F, 0x1p-24f);
     static {
         int[] bytes = new int[FB.length()], shorts = new int[FS.length()];
         for (int i = 0; i < bytes.length; i++) bytes[i] = i / 4;
@@ -558,36 +565,36 @@ final class PanamaASHProjection implements VectorUtilSupport.AshProjection {
                         // Accumulators start from the first chunk's products, never from zero()
                         FloatVector a0, a1, a2, a3;
                         {
-                            var h = ShortVector.fromArray(FS, w, row + 0, FS_LANES).rearrange(SPREAD2).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFFFF);
-                            var sign = h.lanewise(VectorOperators.AND, 0x8000).lanewise(VectorOperators.LSHL, 16);
-                            var exponent = h.lanewise(VectorOperators.LSHR, 10).lanewise(VectorOperators.AND, 31);
-                            var mantissa = h.lanewise(VectorOperators.AND, 0x3FF);
-                            var bits = exponent.lanewise(VectorOperators.ADD, 112).lanewise(VectorOperators.LSHL, 23)
+                            var h = ShortVector.fromArray(FS, w, row + 0, FS_LANES).rearrange(SPREAD2).reinterpretAsInts().lanewise(VectorOperators.AND, HALF_BITS);
+                            var sign = h.lanewise(VectorOperators.AND, HALF_SIGN).lanewise(VectorOperators.LSHL, 16);
+                            var exponent = h.lanewise(VectorOperators.LSHR, 10).lanewise(VectorOperators.AND, HALF_EXPONENT);
+                            var mantissa = h.lanewise(VectorOperators.AND, HALF_MANTISSA);
+                            var bits = exponent.lanewise(VectorOperators.ADD, EXPONENT_REBIAS).lanewise(VectorOperators.LSHL, 23)
                                     .lanewise(VectorOperators.OR, mantissa.lanewise(VectorOperators.LSHL, 13)).lanewise(VectorOperators.OR, sign);
-                            bits = bits.blend(mantissa.lanewise(VectorOperators.LSHL, 13).lanewise(VectorOperators.OR, 0x7F800000).lanewise(VectorOperators.OR, sign),
-                                    exponent.compare(VectorOperators.EQ, 31));
-                            var subnormal = mantissa.lanewise(VectorOperators.OR, 0x4B000000).reinterpretAsFloats()
-                                    .lanewise(VectorOperators.SUB, 0x1p23f).lanewise(VectorOperators.MUL, 0x1p-24f)
+                            bits = bits.blend(mantissa.lanewise(VectorOperators.LSHL, 13).lanewise(VectorOperators.OR, FLOAT_INFINITY_BITS).lanewise(VectorOperators.OR, sign),
+                                    exponent.compare(VectorOperators.EQ, HALF_EXPONENT));
+                            var subnormal = mantissa.lanewise(VectorOperators.OR, TWO_TO_23_BITS).reinterpretAsFloats()
+                                    .lanewise(VectorOperators.SUB, TWO_TO_23).lanewise(VectorOperators.MUL, TWO_TO_MINUS_24)
                                     .reinterpretAsInts().lanewise(VectorOperators.OR, sign);
-                            var wv = bits.blend(subnormal, exponent.compare(VectorOperators.EQ, 0)).reinterpretAsFloats();
+                            var wv = bits.blend(subnormal, exponent.compare(VectorOperators.EQ, INT_ZERO)).reinterpretAsFloats();
                             a0 = wv.lanewise(VectorOperators.MUL, FloatVector.fromArray(F, x, 0));
                             a1 = wv.lanewise(VectorOperators.MUL, FloatVector.fromArray(F, x, x1));
                             a2 = wv.lanewise(VectorOperators.MUL, FloatVector.fromArray(F, x, x2));
                             a3 = wv.lanewise(VectorOperators.MUL, FloatVector.fromArray(F, x, x3));
                         }
                         for (i = F.length(); i < upper; i += F.length()) {
-                            var h = ShortVector.fromArray(FS, w, row + i, FS_LANES).rearrange(SPREAD2).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFFFF);
-                            var sign = h.lanewise(VectorOperators.AND, 0x8000).lanewise(VectorOperators.LSHL, 16);
-                            var exponent = h.lanewise(VectorOperators.LSHR, 10).lanewise(VectorOperators.AND, 31);
-                            var mantissa = h.lanewise(VectorOperators.AND, 0x3FF);
-                            var bits = exponent.lanewise(VectorOperators.ADD, 112).lanewise(VectorOperators.LSHL, 23)
+                            var h = ShortVector.fromArray(FS, w, row + i, FS_LANES).rearrange(SPREAD2).reinterpretAsInts().lanewise(VectorOperators.AND, HALF_BITS);
+                            var sign = h.lanewise(VectorOperators.AND, HALF_SIGN).lanewise(VectorOperators.LSHL, 16);
+                            var exponent = h.lanewise(VectorOperators.LSHR, 10).lanewise(VectorOperators.AND, HALF_EXPONENT);
+                            var mantissa = h.lanewise(VectorOperators.AND, HALF_MANTISSA);
+                            var bits = exponent.lanewise(VectorOperators.ADD, EXPONENT_REBIAS).lanewise(VectorOperators.LSHL, 23)
                                     .lanewise(VectorOperators.OR, mantissa.lanewise(VectorOperators.LSHL, 13)).lanewise(VectorOperators.OR, sign);
-                            bits = bits.blend(mantissa.lanewise(VectorOperators.LSHL, 13).lanewise(VectorOperators.OR, 0x7F800000).lanewise(VectorOperators.OR, sign),
-                                    exponent.compare(VectorOperators.EQ, 31));
-                            var subnormal = mantissa.lanewise(VectorOperators.OR, 0x4B000000).reinterpretAsFloats()
-                                    .lanewise(VectorOperators.SUB, 0x1p23f).lanewise(VectorOperators.MUL, 0x1p-24f)
+                            bits = bits.blend(mantissa.lanewise(VectorOperators.LSHL, 13).lanewise(VectorOperators.OR, FLOAT_INFINITY_BITS).lanewise(VectorOperators.OR, sign),
+                                    exponent.compare(VectorOperators.EQ, HALF_EXPONENT));
+                            var subnormal = mantissa.lanewise(VectorOperators.OR, TWO_TO_23_BITS).reinterpretAsFloats()
+                                    .lanewise(VectorOperators.SUB, TWO_TO_23).lanewise(VectorOperators.MUL, TWO_TO_MINUS_24)
                                     .reinterpretAsInts().lanewise(VectorOperators.OR, sign);
-                            var wv = bits.blend(subnormal, exponent.compare(VectorOperators.EQ, 0)).reinterpretAsFloats();
+                            var wv = bits.blend(subnormal, exponent.compare(VectorOperators.EQ, INT_ZERO)).reinterpretAsFloats();
                             a0 = wv.lanewise(VectorOperators.FMA, FloatVector.fromArray(F, x, i), a0);
                             a1 = wv.lanewise(VectorOperators.FMA, FloatVector.fromArray(F, x, x1 + i), a1);
                             a2 = wv.lanewise(VectorOperators.FMA, FloatVector.fromArray(F, x, x2 + i), a2);

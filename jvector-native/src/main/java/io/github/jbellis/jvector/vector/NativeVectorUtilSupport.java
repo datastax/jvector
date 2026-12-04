@@ -581,10 +581,10 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
             IntVector lanesBase = IntVector.fromArray(PAIR_INTS, dimBase, j);
             ((IntVector) ByteVector.fromMemorySegment(PAIR_BYTES, c1, o1 + j, ByteOrder.LITTLE_ENDIAN)
                     .convertShape(VectorOperators.B2I, PAIR_INTS, 0))
-                    .lanewise(VectorOperators.AND, 0xff).lanewise(VectorOperators.ADD, lanesBase).intoArray(indices, 0);
+                    .lanewise(VectorOperators.AND, PAIR_BYTE_MASK).lanewise(VectorOperators.ADD, lanesBase).intoArray(indices, 0);
             ((IntVector) ByteVector.fromMemorySegment(PAIR_BYTES, c2, o2 + j, ByteOrder.LITTLE_ENDIAN)
                     .convertShape(VectorOperators.B2I, PAIR_INTS, 0))
-                    .lanewise(VectorOperators.AND, 0xff).lanewise(VectorOperators.ADD, lanesBase).intoArray(indices, PAIR_LANES);
+                    .lanewise(VectorOperators.AND, PAIR_BYTE_MASK).lanewise(VectorOperators.ADD, lanesBase).intoArray(indices, PAIR_LANES);
             FloatVector x = FloatVector.fromArray(PAIR_FLOATS, cb, 0, indices, 0);
             FloatVector y = FloatVector.fromArray(PAIR_FLOATS, cb, 0, indices, PAIR_LANES);
             if (dot) {
