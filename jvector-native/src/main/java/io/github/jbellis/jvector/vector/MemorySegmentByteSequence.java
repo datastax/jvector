@@ -76,7 +76,7 @@ public class MemorySegmentByteSequence implements ByteSequence<MemorySegment> {
     @Override
     public void copyFrom(ByteSequence<?> src, int srcOffset, int destOffset, int length) {
         MemorySegmentByteSequence csrc = (MemorySegmentByteSequence) src;
-        segment.asSlice(destOffset, length).copyFrom(csrc.segment.asSlice(srcOffset));
+        segment.asSlice(destOffset, length).copyFrom(csrc.segment.asSlice(srcOffset, length));
     }
 
     @Override
