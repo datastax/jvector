@@ -87,6 +87,7 @@ nav:
           - Performance: ash-performance.md
       - NVQ (reranking): nvq.md
       - Binary quantization (BQ): bq.md
+      - Affine INT8 graphs: aint8.md
   - Benchmarking:
       - Running benchmarks: benchmarking.md
       - BenchYAML guide: benchyaml-guide.md

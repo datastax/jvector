@@ -12,6 +12,7 @@ its encoding and its scoring kernels differ.
 | INT8 | `StreamingExactIndex.forBytes` |
 | PQ | `StreamingPQIndex` |
 | ASH | `StreamingASHIndex` |
+| Affine INT8 (AINT8) | `StreamingAffineInt8Index` |
 
 ## How an index is built
 
@@ -41,6 +42,7 @@ Hierarchical and flat graphs are both supported: the index builds with the calle
 | INT8 | none | none: never switches | nothing |
 | PQ | codebooks, trained once on the sample | 64 vectors per cluster (16,384 for 256 clusters) | the codebooks (`model()`) |
 | ASH | projection, ITQ trained once on the sample | 10 × the dimension | the trained model (`model()`) |
+| AINT8 | the mean of the sample (of unit-length vectors for COSINE) | 1,024 | the running mean of every vector added, combined with the mean the index started from (`model()`) |
 
 Why these counts: each is enough to train the model well, and no more, since the index scores
 exactly until it is reached.
@@ -51,6 +53,9 @@ exactly until it is reached.
 - **ASH**: 10 times the dimension is the training size of the ASH paper (M. Tepper and T. Willke,
   [arXiv:2606.07870](https://arxiv.org/abs/2606.07870), Section 3): 10x oversampling, enough for the
   cross-covariance the projection is learned from to converge to its expected value.
+- **AINT8**: the mean of 1,024 vectors estimates each dimension's mean to about 1/32 of its
+  standard deviation. Centering only removes what the vectors share, and scores are correct for any
+  fixed mean, so more vectors would only delay the switch.
 
 Each count is set with the type's `Options.trainingCount`. A caller that restarts without a model
 starts its first index cold. With `finishModelAtFlush`, an index that never reached its count
@@ -59,21 +64,21 @@ with a random projection when it has no more vectors than projected dimensions.
 
 ## Supported configurations
 
-| Capability | FP | INT8 | PQ | ASH | BQ |
-| --- | --- | --- | --- | --- | --- |
-| Bulk build | yes | yes | yes | yes | yes |
-| Incremental build primitives | yes | yes | yes | yes | yes |
-| Streaming index | yes | yes | yes | yes | no |
-| In memory: graph on the vectors in RAM | yes | yes | n/a | n/a | n/a |
-| On disk: own vectors inline | yes | yes | n/a | n/a | n/a |
-| On disk: vectors separated | yes | yes | n/a | n/a | n/a |
-| On disk: neighbors' codes fused | n/a | n/a | yes | yes | no |
-| Codes in RAM beside an on-disk graph | n/a | n/a | yes | yes | yes |
-| On-disk compactor | yes | not yet | yes | yes (fused) | no |
+| Capability | FP | INT8 | PQ | ASH | AINT8 | BQ |
+| --- | --- | --- | --- | --- | --- | --- |
+| Bulk build | yes | yes | yes | yes | yes | yes |
+| Incremental build primitives | yes | yes | yes | yes | yes | yes |
+| Streaming index | yes | yes | yes | yes | yes | no |
+| In memory: graph on the vectors in RAM | yes | yes | n/a | n/a | yes | n/a |
+| On disk: own vectors inline | yes | yes | n/a | n/a | yes (for reranking) | n/a |
+| On disk: vectors separated | yes | yes | n/a | n/a | no | n/a |
+| On disk: neighbors' codes fused | n/a | n/a | yes | yes | never | no |
+| Codes in RAM beside an on-disk graph | n/a | n/a | yes | yes | yes | yes |
+| On-disk compactor | yes | not yet | yes | yes (fused) | not yet | no |
 
-On disk, inline FP and NVQ vectors rerank searches scored by codes (`rerankerFor`); INT8
+On disk, inline FP, NVQ and AINT8 vectors rerank searches scored by codes (`rerankerFor`); INT8
 vectors rerank with an INT8 query (`byteVectorRerankerFor`). Separated vectors are not used for
-reranking. INT8 vectors, inline or separated, need on-disk format 7.
+reranking. INT8 vectors, inline or separated, and inline AINT8 rows need on-disk format 7.
 
 The live type and the on-disk type are independent: a streaming index of any type may be written
 in any on-disk layout, encoded from the caller's vectors.
