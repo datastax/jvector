@@ -17,7 +17,11 @@
 package io.github.jbellis.jvector.graph;
 
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
+import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
+import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.quantization.ASHVectors;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
+import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
@@ -28,6 +32,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
@@ -129,10 +135,7 @@ class StreamingInPlaceTest {
         for (var q : queries) {
             var nodes = index.search(q, 10, 60, Bits.ALL).getNodes();
             assertEquals(10, nodes.length, where);
-            List<Integer> order = new ArrayList<>();
-            for (int i = 0; i < SIZE; i++) if (!gone.contains(i)) order.add(i);
-            order.sort((a, b) -> Float.compare(vsf.compare(q, vectors.get(b)), vsf.compare(q, vectors.get(a))));
-            var expected = new HashSet<>(order.subList(0, 10));
+            var expected = exactTop(q, vsf, gone);
             float previous = Float.POSITIVE_INFINITY;
             for (var ns : nodes) {
                 assertFalse(gone.contains(ns.node), where);
@@ -141,6 +144,51 @@ class StreamingInPlaceTest {
                 previous = ns.score;
                 if (expected.contains(ns.node)) hits++;
             }
+        }
+        return hits / (10.0 * queries.size());
+    }
+
+    /** The 10 nearest vectors to {@code q}, none deleted. */
+    private static Set<Integer> exactTop(VectorFloat<?> q, VectorSimilarityFunction vsf, Set<Integer> gone) {
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < SIZE; i++) if (!gone.contains(i)) order.add(i);
+        order.sort((a, b) -> Float.compare(vsf.compare(q, vectors.get(b)), vsf.compare(q, vectors.get(a))));
+        return new HashSet<>(order.subList(0, 10));
+    }
+
+    /**
+     * Recall of a plain builder over the trained index's own model: every vector encoded on the heap, added in one
+     * pass in the same order with the same deletions and graph settings, and searched the same way (codes, reranked
+     * exactly). The reference a streamed index is held to, so the check does not depend on the training's randomness.
+     */
+    private static double referenceRecall(AbstractTrainedStreamingIndex<?> index, VectorSimilarityFunction vsf,
+                                          Set<Integer> gone, boolean hierarchy) {
+        var heap = new ListRandomAccessVectorValues(vectors, DIM);
+        BuildScoreProvider scores;
+        Function<VectorFloat<?>, ScoreFunction.ApproximateScoreFunction> query;
+        if (index instanceof StreamingPQIndex) {
+            var codes = (PQVectors) ((StreamingPQIndex) index).model().encodeAll(heap);
+            scores = BuildScoreProvider.pqBuildScoreProvider(vsf, codes);
+            query = q -> codes.precomputedScoreFunctionFor(q, vsf);
+        } else {
+            var codes = (ASHVectors) ((StreamingASHIndex) index).model().encodeAll(heap);
+            scores = BuildScoreProvider.ashBuildScoreProvider(codes);
+            query = q -> codes.precomputedScoreFunctionFor(q, vsf);
+        }
+        var builder = builders(hierarchy).apply(scores);
+        for (int i = 0; i < SIZE; i++) builder.addGraphNode(i, scores.searchProviderFor(i));
+        for (int node : gone) builder.markNodeDeleted(node);
+        int hits = 0;
+        try (var searcher = new GraphSearcher(builder.getGraph())) {
+            for (var q : queries) {
+                var expected = exactTop(q, vsf, gone);
+                var provider = new DefaultSearchScoreProvider(query.apply(q), heap.rerankerFor(q, vsf));
+                for (var ns : searcher.search(provider, 10, 60, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY,
+                        Bits.ALL).getNodes())
+                    if (expected.contains(ns.node)) hits++;
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
         return hits / (10.0 * queries.size());
     }
@@ -201,11 +249,17 @@ class StreamingInPlaceTest {
                             assertEquals(vsf.compare(q, vectors.get(ns.node)), ns.score, 1e-5f, where);
                         }
                     }
-                    // Past the training count: codes, reranked in place.
-                    gone.addAll(addAndDelete(index, 1000, SIZE));
+                    // Past the training count: codes, reranked in place. Waiting for the model as soon as the count is
+                    // reached makes every run link the same nodes with exact scores and the rest with codes.
+                    gone.addAll(addAndDelete(index, 1000, 1500));
+                    assertTrue(index.isTraining(), where);
                     awaitTraining(index);
                     assertTrue(index.hasModel(), where);
-                    assertTrue(check(index, vsf, gone, where) > 0.6, where);
+                    gone.addAll(addAndDelete(index, 1500, SIZE));
+                    double streamed = check(index, vsf, gone, where);
+                    double reference = referenceRecall(index, vsf, gone, index instanceof StreamingPQIndex);
+                    assertTrue(streamed > reference - 0.05,
+                               where + ": recall " + streamed + " vs " + reference + " for one pass over the same codes");
                     index.prepareForFlush();
                     index.builder().cleanup();
                     check(index, vsf, gone, where + " after cleanup");
