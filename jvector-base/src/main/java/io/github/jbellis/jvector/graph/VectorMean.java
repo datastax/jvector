@@ -195,6 +195,20 @@ public final class VectorMean {
             }
         }
 
+        /** Adds {@code vector} times {@code scale}, as {@link #accept(VectorFloat)} adds a vector. */
+        public void accept(VectorFloat<?> vector, float scale) {
+            if (vector.length() != dimension) throw new IllegalArgumentException("Vector dimension mismatch");
+            for (int d = 0; d < dimension; d++) {
+                if (!Float.isFinite(vector.get(d))) throw new IllegalArgumentException("Non-finite vector component");
+            }
+            var partial = local.get();
+            synchronized (partial) {
+                double[] sum = partial.sum;
+                for (int d = 0; d < dimension; d++) sum[d] += (double) vector.get(d) * scale;
+                partial.count++;
+            }
+        }
+
         /** The heap the sums take: one per thread that has added a vector, each kept for the life of the mean. */
         public long ramBytesUsed() {
             long perPartial = PARTIAL_BYTES + RamUsageEstimator.sizeOfArray(dimension, Double.BYTES) + QUEUE_NODE_BYTES;
