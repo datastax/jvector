@@ -91,6 +91,7 @@ nav:
       - BenchYAML guide: benchyaml-guide.md
       - Reproducing ASH versus PQ: ash-pq-benchmark.md
       - Vector prefetching benchmark: vector-prefetch-benchmark.md
+      - Randomized stress testing: stress-testing.md
   - Design notes:
       - ASH query batching: ash-query-batching-design.md
       - Native ASH projection: native-ash-preparation.md
