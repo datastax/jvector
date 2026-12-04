@@ -79,6 +79,27 @@ class Panama22VectorUtilSupport extends PanamaVectorUtilSupport {
     }
 
     @Override
+    public float dotProduct(long a, long b, ByteOrder order, int length) {
+        if (!IN_PLACE) throw inPlaceUnavailable();
+        return order == ByteOrder.BIG_ENDIAN ? PanamaInPlaceKernels.dotProductStoredBE(a, 0, b, 0, length)
+                : PanamaInPlaceKernels.dotProductStoredLE(a, 0, b, 0, length);
+    }
+
+    @Override
+    public float cosine(long a, long b, ByteOrder order, int length) {
+        if (!IN_PLACE) throw inPlaceUnavailable();
+        return order == ByteOrder.BIG_ENDIAN ? PanamaInPlaceKernels.cosineStoredBE(a, 0, b, 0, length)
+                : PanamaInPlaceKernels.cosineStoredLE(a, 0, b, 0, length);
+    }
+
+    @Override
+    public float squareDistance(long a, long b, ByteOrder order, int length) {
+        if (!IN_PLACE) throw inPlaceUnavailable();
+        return order == ByteOrder.BIG_ENDIAN ? PanamaInPlaceKernels.squareDistanceStoredBE(a, 0, b, 0, length)
+                : PanamaInPlaceKernels.squareDistanceStoredLE(a, 0, b, 0, length);
+    }
+
+    @Override
     public void dotProduct(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
         if (!IN_PLACE) throw inPlaceUnavailable();
         if (targetOrder == ByteOrder.BIG_ENDIAN) PanamaInPlaceKernels.dotProductBE(q, targets, count, results);

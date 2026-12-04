@@ -186,7 +186,7 @@ class InPlaceGraphScoringTest {
         var source = new OffHeapVectors(ByteOrder.BIG_ENDIAN, false, false);
         var bsp = BuildScoreProvider.randomAccessScoreProvider(source, vsf);
         if (VectorUtil.supportsInPlaceScoring()) {
-            assertEquals("InPlaceValuesScoreFunction", bsp.diversityScoreFunctionFor(1).getClass().getSimpleName());
+            assertEquals("InPlacePairScoreFunction", bsp.diversityScoreFunctionFor(1).getClass().getSimpleName());
             assertEquals("InPlaceValuesScoreFunction", bsp.searchProviderFor(vectors.get(1)).scoreFunction().getClass().getSimpleName());
             assertEquals(InPlaceVectorValues.class, source.rerankerFor(vectors.get(1), vsf).getClass().getEnclosingClass());
         } else {
@@ -298,25 +298,49 @@ class InPlaceGraphScoringTest {
         return top;
     }
 
-    /** The anchor of a build score function is read once, whatever the number of comparisons. */
+    /**
+     * A diversity check reads no vector: its anchor is read in place too. A search from a node copies its anchor once,
+     * whatever the number of comparisons, and so does a diversity check whose anchor has no address.
+     */
     @Test
-    void anchorReadOnceInPlace() {
+    void diversityChecksCopyNoVector() {
         if (!VectorUtil.supportsInPlaceScoring()) return;
-        int[] reads = {0};
-        var counting = new OffHeapVectors(ByteOrder.LITTLE_ENDIAN, false, false) {
-            @Override public void getVectorInto(int node, VectorFloat<?> destination, int offset) {
-                reads[0]++;
-                super.getVectorInto(node, destination, offset);
+        for (boolean someUnstored : new boolean[]{false, true}) {
+            int[] reads = {0};
+            var counting = new OffHeapVectors(ByteOrder.BIG_ENDIAN, false, someUnstored) {
+                @Override public void getVectorInto(int node, VectorFloat<?> destination, int offset) {
+                    reads[0]++;
+                    super.getVectorInto(node, destination, offset);
+                }
+                @Override public VectorFloat<?> getVector(int node) {
+                    reads[0]++;
+                    return super.getVector(node);
+                }
+            };
+            var bsp = BuildScoreProvider.randomAccessScoreProvider(counting, VectorSimilarityFunction.EUCLIDEAN);
+            String where = someUnstored ? "some unstored" : "all stored";
+            var diversity = bsp.diversityScoreFunctionFor(0);
+            for (int node = 1; node < SIZE; node++) {
+                if (!someUnstored || node % 5 != 3) diversity.similarityTo(node);
             }
-            @Override public VectorFloat<?> getVector(int node) {
-                reads[0]++;
-                return super.getVector(node);
+            assertEquals(0, reads[0], where + ": a diversity check with a stored anchor reads every vector in place");
+            assertNotEquals(0f, diversity.similarityTo(1));
+
+            reads[0] = 0;
+            var search = bsp.searchProviderFor(0).scoreFunction();
+            for (int node = 1; node < SIZE; node++) {
+                if (!someUnstored || node % 5 != 3) search.similarityTo(node);
             }
-        };
-        var sf = BuildScoreProvider.randomAccessScoreProvider(counting, VectorSimilarityFunction.EUCLIDEAN)
-                .diversityScoreFunctionFor(0);
-        for (int node = 1; node < SIZE; node++) sf.similarityTo(node);
-        assertEquals(1, reads[0], "stored vectors are read in place; only the anchor is copied");
-        assertNotEquals(0f, sf.similarityTo(1));
+            assertEquals(1, reads[0], where + ": a search from a node copies only its anchor");
+
+            if (someUnstored) {
+                reads[0] = 0;
+                var unstoredAnchor = bsp.diversityScoreFunctionFor(3);
+                for (int node = 0; node < SIZE; node++) {
+                    if (node % 5 != 3) unstoredAnchor.similarityTo(node);
+                }
+                assertEquals(1, reads[0], "a diversity check with an unstored anchor copies only its anchor");
+            }
+        }
     }
 }

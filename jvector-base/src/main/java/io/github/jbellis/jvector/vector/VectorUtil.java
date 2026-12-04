@@ -189,6 +189,39 @@ public final class VectorUtil {
   }
 
   /**
+   * Returns the dot product of the {@code length} floats stored at native addresses {@code a} and {@code b}, both in
+   * {@code order}, with no alignment required: two vectors of one store, both read in place. The caller keeps them
+   * readable for the call.
+   *
+   * @throws IllegalArgumentException if {@code a} or {@code b} is not positive.
+   */
+  public static float dotProduct(long a, long b, ByteOrder order, int length) {
+    checkAddress(a);
+    checkAddress(b);
+    float r = impl.dotProduct(a, b, order, length);
+    assert Float.isFinite(r) : String.format("dotProduct(%s, %s) = %s", a, b, r);
+    return r;
+  }
+
+  /** {@link #cosine(VectorFloat, VectorFloat)} of two vectors stored in place; see {@link #dotProduct(long, long, ByteOrder, int)}. */
+  public static float cosine(long a, long b, ByteOrder order, int length) {
+    checkAddress(a);
+    checkAddress(b);
+    float r = impl.cosine(a, b, order, length);
+    assert Float.isFinite(r) : String.format("cosine(%s, %s) = %s", a, b, r);
+    return r;
+  }
+
+  /** {@link #squareL2Distance(VectorFloat, VectorFloat)} of two vectors stored in place; see {@link #dotProduct(long, long, ByteOrder, int)}. */
+  public static float squareL2Distance(long a, long b, ByteOrder order, int length) {
+    checkAddress(a);
+    checkAddress(b);
+    float r = impl.squareDistance(a, b, order, length);
+    assert Float.isFinite(r) : String.format("squareDistance(%s, %s) = %s", a, b, r);
+    return r;
+  }
+
+  /**
    * The bulk form of {@link #dotProduct(VectorFloat, long, ByteOrder)}: {@code results[i]} receives the dot product of
    * {@code q} and the vector stored at {@code targets[i]}, for each {@code i < count}. A target of 0 or less is
    * skipped and its result left unchanged, for the caller to score another way.

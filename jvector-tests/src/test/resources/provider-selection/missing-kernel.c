@@ -31,6 +31,9 @@ void euclidean_f32(void) {}
 void cosine_f32_be(void) {}
 void dot_product_f32_be(void) {}
 void euclidean_f32_be(void) {}
+void cosine_f32_be_be(void) {}
+void dot_product_f32_be_be(void) {}
+void euclidean_f32_be_be(void) {}
 void cosine_f32_x2(void) {}
 void dot_product_f32_x2(void) {}
 void euclidean_f32_x2(void) {}

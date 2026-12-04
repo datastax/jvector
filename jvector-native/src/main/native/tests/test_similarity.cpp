@@ -254,16 +254,18 @@ TEST_P(SimilarityTest, StoredVectorsMatchPlain)
     using Single = float (*)(const float*, size_t, const float*, size_t, size_t);
     const Single singlePlain[] = {dot_product_f32, euclidean_f32, cosine_f32};
     const Single singleBigEndian[] = {dot_product_f32_be, euclidean_f32_be, cosine_f32_be};
+    const Single singleBothBigEndian[] = {dot_product_f32_be_be, euclidean_f32_be_be, cosine_f32_be_be};
     const size_t n = GetParam().length;
     auto q = make_vec(n, 0.7f);
     auto t0 = make_vec(n, 1.3f);
     auto t1 = make_vec(n, -0.9f);
     for (size_t misalign = 0; misalign < 4; ++misalign) {
-        std::vector<unsigned char> b0, b1, l0, l1;
+        std::vector<unsigned char> b0, b1, l0, l1, bq;
         const float* be0 = store_floats(b0, t0, misalign, true);
         const float* be1 = store_floats(b1, t1, 3 - misalign, true);
         const float* le0 = store_floats(l0, t0, misalign, false);
         const float* le1 = store_floats(l1, t1, 3 - misalign, false);
+        const float* beq = store_floats(bq, q, (misalign + 1) % 4, true);
         for (int k = 0; k < 3; ++k) {
             const uint64_t want = plain[k](q.data(), t0.data(), t1.data(), n);
             EXPECT_EQ(want, plain[k](q.data(), le0, le1, n)) << "kernel " << k << " misalign " << misalign;
@@ -271,6 +273,7 @@ TEST_P(SimilarityTest, StoredVectorsMatchPlain)
             const uint32_t single = float_bits(singlePlain[k](q.data(), 0, t0.data(), 0, n));
             EXPECT_EQ(single, float_bits(singlePlain[k](q.data(), 0, le0, 0, n))) << "single " << k << " misalign " << misalign;
             EXPECT_EQ(single, float_bits(singleBigEndian[k](q.data(), 0, be0, 0, n))) << "single " << k << " misalign " << misalign;
+            EXPECT_EQ(single, float_bits(singleBothBigEndian[k](beq, 0, be0, 0, n))) << "both stored " << k << " misalign " << misalign;
             EXPECT_EQ(single, static_cast<uint32_t>(want)) << "single " << k << " vs x2";
         }
     }

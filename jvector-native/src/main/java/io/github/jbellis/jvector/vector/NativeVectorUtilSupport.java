@@ -890,6 +890,30 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
     }
 
     @Override
+    public float squareDistance(long a, long b, ByteOrder order, int length) {
+        // Two stored vectors: little-endian ones go to the plain kernel at their addresses.
+        return order == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.euclidean_f32_be_be(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.euclidean_f32(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public float cosine(long a, long b, ByteOrder order, int length) {
+        // Two stored vectors: little-endian ones go to the plain kernel at their addresses.
+        return order == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.cosine_f32_be_be(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.cosine_f32(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public float dotProduct(long a, long b, ByteOrder order, int length) {
+        // Two stored vectors: little-endian ones go to the plain kernel at their addresses.
+        return order == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.dot_product_f32_be_be(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.dot_product_f32(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
     public float dotProduct(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
         return bOrder == ByteOrder.BIG_ENDIAN
                 ? NativeSimdOps.dot_product_f32_be(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,

@@ -275,7 +275,7 @@ struct SwappedOrderLoad {
 // full-width ScalableTag path and the HWY_CAPPED fast paths.
 // The 4x unrolled loop hides FMA latency; for capped tags the loop body
 // is never entered for small sizes and the single-vector path handles them.
-template <class LoadB = NativeOrderLoad, class Tag>
+template <class LoadB = NativeOrderLoad, class LoadA = NativeOrderLoad, class Tag>
 HWY_INLINE float DotProductImpl(Tag tag, const float *a, const float *b, size_t size)
 {
     const size_t lanes = hn::Lanes(tag);
@@ -283,17 +283,17 @@ HWY_INLINE float DotProductImpl(Tag tag, const float *a, const float *b, size_t 
     auto acc2 = hn::Zero(tag), acc3 = hn::Zero(tag);
     size_t ii = 0;
     for (; ii + 4 * lanes <= size; ii += 4 * lanes) {
-        acc0 = hn::MulAdd(hn::LoadU(tag, a + ii + 0*lanes), LoadB::LoadU(tag, b + ii + 0*lanes), acc0);
-        acc1 = hn::MulAdd(hn::LoadU(tag, a + ii + 1*lanes), LoadB::LoadU(tag, b + ii + 1*lanes), acc1);
-        acc2 = hn::MulAdd(hn::LoadU(tag, a + ii + 2*lanes), LoadB::LoadU(tag, b + ii + 2*lanes), acc2);
-        acc3 = hn::MulAdd(hn::LoadU(tag, a + ii + 3*lanes), LoadB::LoadU(tag, b + ii + 3*lanes), acc3);
+        acc0 = hn::MulAdd(LoadA::LoadU(tag, a + ii + 0*lanes), LoadB::LoadU(tag, b + ii + 0*lanes), acc0);
+        acc1 = hn::MulAdd(LoadA::LoadU(tag, a + ii + 1*lanes), LoadB::LoadU(tag, b + ii + 1*lanes), acc1);
+        acc2 = hn::MulAdd(LoadA::LoadU(tag, a + ii + 2*lanes), LoadB::LoadU(tag, b + ii + 2*lanes), acc2);
+        acc3 = hn::MulAdd(LoadA::LoadU(tag, a + ii + 3*lanes), LoadB::LoadU(tag, b + ii + 3*lanes), acc3);
     }
     auto acc = hn::Add(hn::Add(acc0, acc1), hn::Add(acc2, acc3));
     for (; ii + lanes <= size; ii += lanes) {
-        acc = hn::MulAdd(hn::LoadU(tag, a + ii), LoadB::LoadU(tag, b + ii), acc);
+        acc = hn::MulAdd(LoadA::LoadU(tag, a + ii), LoadB::LoadU(tag, b + ii), acc);
     }
     if (ii < size) {
-        acc = hn::MulAdd(hn::LoadN(tag, a + ii, size - ii),
+        acc = hn::MulAdd(LoadA::LoadN(tag, a + ii, size - ii),
                          LoadB::LoadN(tag, b + ii, size - ii), acc);
     }
     return hn::ReduceSum(tag, acc);
@@ -301,7 +301,7 @@ HWY_INLINE float DotProductImpl(Tag tag, const float *a, const float *b, size_t 
 
 // L2 square distance kernel templated on the Highway tag type, shared by
 // the full-width ScalableTag path and the HWY_CAPPED fast paths.
-template <class LoadB = NativeOrderLoad, class Tag>
+template <class LoadB = NativeOrderLoad, class LoadA = NativeOrderLoad, class Tag>
 HWY_INLINE float L2SquareDistanceImpl(Tag tag, const float *a, const float *b, size_t size)
 {
     const size_t lanes = hn::Lanes(tag);
@@ -309,10 +309,10 @@ HWY_INLINE float L2SquareDistanceImpl(Tag tag, const float *a, const float *b, s
     auto acc2 = hn::Zero(tag), acc3 = hn::Zero(tag);
     size_t ii = 0;
     for (; ii + 4 * lanes <= size; ii += 4 * lanes) {
-        auto d0 = hn::Sub(hn::LoadU(tag, a + ii + 0*lanes), LoadB::LoadU(tag, b + ii + 0*lanes));
-        auto d1 = hn::Sub(hn::LoadU(tag, a + ii + 1*lanes), LoadB::LoadU(tag, b + ii + 1*lanes));
-        auto d2 = hn::Sub(hn::LoadU(tag, a + ii + 2*lanes), LoadB::LoadU(tag, b + ii + 2*lanes));
-        auto d3 = hn::Sub(hn::LoadU(tag, a + ii + 3*lanes), LoadB::LoadU(tag, b + ii + 3*lanes));
+        auto d0 = hn::Sub(LoadA::LoadU(tag, a + ii + 0*lanes), LoadB::LoadU(tag, b + ii + 0*lanes));
+        auto d1 = hn::Sub(LoadA::LoadU(tag, a + ii + 1*lanes), LoadB::LoadU(tag, b + ii + 1*lanes));
+        auto d2 = hn::Sub(LoadA::LoadU(tag, a + ii + 2*lanes), LoadB::LoadU(tag, b + ii + 2*lanes));
+        auto d3 = hn::Sub(LoadA::LoadU(tag, a + ii + 3*lanes), LoadB::LoadU(tag, b + ii + 3*lanes));
         acc0 = hn::MulAdd(d0, d0, acc0);
         acc1 = hn::MulAdd(d1, d1, acc1);
         acc2 = hn::MulAdd(d2, d2, acc2);
@@ -320,11 +320,11 @@ HWY_INLINE float L2SquareDistanceImpl(Tag tag, const float *a, const float *b, s
     }
     auto acc = hn::Add(hn::Add(acc0, acc1), hn::Add(acc2, acc3));
     for (; ii + lanes <= size; ii += lanes) {
-        auto d = hn::Sub(hn::LoadU(tag, a + ii), LoadB::LoadU(tag, b + ii));
+        auto d = hn::Sub(LoadA::LoadU(tag, a + ii), LoadB::LoadU(tag, b + ii));
         acc = hn::MulAdd(d, d, acc);
     }
     if (ii < size) {
-        auto d = hn::Sub(hn::LoadN(tag, a + ii, size - ii), LoadB::LoadN(tag, b + ii, size - ii));
+        auto d = hn::Sub(LoadA::LoadN(tag, a + ii, size - ii), LoadB::LoadN(tag, b + ii, size - ii));
         acc = hn::MulAdd(d, d, acc);
     }
     return hn::ReduceSum(tag, acc);
@@ -332,21 +332,21 @@ HWY_INLINE float L2SquareDistanceImpl(Tag tag, const float *a, const float *b, s
 
 // Cosine distance kernel templated on the Highway tag type, shared by
 // the full-width ScalableTag path and the HWY_CAPPED fast paths.
-template <class LoadB = NativeOrderLoad, class Tag>
+template <class LoadB = NativeOrderLoad, class LoadA = NativeOrderLoad, class Tag>
 HWY_INLINE float CosineDistanceImpl(Tag tag, const float *a, const float *b, size_t size)
 {
     const size_t lanes = hn::Lanes(tag);
     auto sum_ab = hn::Zero(tag), sum_aa = hn::Zero(tag), sum_bb = hn::Zero(tag);
     size_t ii = 0;
     for (; ii + lanes <= size; ii += lanes) {
-        auto va = hn::LoadU(tag, a + ii);
+        auto va = LoadA::LoadU(tag, a + ii);
         auto vb = LoadB::LoadU(tag, b + ii);
         sum_ab = hn::MulAdd(va, vb, sum_ab);
         sum_aa = hn::MulAdd(va, va, sum_aa);
         sum_bb = hn::MulAdd(vb, vb, sum_bb);
     }
     if (ii < size) {
-        auto va = hn::LoadN(tag, a + ii, size - ii);
+        auto va = LoadA::LoadN(tag, a + ii, size - ii);
         auto vb = LoadB::LoadN(tag, b + ii, size - ii);
         sum_ab = hn::MulAdd(va, vb, sum_ab);
         sum_aa = hn::MulAdd(va, va, sum_aa);
@@ -361,7 +361,7 @@ HWY_INLINE float CosineDistanceImpl(Tag tag, const float *a, const float *b, siz
 // Short-vector fast paths: when the register width is wider than the vector
 // (e.g. a 4-element input on AVX-512), using the full register wastes lanes
 // and can hurt latency.  Capped tags keep execution in narrow registers.
-template <class LoadB = NativeOrderLoad>
+template <class LoadB = NativeOrderLoad, class LoadA = NativeOrderLoad>
 HWY_INLINE float DotProduct(const float *a,
                             size_t aoffset,
                             const float *b,
@@ -371,30 +371,30 @@ HWY_INLINE float DotProduct(const float *a,
     a += aoffset;
     b += boffset;
 #if HWY_MAX_BYTES > 16
-    if (length <= 4) { return DotProductImpl<LoadB>(HWY_CAPPED(float, 4){}, a, b, length); }
+    if (length <= 4) { return DotProductImpl<LoadB, LoadA>(HWY_CAPPED(float, 4){}, a, b, length); }
 #if HWY_MAX_BYTES > 32
-    if (length <= 8) { return DotProductImpl<LoadB>(HWY_CAPPED(float, 8){}, a, b, length); }
+    if (length <= 8) { return DotProductImpl<LoadB, LoadA>(HWY_CAPPED(float, 8){}, a, b, length); }
 #endif
 #endif
-    return DotProductImpl<LoadB>(hn::ScalableTag<float>{}, a, b, length);
+    return DotProductImpl<LoadB, LoadA>(hn::ScalableTag<float>{}, a, b, length);
 }
 
-template <class LoadB = NativeOrderLoad>
+template <class LoadB = NativeOrderLoad, class LoadA = NativeOrderLoad>
 HWY_INLINE float CosineDistance(
         const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
 {
     const float *ap = a + aoffset;
     const float *bp = b + boffset;
 #if HWY_MAX_BYTES > 16
-    if (length <= 4) { return CosineDistanceImpl<LoadB>(HWY_CAPPED(float, 4){}, ap, bp, length); }
+    if (length <= 4) { return CosineDistanceImpl<LoadB, LoadA>(HWY_CAPPED(float, 4){}, ap, bp, length); }
 #if HWY_MAX_BYTES > 32
-    if (length <= 8) { return CosineDistanceImpl<LoadB>(HWY_CAPPED(float, 8){}, ap, bp, length); }
+    if (length <= 8) { return CosineDistanceImpl<LoadB, LoadA>(HWY_CAPPED(float, 8){}, ap, bp, length); }
 #endif
 #endif
-    return CosineDistanceImpl<LoadB>(hn::ScalableTag<float>{}, ap, bp, length);
+    return CosineDistanceImpl<LoadB, LoadA>(hn::ScalableTag<float>{}, ap, bp, length);
 }
 
-template <class LoadB = NativeOrderLoad>
+template <class LoadB = NativeOrderLoad, class LoadA = NativeOrderLoad>
 HWY_INLINE float L2SquareDistance(const float *a,
                                   size_t aoffset,
                                   const float *b,
@@ -404,12 +404,12 @@ HWY_INLINE float L2SquareDistance(const float *a,
     a += aoffset;
     b += boffset;
 #if HWY_MAX_BYTES > 16
-    if (length <= 4) { return L2SquareDistanceImpl<LoadB>(HWY_CAPPED(float, 4){}, a, b, length); }
+    if (length <= 4) { return L2SquareDistanceImpl<LoadB, LoadA>(HWY_CAPPED(float, 4){}, a, b, length); }
 #if HWY_MAX_BYTES > 32
-    if (length <= 8) { return L2SquareDistanceImpl<LoadB>(HWY_CAPPED(float, 8){}, a, b, length); }
+    if (length <= 8) { return L2SquareDistanceImpl<LoadB, LoadA>(HWY_CAPPED(float, 8){}, a, b, length); }
 #endif
 #endif
-    return L2SquareDistanceImpl<LoadB>(hn::ScalableTag<float>{}, a, b, length);
+    return L2SquareDistanceImpl<LoadB, LoadA>(hn::ScalableTag<float>{}, a, b, length);
 }
 
 namespace JV_ISA {
@@ -463,6 +463,25 @@ HWY_FLATTEN float euclidean_f32_be(
         const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
 {
     return L2SquareDistance<SwappedOrderLoad>(a, aoffset, b, boffset, length);
+}
+
+// The same three kernels with both a and b stored big-endian: two vectors read in place from the same store.
+HWY_FLATTEN float cosine_f32_be_be(
+        const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+{
+    return CosineDistance<SwappedOrderLoad, SwappedOrderLoad>(a, aoffset, b, boffset, length);
+}
+
+HWY_FLATTEN float dot_product_f32_be_be(
+        const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+{
+    return DotProduct<SwappedOrderLoad, SwappedOrderLoad>(a, aoffset, b, boffset, length);
+}
+
+HWY_FLATTEN float euclidean_f32_be_be(
+        const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+{
+    return L2SquareDistance<SwappedOrderLoad, SwappedOrderLoad>(a, aoffset, b, boffset, length);
 }
 
 // =============================================================================

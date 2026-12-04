@@ -551,12 +551,22 @@ public interface BuildScoreProvider {
 
             @Override
             public SearchScoreProvider diversityProviderFor(int node1) {
-                return new DefaultSearchScoreProvider(scoreFunctionFor(node1));
+                return new DefaultSearchScoreProvider(diversityFunctionFor(node1));
             }
 
             @Override
             public ScoreFunction diversityScoreFunctionFor(int node1) {
-                return scoreFunctionFor(node1);
+                return diversityFunctionFor(node1);
+            }
+
+            /// Exact scores against `node1` for a diversity check, which scores one pair at a time and runs for every
+            /// neighbor list an insert touches. When `node1` has an address it is read in place too, so a check copies
+            /// no vector ({@link InPlacePairScoreFunction}); a `node1` without one is scored as {@link #scoreFunctionFor}.
+            private ScoreFunction.ExactScoreFunction diversityFunctionFor(int node1) {
+                var values = (InPlaceVectorValues) vectorsCopy.get();
+                long address1 = values.storedAddress(node1);
+                if (address1 <= 0) return scoreFunctionFor(node1);
+                return new InPlacePairScoreFunction(node1, address1, values, vectors.get(), similarityFunction, order);
             }
         };
     }

@@ -31,7 +31,8 @@ import java.nio.ByteOrder;
  * {@link #ALL}, one segment spanning all of memory, at the address plus the byte offset, in the byte order of the
  * copy: {@code LE} or {@code BE} in each name is a {@code static final} order, so each body loads with a constant
  * order and the Vector API reverses bytes in the load itself only where the order is not the platform's. Offsets
- * ({@code v2offset} and the like) count floats, as in the originals. Stored vectors need no alignment.
+ * ({@code v2offset} and the like) count floats, as in the originals. Stored vectors need no alignment. The single
+ * kernels also have {@code Stored} copies with the first vector stored too, for two vectors of one store.
  * <p>
  * {@link Panama22VectorUtilSupport} picks the copy for a call's byte order at the top of each call. Creating
  * {@link #ALL} is a restricted operation, so this class is used only when native access is enabled.
@@ -1018,6 +1019,654 @@ final class PanamaInPlaceKernels {
         }
         for (; i < count; i++) {
             if (targets[i] > 0) results[i] = cosineBE(q, 0, targets[i], 0, q.length());
+        }
+    }
+
+    // ---- both vectors stored, little-endian ----
+    // The kernels above with the first vector stored too, as for two vectors of one store: only its loads differ.
+
+    /** A copy of PanamaVectorUtilSupport.dotProduct(VectorFloat, int, VectorFloat, int, int), {@code v1} and {@code v2} stored. */
+    static float dotProductStoredLE(long v1, int v1offset, long v2, int v2offset, final int length) {
+        // Exactly one vector wide (the PQ subvector size on 128-bit hardware): handle it here.
+        if (length == FloatVector.SPECIES_PREFERRED.length())
+            return FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset), LE)
+                .lanewise(VectorOperators.MUL, FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset), LE)).reduceLanes(VectorOperators.ADD);
+
+        //Common case first
+        if (length >= 4 * FloatVector.SPECIES_PREFERRED.length())
+            return dotProductPreferredStoredLE(v1, v1offset, v2, v2offset, length);
+
+        if (length > FloatVector.SPECIES_PREFERRED.length()) {
+            // More than one and fewer than four preferred vectors. The first two vectors use separate sums, as in
+            // dotProductPreferred, so their multiply-adds do not wait on each other.
+            int vectorLength = FloatVector.SPECIES_PREFERRED.length();
+            assert length > vectorLength && length < 4 * vectorLength : length;
+            FloatVector sum0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+            int i = 0;
+            if (length >= 2 * vectorLength) {
+                FloatVector sum1 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset + vectorLength), LE)
+                        .lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + vectorLength), LE), sum0);
+                sum0 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset), LE)
+                        .lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset), LE), sum0);
+                sum0 = sum0.lanewise(VectorOperators.ADD, sum1);
+                i = 2 * vectorLength;
+            }
+            if (length - i >= vectorLength) {
+                sum0 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset + i), LE)
+                        .lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), LE), sum0);
+                i += vectorLength;
+            }
+
+            float resVec = sum0.reduceLanes(VectorOperators.ADD);
+            // A partial vector of four or more floats (8 of 24 on AVX-512, say) runs on narrower vectors. Shorter ones
+            // stay scalar: 64-bit float vectors are slower than scalar code on some CPUs, such as 128-bit ARM.
+            if (NARROW_TAILS && length - i >= FloatVector.SPECIES_128.length())
+                return resVec + dotProductStoredLE(v1, v1offset + i, v2, v2offset + i, length - i);
+            float resTail = 0;
+            for (; i < length; i++)
+                resTail += ALL.get(LE_FLOAT, v1 + 4L * (v1offset + i)) * ALL.get(LE_FLOAT, v2 + 4L * (v2offset + i));
+            return resVec + resTail;
+        }
+
+        // Fewer floats than one preferred vector, on the widest narrower shape that fits.
+        if (length < FloatVector.SPECIES_128.length()) {
+            if (length == FloatVector.SPECIES_64.length())
+                return FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v1 + 4L * (v1offset), LE)
+                    .lanewise(VectorOperators.MUL, FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v2 + 4L * (v2offset), LE)).reduceLanes(VectorOperators.ADD);
+
+            final int vectorizedLength = FloatVector.SPECIES_64.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_64);
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_64.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v1 + 4L * (v1offset + i), LE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v2 + 4L * (v2offset + i), LE);
+                sum = a.lanewise(VectorOperators.FMA, b, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i)
+                res += ALL.get(LE_FLOAT, v1 + 4L * (v1offset + i)) * ALL.get(LE_FLOAT, v2 + 4L * (v2offset + i));
+
+            return res;
+        } else if (length < FloatVector.SPECIES_256.length()) {
+            if (length == FloatVector.SPECIES_128.length())
+                return FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v1 + 4L * (v1offset), LE)
+                    .lanewise(VectorOperators.MUL, FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v2 + 4L * (v2offset), LE)).reduceLanes(VectorOperators.ADD);
+
+            final int vectorizedLength = FloatVector.SPECIES_128.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_128);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_128.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v1 + 4L * (v1offset + i), LE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v2 + 4L * (v2offset + i), LE);
+                sum = a.lanewise(VectorOperators.FMA, b, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i)
+                res += ALL.get(LE_FLOAT, v1 + 4L * (v1offset + i)) * ALL.get(LE_FLOAT, v2 + 4L * (v2offset + i));
+
+            return res;
+        } else {
+            if (length == FloatVector.SPECIES_256.length())
+                return FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v1 + 4L * (v1offset), LE)
+                    .lanewise(VectorOperators.MUL, FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v2 + 4L * (v2offset), LE)).reduceLanes(VectorOperators.ADD);
+
+            final int vectorizedLength = FloatVector.SPECIES_256.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_256.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v1 + 4L * (v1offset + i), LE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v2 + 4L * (v2offset + i), LE);
+                sum = a.lanewise(VectorOperators.FMA, b, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i)
+                res += ALL.get(LE_FLOAT, v1 + 4L * (v1offset + i)) * ALL.get(LE_FLOAT, v2 + 4L * (v2offset + i));
+
+            return res;
+        }
+    }
+
+    /** A copy of PanamaVectorUtilSupport.dotProductPreferred, {@code vb} stored. */
+    private static float dotProductPreferredStoredLE(long va, int vaoffset, long vb, int vboffset, int length) {
+        FloatVector sum0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector sum1 = sum0;
+        FloatVector a0, a1, b0, b1;
+
+        int vectorLength = FloatVector.SPECIES_PREFERRED.length();
+
+        // Unrolled vector loop; for dot product from L1 cache, an unroll factor of 2 generally suffices.
+        // If we are going to be getting data that's further down the hierarchy but not fetched off disk/network,
+        // we might want to unroll further, e.g. to 8 (4 sets of a,b,sum with 3-ahead reads seems to work best).
+        length -= vectorLength * 2;
+        a0 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, va + 4L * (vaoffset + vectorLength * 0), LE);
+        b0 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, vb + 4L * (vboffset + vectorLength * 0), LE);
+        a1 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, va + 4L * (vaoffset + vectorLength * 1), LE);
+        b1 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, vb + 4L * (vboffset + vectorLength * 1), LE);
+        vaoffset += vectorLength * 2;
+        vboffset += vectorLength * 2;
+        while (length >= vectorLength * 2) {
+            // All instructions in the main loop have no dependencies between them and can be executed in parallel.
+            length -= vectorLength * 2;
+            sum0 = a0.lanewise(VectorOperators.FMA, b0, sum0);
+            a0 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, va + 4L * (vaoffset + vectorLength * 0), LE);
+            b0 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, vb + 4L * (vboffset + vectorLength * 0), LE);
+            sum1 = a1.lanewise(VectorOperators.FMA, b1, sum1);
+            a1 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, va + 4L * (vaoffset + vectorLength * 1), LE);
+            b1 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, vb + 4L * (vboffset + vectorLength * 1), LE);
+            vaoffset += vectorLength * 2;
+            vboffset += vectorLength * 2;
+        }
+        sum0 = a0.lanewise(VectorOperators.FMA, b0, sum0);
+        sum1 = a1.lanewise(VectorOperators.FMA, b1, sum1);
+        sum0 = sum0.lanewise(VectorOperators.ADD, sum1);
+
+        // Process the remaining few vectors
+        while (length >= vectorLength) {
+            length -= vectorLength;
+            FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, va + 4L * (vaoffset), LE);
+            FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, vb + 4L * (vboffset), LE);
+            vaoffset += vectorLength;
+            vboffset += vectorLength;
+            sum0 = a.lanewise(VectorOperators.FMA, b, sum0);
+        }
+
+        float resVec = sum0.reduceLanes(VectorOperators.ADD);
+        float resTail = 0;
+
+        // Process the tail
+        for (; length > 0; --length)
+            resTail += ALL.get(LE_FLOAT, va + 4L * (vaoffset++)) * ALL.get(LE_FLOAT, vb + 4L * (vboffset++));
+
+        return resVec + resTail;
+    }
+
+    /** A copy of PanamaVectorUtilSupport.cosine(VectorFloat, int, VectorFloat, int, int), {@code v1} and {@code v2} stored. */
+    static float cosineStoredLE(long v1, int v1offset, long v2, int v2offset, int length) {
+        var vsum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        var vbMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
+        for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
+            var a = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset + i), LE);
+            var b = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), LE);
+            vsum = a.lanewise(VectorOperators.FMA, b, vsum);
+            vaMagnitude = a.lanewise(VectorOperators.FMA, a, vaMagnitude);
+            vbMagnitude = b.lanewise(VectorOperators.FMA, b, vbMagnitude);
+        }
+
+        float sum = vsum.reduceLanes(VectorOperators.ADD);
+        float aMagnitude = vaMagnitude.reduceLanes(VectorOperators.ADD);
+        float bMagnitude = vbMagnitude.reduceLanes(VectorOperators.ADD);
+
+        for (int i = vectorizedLength; i < length; i++) {
+            float b = ALL.get(LE_FLOAT, v2 + 4L * (v2offset + i));
+            sum += ALL.get(LE_FLOAT, v1 + 4L * (v1offset + i)) * b;
+            aMagnitude += ALL.get(LE_FLOAT, v1 + 4L * (v1offset + i)) * ALL.get(LE_FLOAT, v1 + 4L * (v1offset + i));
+            bMagnitude += b * b;
+        }
+
+        return (float) (sum / Math.sqrt(aMagnitude * bMagnitude));
+    }
+
+    /** A copy of PanamaVectorUtilSupport.squareDistance(VectorFloat, int, VectorFloat, int, int), {@code v1} and {@code v2} stored. */
+    static float squareDistanceStoredLE(long v1, int v1offset, long v2, int v2offset, final int length) {
+        //Common case first
+        if (length >= FloatVector.SPECIES_PREFERRED.length()) {
+            if (length == FloatVector.SPECIES_PREFERRED.length())
+                {
+                var diff = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset), LE)
+                        .lanewise(VectorOperators.SUB, FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset), LE));
+                return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+            }
+
+            final int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset + i), LE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), LE);
+                var diff = a.lanewise(VectorOperators.SUB, b);
+                sum = diff.lanewise(VectorOperators.FMA, diff, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i) {
+                var diff = ALL.get(LE_FLOAT, v1 + 4L * (v1offset + i)) - ALL.get(LE_FLOAT, v2 + 4L * (v2offset + i));
+                res += diff * diff;
+            }
+
+            return res;
+        }
+
+        if (length < FloatVector.SPECIES_128.length()) {
+            if (length == FloatVector.SPECIES_64.length())
+                {
+                var diff = FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v1 + 4L * (v1offset), LE)
+                        .lanewise(VectorOperators.SUB, FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v2 + 4L * (v2offset), LE));
+                return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+            }
+
+            final int vectorizedLength = FloatVector.SPECIES_64.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_64);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_64.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v1 + 4L * (v1offset + i), LE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v2 + 4L * (v2offset + i), LE);
+                var diff = a.lanewise(VectorOperators.SUB, b);
+                sum = diff.lanewise(VectorOperators.FMA, diff, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i) {
+                var diff = ALL.get(LE_FLOAT, v1 + 4L * (v1offset + i)) - ALL.get(LE_FLOAT, v2 + 4L * (v2offset + i));
+                res += diff * diff;
+            }
+
+            return res;
+        } else if (length < FloatVector.SPECIES_256.length()) {
+            if (length == FloatVector.SPECIES_128.length())
+                {
+                var diff = FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v1 + 4L * (v1offset), LE)
+                        .lanewise(VectorOperators.SUB, FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v2 + 4L * (v2offset), LE));
+                return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+            }
+
+            final int vectorizedLength = FloatVector.SPECIES_128.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_128);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_128.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v1 + 4L * (v1offset + i), LE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v2 + 4L * (v2offset + i), LE);
+                var diff = a.lanewise(VectorOperators.SUB, b);
+                sum = diff.lanewise(VectorOperators.FMA, diff, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i) {
+                var diff = ALL.get(LE_FLOAT, v1 + 4L * (v1offset + i)) - ALL.get(LE_FLOAT, v2 + 4L * (v2offset + i));
+                res += diff * diff;
+            }
+
+            return res;
+        } else {
+            if (length == FloatVector.SPECIES_256.length())
+                {
+                var diff = FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v1 + 4L * (v1offset), LE)
+                        .lanewise(VectorOperators.SUB, FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v2 + 4L * (v2offset), LE));
+                return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+            }
+
+            final int vectorizedLength = FloatVector.SPECIES_256.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_256.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v1 + 4L * (v1offset + i), LE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v2 + 4L * (v2offset + i), LE);
+                var diff = a.lanewise(VectorOperators.SUB, b);
+                sum = diff.lanewise(VectorOperators.FMA, diff, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i) {
+                var diff = ALL.get(LE_FLOAT, v1 + 4L * (v1offset + i)) - ALL.get(LE_FLOAT, v2 + 4L * (v2offset + i));
+                res += diff * diff;
+            }
+
+            return res;
+        }
+    }
+
+    // ---- both vectors stored, big-endian ----
+    // The kernels above with the first vector stored too, as for two vectors of one store: only its loads differ.
+
+    /** A copy of PanamaVectorUtilSupport.dotProduct(VectorFloat, int, VectorFloat, int, int), {@code v1} and {@code v2} stored. */
+    static float dotProductStoredBE(long v1, int v1offset, long v2, int v2offset, final int length) {
+        // Exactly one vector wide (the PQ subvector size on 128-bit hardware): handle it here.
+        if (length == FloatVector.SPECIES_PREFERRED.length())
+            return FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset), BE)
+                .lanewise(VectorOperators.MUL, FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset), BE)).reduceLanes(VectorOperators.ADD);
+
+        //Common case first
+        if (length >= 4 * FloatVector.SPECIES_PREFERRED.length())
+            return dotProductPreferredStoredBE(v1, v1offset, v2, v2offset, length);
+
+        if (length > FloatVector.SPECIES_PREFERRED.length()) {
+            // More than one and fewer than four preferred vectors. The first two vectors use separate sums, as in
+            // dotProductPreferred, so their multiply-adds do not wait on each other.
+            int vectorLength = FloatVector.SPECIES_PREFERRED.length();
+            assert length > vectorLength && length < 4 * vectorLength : length;
+            FloatVector sum0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+            int i = 0;
+            if (length >= 2 * vectorLength) {
+                FloatVector sum1 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset + vectorLength), BE)
+                        .lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + vectorLength), BE), sum0);
+                sum0 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset), BE)
+                        .lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset), BE), sum0);
+                sum0 = sum0.lanewise(VectorOperators.ADD, sum1);
+                i = 2 * vectorLength;
+            }
+            if (length - i >= vectorLength) {
+                sum0 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset + i), BE)
+                        .lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), BE), sum0);
+                i += vectorLength;
+            }
+
+            float resVec = sum0.reduceLanes(VectorOperators.ADD);
+            // A partial vector of four or more floats (8 of 24 on AVX-512, say) runs on narrower vectors. Shorter ones
+            // stay scalar: 64-bit float vectors are slower than scalar code on some CPUs, such as 128-bit ARM.
+            if (NARROW_TAILS && length - i >= FloatVector.SPECIES_128.length())
+                return resVec + dotProductStoredBE(v1, v1offset + i, v2, v2offset + i, length - i);
+            float resTail = 0;
+            for (; i < length; i++)
+                resTail += ALL.get(BE_FLOAT, v1 + 4L * (v1offset + i)) * ALL.get(BE_FLOAT, v2 + 4L * (v2offset + i));
+            return resVec + resTail;
+        }
+
+        // Fewer floats than one preferred vector, on the widest narrower shape that fits.
+        if (length < FloatVector.SPECIES_128.length()) {
+            if (length == FloatVector.SPECIES_64.length())
+                return FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v1 + 4L * (v1offset), BE)
+                    .lanewise(VectorOperators.MUL, FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v2 + 4L * (v2offset), BE)).reduceLanes(VectorOperators.ADD);
+
+            final int vectorizedLength = FloatVector.SPECIES_64.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_64);
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_64.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v1 + 4L * (v1offset + i), BE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v2 + 4L * (v2offset + i), BE);
+                sum = a.lanewise(VectorOperators.FMA, b, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i)
+                res += ALL.get(BE_FLOAT, v1 + 4L * (v1offset + i)) * ALL.get(BE_FLOAT, v2 + 4L * (v2offset + i));
+
+            return res;
+        } else if (length < FloatVector.SPECIES_256.length()) {
+            if (length == FloatVector.SPECIES_128.length())
+                return FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v1 + 4L * (v1offset), BE)
+                    .lanewise(VectorOperators.MUL, FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v2 + 4L * (v2offset), BE)).reduceLanes(VectorOperators.ADD);
+
+            final int vectorizedLength = FloatVector.SPECIES_128.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_128);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_128.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v1 + 4L * (v1offset + i), BE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v2 + 4L * (v2offset + i), BE);
+                sum = a.lanewise(VectorOperators.FMA, b, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i)
+                res += ALL.get(BE_FLOAT, v1 + 4L * (v1offset + i)) * ALL.get(BE_FLOAT, v2 + 4L * (v2offset + i));
+
+            return res;
+        } else {
+            if (length == FloatVector.SPECIES_256.length())
+                return FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v1 + 4L * (v1offset), BE)
+                    .lanewise(VectorOperators.MUL, FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v2 + 4L * (v2offset), BE)).reduceLanes(VectorOperators.ADD);
+
+            final int vectorizedLength = FloatVector.SPECIES_256.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_256.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v1 + 4L * (v1offset + i), BE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v2 + 4L * (v2offset + i), BE);
+                sum = a.lanewise(VectorOperators.FMA, b, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i)
+                res += ALL.get(BE_FLOAT, v1 + 4L * (v1offset + i)) * ALL.get(BE_FLOAT, v2 + 4L * (v2offset + i));
+
+            return res;
+        }
+    }
+
+    /** A copy of PanamaVectorUtilSupport.dotProductPreferred, {@code vb} stored. */
+    private static float dotProductPreferredStoredBE(long va, int vaoffset, long vb, int vboffset, int length) {
+        FloatVector sum0 = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        FloatVector sum1 = sum0;
+        FloatVector a0, a1, b0, b1;
+
+        int vectorLength = FloatVector.SPECIES_PREFERRED.length();
+
+        // Unrolled vector loop; for dot product from L1 cache, an unroll factor of 2 generally suffices.
+        // If we are going to be getting data that's further down the hierarchy but not fetched off disk/network,
+        // we might want to unroll further, e.g. to 8 (4 sets of a,b,sum with 3-ahead reads seems to work best).
+        length -= vectorLength * 2;
+        a0 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, va + 4L * (vaoffset + vectorLength * 0), BE);
+        b0 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, vb + 4L * (vboffset + vectorLength * 0), BE);
+        a1 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, va + 4L * (vaoffset + vectorLength * 1), BE);
+        b1 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, vb + 4L * (vboffset + vectorLength * 1), BE);
+        vaoffset += vectorLength * 2;
+        vboffset += vectorLength * 2;
+        while (length >= vectorLength * 2) {
+            // All instructions in the main loop have no dependencies between them and can be executed in parallel.
+            length -= vectorLength * 2;
+            sum0 = a0.lanewise(VectorOperators.FMA, b0, sum0);
+            a0 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, va + 4L * (vaoffset + vectorLength * 0), BE);
+            b0 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, vb + 4L * (vboffset + vectorLength * 0), BE);
+            sum1 = a1.lanewise(VectorOperators.FMA, b1, sum1);
+            a1 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, va + 4L * (vaoffset + vectorLength * 1), BE);
+            b1 = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, vb + 4L * (vboffset + vectorLength * 1), BE);
+            vaoffset += vectorLength * 2;
+            vboffset += vectorLength * 2;
+        }
+        sum0 = a0.lanewise(VectorOperators.FMA, b0, sum0);
+        sum1 = a1.lanewise(VectorOperators.FMA, b1, sum1);
+        sum0 = sum0.lanewise(VectorOperators.ADD, sum1);
+
+        // Process the remaining few vectors
+        while (length >= vectorLength) {
+            length -= vectorLength;
+            FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, va + 4L * (vaoffset), BE);
+            FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, vb + 4L * (vboffset), BE);
+            vaoffset += vectorLength;
+            vboffset += vectorLength;
+            sum0 = a.lanewise(VectorOperators.FMA, b, sum0);
+        }
+
+        float resVec = sum0.reduceLanes(VectorOperators.ADD);
+        float resTail = 0;
+
+        // Process the tail
+        for (; length > 0; --length)
+            resTail += ALL.get(BE_FLOAT, va + 4L * (vaoffset++)) * ALL.get(BE_FLOAT, vb + 4L * (vboffset++));
+
+        return resVec + resTail;
+    }
+
+    /** A copy of PanamaVectorUtilSupport.cosine(VectorFloat, int, VectorFloat, int, int), {@code v1} and {@code v2} stored. */
+    static float cosineStoredBE(long v1, int v1offset, long v2, int v2offset, int length) {
+        var vsum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        var vbMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
+        for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
+            var a = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset + i), BE);
+            var b = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), BE);
+            vsum = a.lanewise(VectorOperators.FMA, b, vsum);
+            vaMagnitude = a.lanewise(VectorOperators.FMA, a, vaMagnitude);
+            vbMagnitude = b.lanewise(VectorOperators.FMA, b, vbMagnitude);
+        }
+
+        float sum = vsum.reduceLanes(VectorOperators.ADD);
+        float aMagnitude = vaMagnitude.reduceLanes(VectorOperators.ADD);
+        float bMagnitude = vbMagnitude.reduceLanes(VectorOperators.ADD);
+
+        for (int i = vectorizedLength; i < length; i++) {
+            float b = ALL.get(BE_FLOAT, v2 + 4L * (v2offset + i));
+            sum += ALL.get(BE_FLOAT, v1 + 4L * (v1offset + i)) * b;
+            aMagnitude += ALL.get(BE_FLOAT, v1 + 4L * (v1offset + i)) * ALL.get(BE_FLOAT, v1 + 4L * (v1offset + i));
+            bMagnitude += b * b;
+        }
+
+        return (float) (sum / Math.sqrt(aMagnitude * bMagnitude));
+    }
+
+    /** A copy of PanamaVectorUtilSupport.squareDistance(VectorFloat, int, VectorFloat, int, int), {@code v1} and {@code v2} stored. */
+    static float squareDistanceStoredBE(long v1, int v1offset, long v2, int v2offset, final int length) {
+        //Common case first
+        if (length >= FloatVector.SPECIES_PREFERRED.length()) {
+            if (length == FloatVector.SPECIES_PREFERRED.length())
+                {
+                var diff = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset), BE)
+                        .lanewise(VectorOperators.SUB, FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset), BE));
+                return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+            }
+
+            final int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset + i), BE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), BE);
+                var diff = a.lanewise(VectorOperators.SUB, b);
+                sum = diff.lanewise(VectorOperators.FMA, diff, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i) {
+                var diff = ALL.get(BE_FLOAT, v1 + 4L * (v1offset + i)) - ALL.get(BE_FLOAT, v2 + 4L * (v2offset + i));
+                res += diff * diff;
+            }
+
+            return res;
+        }
+
+        if (length < FloatVector.SPECIES_128.length()) {
+            if (length == FloatVector.SPECIES_64.length())
+                {
+                var diff = FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v1 + 4L * (v1offset), BE)
+                        .lanewise(VectorOperators.SUB, FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v2 + 4L * (v2offset), BE));
+                return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+            }
+
+            final int vectorizedLength = FloatVector.SPECIES_64.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_64);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_64.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v1 + 4L * (v1offset + i), BE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_64, ALL, v2 + 4L * (v2offset + i), BE);
+                var diff = a.lanewise(VectorOperators.SUB, b);
+                sum = diff.lanewise(VectorOperators.FMA, diff, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i) {
+                var diff = ALL.get(BE_FLOAT, v1 + 4L * (v1offset + i)) - ALL.get(BE_FLOAT, v2 + 4L * (v2offset + i));
+                res += diff * diff;
+            }
+
+            return res;
+        } else if (length < FloatVector.SPECIES_256.length()) {
+            if (length == FloatVector.SPECIES_128.length())
+                {
+                var diff = FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v1 + 4L * (v1offset), BE)
+                        .lanewise(VectorOperators.SUB, FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v2 + 4L * (v2offset), BE));
+                return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+            }
+
+            final int vectorizedLength = FloatVector.SPECIES_128.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_128);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_128.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v1 + 4L * (v1offset + i), BE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_128, ALL, v2 + 4L * (v2offset + i), BE);
+                var diff = a.lanewise(VectorOperators.SUB, b);
+                sum = diff.lanewise(VectorOperators.FMA, diff, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i) {
+                var diff = ALL.get(BE_FLOAT, v1 + 4L * (v1offset + i)) - ALL.get(BE_FLOAT, v2 + 4L * (v2offset + i));
+                res += diff * diff;
+            }
+
+            return res;
+        } else {
+            if (length == FloatVector.SPECIES_256.length())
+                {
+                var diff = FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v1 + 4L * (v1offset), BE)
+                        .lanewise(VectorOperators.SUB, FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v2 + 4L * (v2offset), BE));
+                return diff.lanewise(VectorOperators.MUL, diff).reduceLanes(VectorOperators.ADD);
+            }
+
+            final int vectorizedLength = FloatVector.SPECIES_256.loopBound(length);
+            FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
+
+            int i = 0;
+            // Process the vectorized part
+            for (; i < vectorizedLength; i += FloatVector.SPECIES_256.length()) {
+                FloatVector a = FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v1 + 4L * (v1offset + i), BE);
+                FloatVector b = FloatVector.fromMemorySegment(FloatVector.SPECIES_256, ALL, v2 + 4L * (v2offset + i), BE);
+                var diff = a.lanewise(VectorOperators.SUB, b);
+                sum = diff.lanewise(VectorOperators.FMA, diff, sum);
+            }
+
+            float res = sum.reduceLanes(VectorOperators.ADD);
+
+            // Process the tail
+            for (; i < length; ++i) {
+                var diff = ALL.get(BE_FLOAT, v1 + 4L * (v1offset + i)) - ALL.get(BE_FLOAT, v2 + 4L * (v2offset + i));
+                res += diff * diff;
+            }
+
+            return res;
         }
     }
 }

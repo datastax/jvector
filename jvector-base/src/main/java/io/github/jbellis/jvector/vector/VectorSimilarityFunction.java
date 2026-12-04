@@ -56,6 +56,11 @@ public enum VectorSimilarityFunction {
     }
 
     @Override
+    public float compare(long v1, long v2, ByteOrder order, int length) {
+      return 1 / (1 + VectorUtil.squareL2Distance(v1, v2, order, length));
+    }
+
+    @Override
     public void compare(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
       VectorUtil.squareL2Distance(q, targets, targetOrder, count, results);
       for (int i = 0; i < count; i++) {
@@ -93,6 +98,11 @@ public enum VectorSimilarityFunction {
     }
 
     @Override
+    public float compare(long v1, long v2, ByteOrder order, int length) {
+      return (1 + VectorUtil.dotProduct(v1, v2, order, length)) / 2;
+    }
+
+    @Override
     public void compare(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
       VectorUtil.dotProduct(q, targets, targetOrder, count, results);
       for (int i = 0; i < count; i++) {
@@ -124,6 +134,11 @@ public enum VectorSimilarityFunction {
     @Override
     public float compare(VectorFloat<?> v1, long v2, ByteOrder v2Order) {
       return (1 + VectorUtil.cosine(v1, v2, v2Order)) / 2;
+    }
+
+    @Override
+    public float compare(long v1, long v2, ByteOrder order, int length) {
+      return (1 + VectorUtil.cosine(v1, v2, order, length)) / 2;
     }
 
     @Override
@@ -168,6 +183,20 @@ public enum VectorSimilarityFunction {
    * @return the value of the similarity function applied to the two vectors
    */
   public abstract float compare(VectorFloat<?> v1, long v2, ByteOrder v2Order);
+
+  /**
+   * Like {@link #compare(VectorFloat, VectorFloat)}, with both vectors the {@code length} floats stored at native
+   * addresses {@code v1} and {@code v2} in {@code order}, read in place (no alignment required): two vectors of one
+   * store. The caller keeps them readable for the call. Needs a provider that scores in place
+   * ({@link VectorUtil#supportsInPlaceScoring()}).
+   *
+   * @param v1 the native address of the first stored vector's first float; must be positive
+   * @param v2 the native address of the second stored vector's first float; must be positive
+   * @param order both stored vectors' byte order
+   * @param length the vectors' dimension
+   * @return the value of the similarity function applied to the two vectors
+   */
+  public abstract float compare(long v1, long v2, ByteOrder order, int length);
 
   /**
    * Computes {@code compare(q, targets[i], targetOrder)} into {@code results[i]} for each {@code i < count} whose

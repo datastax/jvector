@@ -63,6 +63,9 @@
     KERNEL_ENTRY(float, cosine_f32_be, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
     KERNEL_ENTRY(float, dot_product_f32_be, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
     KERNEL_ENTRY(float, euclidean_f32_be, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
+    KERNEL_ENTRY(float, cosine_f32_be_be, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
+    KERNEL_ENTRY(float, dot_product_f32_be_be, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
+    KERNEL_ENTRY(float, euclidean_f32_be_be, (const float *a, size_t aoffset, const float *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
     /* One query against two targets: score(q, t0) in the low 32 bits, score(q, t1) in the high; bit-identical to single-pair calls. */ \
     /* Keep three pointer arguments: the JDK 22 downcall stub is then 319 bytes, under C2's FreqInlineSize of 325, so it inlines */ \
     /* and heap segments are scalar-replaced; a fourth pointer makes it 408 bytes. */ \

@@ -51,6 +51,9 @@ REQUIRED_SYMBOLS=(
   dot_product_f32_be
   cosine_f32_be
   euclidean_f32_be
+  cosine_f32_be_be
+  dot_product_f32_be_be
+  euclidean_f32_be_be
   dot_product_f32_x2
   cosine_f32_x2
   euclidean_f32_x2

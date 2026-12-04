@@ -39,7 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * on Java 22+, and the native one where its library loads): each equals the provider's heap kernel on a copy of the
  * stored floats, within a tolerance (lane order and FMA differ between kernels), for both byte orders, lengths that
  * reach every loop and tail, and addresses that are not float-aligned. The bulk forms equal the single ones and skip
- * targets of 0 or less.
+ * targets of 0 or less. Two stored vectors score as their heap copies do.
  */
 class InPlaceScoringTest {
     private static final ByteOrder[] ORDERS = {ByteOrder.LITTLE_ENDIAN, ByteOrder.BIG_ENDIAN};
@@ -119,6 +119,33 @@ class InPlaceScoringTest {
                                          "squareDistance " + where);
                             assertEquals(p.squareDistance(q, 0, x, 0, dim), p.squareDistance(q, 0, address, order, dim),
                                          squareTolerance, "squareDistance offset " + where);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Two stored vectors score as their heap copies do, both stored in each byte order and at unaligned addresses. */
+    @Test
+    void storedPairScoresEqualHeapScores() {
+        Random random = new Random(1105);
+        for (VectorUtilSupport p : providers()) {
+            for (int dim : dimensions()) {
+                float[] av = gaussian(random, dim), bv = gaussian(random, dim);
+                VectorFloat<?> a = vector(av), b = vector(bv);
+                for (ByteOrder order : ORDERS) {
+                    try (Arena arena = Arena.ofConfined()) {
+                        MemorySegment segment = arena.allocate(8L * dim + 16, 8);
+                        for (int misalign = 0; misalign < 4; misalign++) {
+                            long first = store(segment, misalign, av, order);
+                            long second = store(segment, 4L * dim + 8 + (3 - misalign), bv, order);
+                            String where = p.getClass().getSimpleName() + " dim=" + dim + " " + order + " +" + misalign;
+                            assertEquals(p.dotProduct(a, b), p.dotProduct(first, second, order, dim),
+                                         1e-6 * dim * dotScale(av, bv) + 1e-30, "dot " + where);
+                            assertEquals(p.cosine(a, b), p.cosine(first, second, order, dim), 1e-5, "cosine " + where);
+                            assertEquals(p.squareDistance(a, b), p.squareDistance(first, second, order, dim),
+                                         1e-6 * dim * squareScale(av, bv) + 1e-30, "squareDistance " + where);
                         }
                     }
                 }
@@ -221,8 +248,25 @@ class InPlaceScoringTest {
                 }
             }
         }
+        for (int dim : new int[]{5, 100, 1024}) {
+            float[] av = gaussian(random, dim), bv = gaussian(random, dim);
+            VectorFloat<?> a = vts.createFloatVector(av), b = vts.createFloatVector(bv);
+            for (ByteOrder order : ORDERS) {
+                try (Arena arena = Arena.ofConfined()) {
+                    MemorySegment segment = arena.allocate(8L * dim + 8);
+                    long first = store(segment, 1, av, order), second = store(segment, 4L * dim + 6, bv, order);
+                    for (VectorSimilarityFunction vsf : VectorSimilarityFunction.values()) {
+                        float heap = vsf.compare(a, b);
+                        assertEquals(heap, vsf.compare(first, second, order, dim), 1e-5 * (1 + Math.abs(heap)),
+                                     vsf + " stored pair " + order);
+                    }
+                }
+            }
+        }
         var q = vts.createFloatVector(4);
         assertThrows(IllegalArgumentException.class, () -> VectorUtil.dotProduct(q, 0L, ByteOrder.LITTLE_ENDIAN));
+        assertThrows(IllegalArgumentException.class, () -> VectorUtil.dotProduct(0L, 64L, ByteOrder.LITTLE_ENDIAN, 4));
+        assertThrows(IllegalArgumentException.class, () -> VectorUtil.cosine(64L, -8L, ByteOrder.BIG_ENDIAN, 4));
         assertThrows(IllegalArgumentException.class, () -> VectorUtil.squareL2Distance(q, -8L, ByteOrder.BIG_ENDIAN));
         assertThrows(IllegalArgumentException.class,
                      () -> VectorUtil.cosine(q, new long[2], ByteOrder.BIG_ENDIAN, 3, new float[3]));
@@ -237,5 +281,8 @@ class InPlaceScoringTest {
         assertThrows(UnsupportedOperationException.class, () -> scalar.dotProduct(q, 64L, ByteOrder.LITTLE_ENDIAN));
         assertThrows(UnsupportedOperationException.class, () -> scalar.cosine(q, 64L, ByteOrder.BIG_ENDIAN));
         assertThrows(UnsupportedOperationException.class, () -> scalar.squareDistance(q, 64L, ByteOrder.BIG_ENDIAN));
+        assertThrows(UnsupportedOperationException.class, () -> scalar.dotProduct(64L, 128L, ByteOrder.LITTLE_ENDIAN, 4));
+        assertThrows(UnsupportedOperationException.class, () -> scalar.cosine(64L, 128L, ByteOrder.BIG_ENDIAN, 4));
+        assertThrows(UnsupportedOperationException.class, () -> scalar.squareDistance(64L, 128L, ByteOrder.BIG_ENDIAN, 4));
     }
 }

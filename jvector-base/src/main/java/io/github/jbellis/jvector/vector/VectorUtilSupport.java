@@ -1137,6 +1137,21 @@ public interface VectorUtilSupport {
     throw new UnsupportedOperationException("This vector provider does not score vectors in place");
   }
 
+  /** {@link #dotProduct(VectorFloat, VectorFloat)} of the {@code length} floats stored at addresses {@code a} and {@code b}, both in {@code order}. */
+  default float dotProduct(long a, long b, ByteOrder order, int length) {
+    throw new UnsupportedOperationException("This vector provider does not score vectors in place");
+  }
+
+  /** {@link #cosine(VectorFloat, VectorFloat)} of the {@code length} floats stored at addresses {@code a} and {@code b}, both in {@code order}. */
+  default float cosine(long a, long b, ByteOrder order, int length) {
+    throw new UnsupportedOperationException("This vector provider does not score vectors in place");
+  }
+
+  /** {@link #squareDistance(VectorFloat, VectorFloat)} of the {@code length} floats stored at addresses {@code a} and {@code b}, both in {@code order}. */
+  default float squareDistance(long a, long b, ByteOrder order, int length) {
+    throw new UnsupportedOperationException("This vector provider does not score vectors in place");
+  }
+
   /**
    * The bulk form of {@link #dotProduct(VectorFloat, long, ByteOrder)}, with the contract of the bulk dotProduct, for
    * {@code q.length()} floats stored at each of {@code targets[0..count)}. A target address of 0 or less is skipped and
