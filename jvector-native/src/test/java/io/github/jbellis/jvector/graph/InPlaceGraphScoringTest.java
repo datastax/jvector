@@ -299,8 +299,9 @@ class InPlaceGraphScoringTest {
     }
 
     /**
-     * A diversity check reads no vector: its anchor is read in place too. A search from a node copies its anchor once,
-     * whatever the number of comparisons, and so does a diversity check whose anchor has no address.
+     * A diversity check with a stored anchor copies no vector: the anchor is read in place too, and a node without an
+     * address is read once and scored against the anchor in place. A search from a node copies its anchor once, whatever
+     * the number of comparisons, and so does a diversity check whose anchor has no address.
      */
     @Test
     void diversityChecksCopyNoVector() {
@@ -320,10 +321,13 @@ class InPlaceGraphScoringTest {
             var bsp = BuildScoreProvider.randomAccessScoreProvider(counting, VectorSimilarityFunction.EUCLIDEAN);
             String where = someUnstored ? "some unstored" : "all stored";
             var diversity = bsp.diversityScoreFunctionFor(0);
+            int unstored = 0;
             for (int node = 1; node < SIZE; node++) {
-                if (!someUnstored || node % 5 != 3) diversity.similarityTo(node);
+                diversity.similarityTo(node);
+                if (someUnstored && node % 5 == 3) unstored++;
             }
-            assertEquals(0, reads[0], where + ": a diversity check with a stored anchor reads every vector in place");
+            assertEquals(unstored, reads[0],
+                         where + ": a diversity check with a stored anchor reads only the nodes without an address");
             assertNotEquals(0f, diversity.similarityTo(1));
 
             reads[0] = 0;

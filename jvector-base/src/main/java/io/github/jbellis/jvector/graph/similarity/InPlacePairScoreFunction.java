@@ -17,35 +17,27 @@
 package io.github.jbellis.jvector.graph.similarity;
 
 import io.github.jbellis.jvector.graph.InPlaceVectorValues;
-import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
-import io.github.jbellis.jvector.vector.VectorizationProvider;
-import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.nio.ByteOrder;
 
 /**
  * Exact scores against a node whose vector is stored in place, for a diversity check: the node and each other node
- * with an address are both read where they are stored, so a check copies no vector. A node without an address is
- * scored against a copy of the first node's vector, read once from a separate view of the source (as the value-shared
- * build score functions do), so the two reads cannot overwrite each other.
+ * with an address are both read where they are stored, so a check copies no vector. A node without an address (for
+ * example one still being inserted) is read through the source and scored against the stored node in place; the
+ * similarities are symmetric, so the score is the one the copy path would give.
  */
 final class InPlacePairScoreFunction implements ScoreFunction.ExactScoreFunction {
     private final long address1;
-    private final int node1;
     private final InPlaceVectorValues values;
-    private final RandomAccessVectorValues anchorSource;
     private final VectorSimilarityFunction similarityFunction;
     private final ByteOrder order;
     private final int dimension;
-    private VectorFloat<?> anchorCopy;
 
-    InPlacePairScoreFunction(int node1, long address1, InPlaceVectorValues values, RandomAccessVectorValues anchorSource,
-                             VectorSimilarityFunction similarityFunction, ByteOrder order) {
-        this.node1 = node1;
+    InPlacePairScoreFunction(long address1, InPlaceVectorValues values, VectorSimilarityFunction similarityFunction,
+                             ByteOrder order) {
         this.address1 = address1;
         this.values = values;
-        this.anchorSource = anchorSource;
         this.similarityFunction = similarityFunction;
         this.order = order;
         this.dimension = values.dimension();
@@ -54,17 +46,12 @@ final class InPlacePairScoreFunction implements ScoreFunction.ExactScoreFunction
     @Override
     public float similarityTo(int node2) {
         long address2 = values.storedAddress(node2);
-        if (address2 <= 0) return copied(node2);
+        if (address2 <= 0) return unstored(node2);
         return similarityFunction.compare(address1, address2, order, dimension);
     }
 
-    // A node2 without an address: the copy path, kept out of the hot method.
-    private float copied(int node2) {
-        var anchor = anchorCopy;
-        if (anchor == null) {
-            anchorCopy = anchor = VectorizationProvider.getInstance().getVectorTypeSupport().createFloatVector(dimension);
-            anchorSource.getVectorInto(node1, anchor, 0);
-        }
-        return similarityFunction.compare(anchor, values.getVector(node2));
+    // A node2 without an address: its vector from the source against the stored node, kept out of the hot method.
+    private float unstored(int node2) {
+        return similarityFunction.compare(values.getVector(node2), address1, order);
     }
 }

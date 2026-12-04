@@ -566,7 +566,7 @@ public interface BuildScoreProvider {
                 var values = (InPlaceVectorValues) vectorsCopy.get();
                 long address1 = values.storedAddress(node1);
                 if (address1 <= 0) return scoreFunctionFor(node1);
-                return new InPlacePairScoreFunction(node1, address1, values, vectors.get(), similarityFunction, order);
+                return new InPlacePairScoreFunction(address1, values, similarityFunction, order);
             }
         };
     }
