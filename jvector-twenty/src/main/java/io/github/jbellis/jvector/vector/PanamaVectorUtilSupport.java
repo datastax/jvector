@@ -63,9 +63,10 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     private static final boolean ASH_SYM_SIMD = ASH_SYM_SHORTS.vectorBitSize() >= 128;
     private static final VectorSpecies<Byte> ASH_SYM_BLOCK_BYTES = VectorSpecies.of(byte.class,
             jdk.incubator.vector.VectorShape.forBitSize(Math.max(64, ASH_SYM_SHORTS.vectorBitSize() / 2)));
-    // Vector constants and the float class for the ASH kernels: scalar forms (lanewise with a scalar) go through
-    // methods every vector shape shares, which some JVMs compile into their allocating fallback, and accumulators are
-    // cast where the loop uses them, as in the PQ kernels.
+    // Vector constants and classes for the ASH kernels in this file: scalar forms (lanewise with a scalar) go through
+    // methods every vector shape shares, which some JVMs compile into their allocating fallback, and these kernels cast
+    // their accumulators where the loop uses them, as the PQ kernels do. PanamaASHKernels and PanamaASHProjection use
+    // vector constants only.
     private static final Class<?> ASH_FLOATS_CLASS = ASH_FLOATS.vectorType();
     private static final Class<?> ASH_INTS_CLASS = ASH_INTS.vectorType();
     private static final Class<?> ASH_SYM_FLOATS_CLASS = ASH_SYM_FLOATS.vectorType();
@@ -538,7 +539,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             var fields = (IntVector) ASH_UNIT_INTS_CLASS.cast(ByteVector.fromArray(ASH_UNIT_BYTES, source, from).rearrange(windows)
                     .reinterpretAsInts().lanewise(VectorOperators.LSHR, shifts).lanewise(VectorOperators.AND, IntVector.broadcast(ASH_UNIT_INTS, mask)));
             var weights = (IntVector) ASH_UNIT_INTS_CLASS.cast(IntVector.fromArray(ASH_UNIT_INTS, digits, unit * 8));
-            acc = (IntVector) ASH_UNIT_INTS_CLASS.cast(((IntVector) ASH_UNIT_INTS_CLASS.cast(acc)).lanewise(VectorOperators.ADD, fields.lanewise(VectorOperators.MUL, weights)));
+            acc = ((IntVector) ASH_UNIT_INTS_CLASS.cast(acc)).lanewise(VectorOperators.ADD, fields.lanewise(VectorOperators.MUL, weights));
         }
         return ((IntVector) ASH_UNIT_INTS_CLASS.cast(acc)).reduceLanes(VectorOperators.ADD);
     }
@@ -751,7 +752,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                     var fields = (IntVector) ASH_UNIT_INTS_CLASS.cast(ByteVector.fromArray(ASH_UNIT_BYTES, source, from).rearrange(windows)
                             .reinterpretAsInts().lanewise(VectorOperators.LSHR, shifts).lanewise(VectorOperators.AND, IntVector.broadcast(ASH_UNIT_INTS, mask)));
                     var weights = (IntVector) ASH_UNIT_INTS_CLASS.cast(IntVector.fromArray(ASH_UNIT_INTS, digits, unit * 8));
-                    acc = (IntVector) ASH_UNIT_INTS_CLASS.cast(((IntVector) ASH_UNIT_INTS_CLASS.cast(acc)).lanewise(VectorOperators.ADD, fields.lanewise(VectorOperators.MUL, weights)));
+                    acc = ((IntVector) ASH_UNIT_INTS_CLASS.cast(acc)).lanewise(VectorOperators.ADD, fields.lanewise(VectorOperators.MUL, weights));
                 }
                 float dot = ((float) ((IntVector) ASH_UNIT_INTS_CLASS.cast(acc)).reduceLanes(VectorOperators.ADD) - center) * invScale;
                 int s = scales + 2 * lane, o = offsets + 2 * lane;
@@ -3224,7 +3225,11 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                                   (byte[]) code2.get(), code2.offset() + offset2);
     }
 
-    /** Full registers of 1-float subspaces: each lane's code is one byte of a vector load. */
+    /**
+     * Full registers of 1-float subspaces: each lane's code is one byte of a vector load. Exception to the casts on
+     * loop-carried vectors: the accumulator stays uncast, because the casts take this method past C2's 325-bytecode
+     * inline limit, and diversity scoring inlines it for every pair.
+     */
     private static float pairGatherOneFloat(boolean dot, float[] cb, int[] dimBase, int[] indices,
                                             byte[] c1, int o1, byte[] c2, int o2) {
         int dim = dimBase.length;
@@ -3920,7 +3925,8 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
             // The constants are broadcast here, through the species, so each comes straight from an intrinsic in every
-            // compile (C2 hoists them); only the accumulator, carried across iterations, has its class cast.
+            // compile (C2 hoists them); only the accumulator, carried across iterations, has its class cast. This keeps
+            // the method under C2's 325-bytecode inline limit, as before: check its size when editing it.
             var arr = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i);
             var vMinValue = FloatVector.broadcast(FloatVector.SPECIES_PREFERRED, minValue);
             var recArr = arr.lanewise(VectorOperators.SUB, vMinValue)
