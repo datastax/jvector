@@ -76,6 +76,8 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     private final Scores<C> scores;
     /** The mean of the vectors added, kept as they arrive; see {@link #mean}. */
     private final VectorMean.Running mean;
+    /** For a COSINE index whose model centers unit-length vectors: their running mean; else null. */
+    private final VectorMean.Running unitMean;
     /** The sample the model is trained on; null for an index created with its model. */
     private final OrdinalReservoir reservoir;
     private final long trainingCount;
@@ -206,17 +208,27 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     protected AbstractTrainedStreamingIndex(RandomAccessVectorValues vectors, VectorSimilarityFunction similarity,
                                             Function<BuildScoreProvider, GraphIndexBuilder> builders, Live<C> model,
                                             long trainingCount, boolean finishModelAtFlush) {
+        this(vectors, similarity, builders, model, trainingCount, finishModelAtFlush, false);
+    }
+
+    /**
+     * @param unitMean whether a COSINE index also keeps the running mean of its vectors scaled to unit length, for a
+     *                 model that centers them (see {@link #modelMean})
+     */
+    protected AbstractTrainedStreamingIndex(RandomAccessVectorValues vectors, VectorSimilarityFunction similarity,
+                                            Function<BuildScoreProvider, GraphIndexBuilder> builders, Live<C> model,
+                                            long trainingCount, boolean finishModelAtFlush, boolean unitMean) {
         this(vectors, similarity, Objects.requireNonNull(builders, "builders"),
                 model != null ? new Scores<>(null, model)
                         : new Scores<>(BuildScoreProvider.randomAccessScoreProvider(
                                 Objects.requireNonNull(vectors, "vectors"),
                                 Objects.requireNonNull(similarity, "similarity")), null),
-                trainingCount, finishModelAtFlush);
+                trainingCount, finishModelAtFlush, unitMean);
     }
 
     private AbstractTrainedStreamingIndex(RandomAccessVectorValues vectors, VectorSimilarityFunction similarity,
                                           Function<BuildScoreProvider, GraphIndexBuilder> builders, Scores<C> scores,
-                                          long trainingCount, boolean finishModelAtFlush) {
+                                          long trainingCount, boolean finishModelAtFlush, boolean unitMean) {
         // An index with its model builds with the codes' scores directly; a cold one through the switch.
         super(builders.apply(scores.live != null ? scores.live.scores : scores));
         this.source = Objects.requireNonNull(vectors, "vectors");
@@ -224,6 +236,8 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         this.similarity = Objects.requireNonNull(similarity, "similarity");
         this.scores = scores;
         this.mean = new VectorMean.Running(vectors.dimension());
+        this.unitMean = unitMean && similarity == VectorSimilarityFunction.COSINE
+                ? new VectorMean.Running(vectors.dimension()) : null;
         if (scores.live == null && trainingCount < 1)
             throw new IllegalArgumentException("trainingCount must be positive");
         this.trainingCount = trainingCount;
@@ -309,6 +323,7 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         if (v == null) throw new IllegalArgumentException("No vector at ordinal " + ordinal);
         checkVector(v);
         mean.accept(v);
+        if (unitMean != null) unitMean.accept(v, (float) (1 / Math.sqrt(VectorUtil.dotProduct(v, v))));
         return v;
     }
 
@@ -508,6 +523,19 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
      */
     public VectorFloat<?> mean() {
         return mean.mean();
+    }
+
+    /**
+     * The running mean a model centers vectors on: of the vectors added, or for an index created to keep it, of the
+     * COSINE vectors scaled to unit length. Null before any vector was added.
+     */
+    protected final VectorFloat<?> modelMean() {
+        return unitMean != null ? unitMean.mean() : mean.mean();
+    }
+
+    /** The vectors {@link #modelMean} averages. */
+    protected final long modelMeanCount() {
+        return unitMean != null ? unitMean.count() : mean.count();
     }
 
     public VectorSimilarityFunction similarityFunction() {
