@@ -22,6 +22,7 @@ import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.quantization.ASHVectors;
+import io.github.jbellis.jvector.quantization.AffineInt8Vectors;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.MutableASHVectors;
 import io.github.jbellis.jvector.quantization.MutablePQVectors;
@@ -37,11 +38,13 @@ import org.junit.Test;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -51,7 +54,7 @@ import java.util.function.Function;
 import static org.junit.Assert.*;
 
 /**
- * The lifecycle every streaming index with a trained model shares, for ASH and PQ: a graph with exact scores while
+ * The lifecycle every streaming index with a trained model shares, for ASH, PQ and AINT8: a graph with exact scores while
  * cold, one training at the training count while inserts and searches continue, codes for every node once they are
  * published, a warm start from the trained model, an index that never trains, the flush option, close, hierarchy on
  * and off, and each similarity.
@@ -164,7 +167,47 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
         }
     };
 
-    private static final Kind[] KINDS = {ASH, PQ};
+    private static final Kind AINT8 = new Kind() {
+        @Override
+        public AbstractTrainedStreamingIndex<?> cold(RandomAccessVectorValues vectors, VectorSimilarityFunction vsf,
+                                                     int trainingCount, boolean finishModelAtFlush, boolean hierarchy) {
+            var options = new StreamingAffineInt8Index.Options();
+            options.trainingCount = trainingCount;
+            options.finishModelAtFlush = finishModelAtFlush;
+            return StreamingAffineInt8Index.coldStart(vectors, vsf, builders(hierarchy), options);
+        }
+
+        @Override
+        public AbstractTrainedStreamingIndex<?> warm(RandomAccessVectorValues vectors,
+                                                     AbstractTrainedStreamingIndex<?> trained, boolean hierarchy) {
+            return StreamingAffineInt8Index.withModel(vectors, ((StreamingAffineInt8Index) trained).model(),
+                    trained.similarityFunction(), builders(hierarchy), new StreamingAffineInt8Index.Options());
+        }
+
+        @Override
+        public boolean hasCode(AbstractTrainedStreamingIndex<?> index, int ordinal, VectorFloat<?> v) {
+            var codes = (AffineInt8Vectors) index.liveCodes();
+            if (ordinal >= codes.count()) return false;
+            byte[] row = new byte[codes.getCompressedSize()];
+            codes.getRow(ordinal, row, 0);
+            return Arrays.equals(row, codes.getCompressor().encode(v).row);
+        }
+
+        @Override
+        public double batchRecall(AbstractTrainedStreamingIndex<?> index, List<VectorFloat<?>> data,
+                                  List<VectorFloat<?>> queries, VectorSimilarityFunction vsf) {
+            var quantization = ((StreamingAffineInt8Index) index).codes().getCompressor();
+            var codes = quantization.encodeAll(new ListRandomAccessVectorValues(data, DIM), ForkJoinPool.commonPool());
+            return batch(codes.buildScoreProvider(), q -> codes.precomputedScoreFunctionFor(q, vsf), data, queries, vsf);
+        }
+
+        @Override
+        public String toString() {
+            return "AINT8";
+        }
+    };
+
+    private static final Kind[] KINDS = {ASH, PQ, AINT8};
 
     /** Gaussian vectors around a shared offset, of varying length, so the mean is far from zero. */
     static List<VectorFloat<?>> vectors(int n, long seed) {
