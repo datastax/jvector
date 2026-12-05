@@ -237,14 +237,22 @@ public class ThroughputBenchmark extends AbstractQueryBenchmark {
                      ? new QueuedQueryExecution<>(cs, queries, topK, rerankK, usePruning) : null) {
         if (Boolean.getBoolean("jvector.bench.verifyConcurrentResults")) {
             int count = queries.size();
+            int transients;
             if (queued != null) {
-                queued.verifyConcurrentResults(count, queries::get);
+                transients = queued.verifyConcurrentResults(count, queries::get);
             } else {
                 // Direct callers may naturally combine projections too. Keep
                 // the prepared provider fixed while checking per-thread search
                 // reuse; comparing GEMV with GEMM would test rounding instead.
-                queryStream(cs, count).forEach(i ->
-                        QueryExecutor.verifyConcurrentQuery(cs, topK, rerankK, usePruning, i));
+                transients = (int) queryStream(cs, count).filter(i ->
+                        !QueryExecutor.verifyConcurrentQuery(cs, topK, rerankK, usePruning, i)).count();
+                QueryExecutor.checkTransientMismatches(transients, count);
+            }
+            if (transients > 0) {
+                // the JIT recompiled a kernel during a check (see QueryExecutor.MISMATCH_REPEATS)
+                System.out.printf(java.util.Locale.ROOT,
+                        "[Validation] %,d of %,d queries matched only when repeated (topK=%d, rerankK=%d)%n",
+                        transients, count, topK, rerankK);
             }
             if (diagnosticLevel != DiagnosticLevel.NONE) {
                 diagnostics.console(String.format(java.util.Locale.ROOT,

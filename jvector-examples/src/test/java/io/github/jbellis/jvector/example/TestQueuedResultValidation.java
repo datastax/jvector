@@ -16,6 +16,7 @@
 package io.github.jbellis.jvector.example;
 
 import io.github.jbellis.jvector.example.benchmarks.datasets.DataSet;
+import io.github.jbellis.jvector.example.benchmarks.QueryExecutor;
 import io.github.jbellis.jvector.example.benchmarks.QueuedQueryExecution;
 import io.github.jbellis.jvector.example.benchmarks.datasets.SimpleDataSet;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
@@ -66,6 +67,8 @@ public class TestQueuedResultValidation {
 
     private static final class Graph implements ImmutableGraphIndex {
         final AtomicInteger bindings = new AtomicInteger();
+        /** Later searches of a prepared state score differently this many times in all, as a JIT tier change can. */
+        final AtomicInteger glitches = new AtomicInteger();
         final boolean corrupt;
         Graph(boolean corrupt) { this.corrupt = corrupt; }
         public NodesIterator getNodes(int level) { return new NodesIterator.ArrayNodesIterator(new int[]{0}); }
@@ -97,7 +100,9 @@ public class TestQueuedResultValidation {
                 public SearchScoreProvider scoreProviderFor(PreparedQuery prepared, boolean rerank) {
                     State state = (State) prepared;
                     bindings.incrementAndGet();
-                    float score = state.projected + (corrupt && state.searches++ > 0 ? .1f : 0);
+                    boolean later = state.searches++ > 0;
+                    boolean wrong = later && (corrupt || glitches.get() > 0 && glitches.getAndDecrement() > 0);
+                    float score = state.projected + (wrong ? .1f : 0);
                     return new DefaultSearchScoreProvider((ScoreFunction.ExactScoreFunction) node -> score);
                 }
             };
@@ -145,7 +150,29 @@ public class TestQueuedResultValidation {
             assertTrue(error.getMessage().startsWith("Concurrent prepared query mismatch at "));
         }
     }
+    @Test(timeout=10000)
+    public void queuedMismatchThatMatchesWhenRepeatedIsTransient() throws Exception {
+        var graph = new Graph(false);
+        graph.glitches.set(1);
+        try (var cs = system(graph, 2); var queued = QueuedQueryExecution.forFloatQueries(cs, 1, 1, false)) {
+            var queries = ((DataSet) cs.getDataSet()).getQueryVectors();
+            assertEquals(1, queued.verifyConcurrentResults(queries.size(), queries::get));
+        }
+    }
+
+    @Test
+    public void transientMismatchesFailBeyondOnePercent() {
+        QueryExecutor.checkTransientMismatches(10, 100);
+        QueryExecutor.checkTransientMismatches(100, 10_000);
+        assertThrows(IllegalStateException.class, () -> QueryExecutor.checkTransientMismatches(11, 100));
+        assertThrows(IllegalStateException.class, () -> QueryExecutor.checkTransientMismatches(101, 10_000));
+    }
+
     private Grid.ConfiguredSystem directSystem(boolean corrupt, AtomicInteger preparations) {
+        return directSystem(corrupt, preparations, new AtomicInteger());
+    }
+
+    private Grid.ConfiguredSystem directSystem(boolean corrupt, AtomicInteger preparations, AtomicInteger glitches) {
         List<VectorFloat<?>> queries = java.util.Collections.nCopies(97, vector(.3f));
         var data = new SimpleDataSet("direct-validation", VectorSimilarityFunction.DOT_PRODUCT,
                 List.of(vector(1)), queries, java.util.Collections.nCopies(queries.size(), List.of(0)));
@@ -156,8 +183,11 @@ public class TestQueuedResultValidation {
                 // caller threads may produce distinct, individually valid math.
                 final float value = query.get(0) + Thread.currentThread().getId() * .00001f;
                 final int[] calls = {0};
-                return new DefaultSearchScoreProvider((ScoreFunction.ExactScoreFunction) node ->
-                        value + (corrupt && calls[0]++ > 0 ? .1f : 0));
+                return new DefaultSearchScoreProvider((ScoreFunction.ExactScoreFunction) node -> {
+                    boolean later = calls[0]++ > 0;
+                    boolean wrong = later && (corrupt || glitches.get() > 0 && glitches.getAndDecrement() > 0);
+                    return value + (wrong ? .1f : 0);
+                });
             }
         };
     }
@@ -181,7 +211,17 @@ public class TestQueuedResultValidation {
                     () -> io.github.jbellis.jvector.example.benchmarks.QueryExecutor
                             .verifyConcurrentQuery(cs, 1, 1, false, 0));
             assertTrue(error.getMessage().startsWith("Concurrent prepared query mismatch at "));
-            assertEquals(1, preparations.get());
+            assertEquals("the check and each freshly prepared repeat", 3, preparations.get());
+        }
+    }
+
+    @Test(timeout=10000)
+    public void directMismatchThatMatchesWhenRepeatedIsTransient() throws Exception {
+        var preparations = new AtomicInteger();
+        try (var cs = directSystem(false, preparations, new AtomicInteger(1))) {
+            assertFalse(QueryExecutor.verifyConcurrentQuery(cs, 1, 1, false, 0));
+            assertEquals(2, preparations.get());
+            assertTrue(QueryExecutor.verifyConcurrentQuery(cs, 1, 1, false, 1));
         }
     }
 

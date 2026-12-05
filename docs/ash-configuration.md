@@ -329,7 +329,7 @@ integrations select their own admission policy and executors. See
 | Setting | Default | Optional values / definition |
 | --- | --- | --- |
 | `jvector.bench.queryThreads` | `0` | Direct caller count: `0` uses common pool, `1` is serial, larger positive values use a dedicated caller pool. Does not set queued worker count. |
-| `jvector.bench.verifyConcurrentResults` | `false` | `true` / `false`; validate concurrent results against reference results. |
+| `jvector.bench.verifyConcurrentResults` | `false` | `true` / `false`; validate concurrent results against reference results. A query whose results differ is checked again, freshly prepared; one that then matches counts as a JIT rounding transient, and more than 1% of queries (at least 10) fail validation. |
 | `jvector.bench.runConfig` | `jvector-examples/yaml-configs/run-config.yml` | Run YAML path for measured benchmarks, console and CSV fields. |
 | `jvector.bench.sourceRef` | Unset | Source identity for provenance; no numerical effect. |
 

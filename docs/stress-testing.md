@@ -14,7 +14,12 @@ The script looks for:
 - **Exceptions and crashes** anywhere in training, construction, writing,
   reloading or search, with assertions enabled (`-ea`). Before measuring, BenchYAML
   also checks that every query returns the same results when repeated, and that
-  queued searches match serial ones (`jvector.bench.verifyConcurrentResults`).
+  queued searches match serial ones (`jvector.bench.verifyConcurrentResults`). A
+  query that differs is checked again with a freshly prepared query: the check runs
+  before warmup, and a Panama kernel compiled between two searches can round a
+  score differently and reorder a tie. A query that matches when checked again is
+  counted in the run's `transients` column; more than 1% of queries (at least 10)
+  that only match when checked again, or any that never match, fail the run.
 - **Recall collapses.** Each result row must reach a recall floor that depends on
   how much the search can be expected to lose; see [Recall floors](#recall-floors).
 - **Differences between implementations.** A share of the cases also runs under
@@ -132,7 +137,8 @@ datasets once you have seen a few runs.
 <output>/
   run.json                 seed, source commit, jar, datasets, variants and arguments of each run
   cases.jsonl              one record per case and variant, appended as runs finish
-  cases.csv                the same as a table: outcome, detail, time and the sampled settings
+  cases.csv                the same as a table: outcome, detail, time, transients (queries
+                           that matched only when checked again) and the sampled settings
   results.csv              every BenchYAML result row (recall, QPS, visited nodes, build time),
                            with the case, variant and outcome
   summary.txt              outcome counts, the runs that did not pass, failure rates by

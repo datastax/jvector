@@ -494,8 +494,11 @@ def run_variant(case_dir, variant, settings, config_tree):
     if outcome == "pass" and not settings["keep"]:
         for leftover in ("tmp", "index_cache", "compressor_cache", "pq_cache"):
             shutil.rmtree(work / leftover, ignore_errors=True)
+    # Checks that matched only when repeated: the JIT recompiled a kernel between two searches.
+    transients = sum(int(m.replace(",", "")) for m in
+                     re.findall(r"\[Validation\] ([\d,]+) of [\d,]+ queries matched only when repeated", output))
     return {"variant": variant, "outcome": outcome, "detail": detail, "exit": rc, "seconds": seconds,
-            "rows": rows}
+            "transients": transients, "rows": rows}
 
 
 # Frames of BenchYAML's config validation: the YAML classes, Grid's case checks and the
@@ -731,7 +734,7 @@ def summarize(output):
         return
     entries = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
-    case_columns = ["case", "seed", "variant", "outcome", "detail", "exit", "seconds"]
+    case_columns = ["case", "seed", "variant", "outcome", "detail", "exit", "seconds", "transients"]
     describe_columns = list(entries[0]["describe"].keys()) if entries else []
     with open(output / "cases.csv", "w", newline="") as f:
         writer = csv.writer(f)
@@ -840,6 +843,8 @@ def main():
     summary.add_argument("output", type=Path)
 
     args = parser.parse_args()
+    # SIGTERM (kill, a closed nohup session) stops the run like Ctrl-C, so the JVM is killed too.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     if args.command == "run":
         if args.cases is None and args.hours is None:
             parser.error("give --cases, --hours or both")

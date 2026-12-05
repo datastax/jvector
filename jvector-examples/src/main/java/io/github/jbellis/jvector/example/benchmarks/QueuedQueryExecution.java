@@ -213,15 +213,28 @@ public final class QueuedQueryExecution<Q> implements AutoCloseable {
      * Checks handoff and result ownership using the same prepared arithmetic on
      * the preparing thread and the executing thread. Runs outside measurement;
      * native numerical tests and AccuracyBenchmark check projection/recall.
+     * A mismatched query is submitted again, freshly prepared, as
+     * {@link QueryExecutor#verifyConcurrentQuery} repeats a direct check.
+     *
+     * @return the number of queries that matched only when repeated
      */
-    public void verifyConcurrentResults(int count, IntFunction<Q> source) {
+    public int verifyConcurrentResults(int count, IntFunction<Q> source) {
         if (measuring) throw new IllegalStateException("Validation cannot run during measurement");
         Pass<Q> pass = runPass(count, source, null, true, true);
+        int transients = 0;
         for (int i = 0; i < count; i++) {
-            if (!Arrays.equals(pass.references[i].getNodes(), pass.results[i].getNodes())
-                    || pass.references[i].getVisitedCount() != pass.results[i].getVisitedCount())
-                throw new IllegalStateException("Concurrent prepared query mismatch at " + i);
+            if (QueryExecutor.sameResult(pass.references[i], pass.results[i])) continue;
+            int ordinal = i;
+            boolean matched = false;
+            for (int attempt = 0; attempt < QueryExecutor.MISMATCH_REPEATS && !matched; attempt++) {
+                Pass<Q> repeat = runPass(1, k -> source.apply(ordinal), null, true, true);
+                matched = QueryExecutor.sameResult(repeat.references[0], repeat.results[0]);
+            }
+            if (!matched) throw new IllegalStateException("Concurrent prepared query mismatch at " + i);
+            transients++;
         }
+        QueryExecutor.checkTransientMismatches(transients, count);
+        return transients;
     }
 
     private Pass<Q> runPass(int count, IntFunction<Q> source,
