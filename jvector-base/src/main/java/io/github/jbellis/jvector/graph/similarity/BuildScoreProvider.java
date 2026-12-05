@@ -26,6 +26,7 @@ import io.github.jbellis.jvector.graph.VectorValues;
 import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
 import io.github.jbellis.jvector.quantization.BQVectors;
 import io.github.jbellis.jvector.quantization.PQVectors;
+import io.github.jbellis.jvector.util.ThreadScratch;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
@@ -225,7 +226,8 @@ public interface BuildScoreProvider {
      */
     static BuildScoreProvider pqBuildScoreProvider(VectorSimilarityFunction vsf, PQVectors pqv) {
         int dimension = pqv.getOriginalSize() / Float.BYTES;
-        final ThreadLocal<VectorFloat<?>> reusableVector = ThreadLocal.withInitial(() -> vts.createFloatVector(dimension));;
+        // held here, as a pool may erase its threads' locals between tasks
+        final ThreadScratch<VectorFloat<?>> reusableVector = new ThreadScratch<>(() -> vts.createFloatVector(dimension));
 
         return new BuildScoreProvider() {
             @Override

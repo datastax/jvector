@@ -33,7 +33,9 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -594,5 +596,27 @@ public class TestProductQuantization extends RandomizedTest {
         assertThrows(IllegalArgumentException.class, () -> ProductQuantization.compute(ravv100, pqM, 150, false));
         ProductQuantization.compute(ravv200, pqM, 150, false);  // should not throw
         assertThrows(IllegalArgumentException.class, () -> ProductQuantization.compute(ravv200, pqM, 256, false));
+    }
+
+    /**
+     * Each pool thread keeps its query table across tasks, also in a pool that erases its threads' locals between tasks
+     * (the common pool on JDK 24 and later), so builds do not allocate a table per task.
+     */
+    @Test
+    public void testPartialSumsSurvivePoolTasks() {
+        var ravv = new ListRandomAccessVectorValues(createRandomVectors(512, 8), 8);
+        var pq = ProductQuantization.compute(ravv, 2, DEFAULT_CLUSTERS, false);
+        var seen = new ConcurrentHashMap<Thread, VectorFloat<?>>();
+        var replaced = new AtomicInteger();
+        for (int round = 0; round < 20; round++) {
+            ForkJoinPool.commonPool().submit(() -> IntStream.range(0, 1000).parallel().forEach(i -> {
+                var sums = pq.reusablePartialSums();
+                var first = seen.putIfAbsent(Thread.currentThread(), sums);
+                if (first != null && first != sums) {
+                    replaced.incrementAndGet();
+                }
+            })).join();
+        }
+        assertEquals("query tables made again for a thread", 0, replaced.get());
     }
 }

@@ -32,6 +32,7 @@ import io.github.jbellis.jvector.graph.disk.feature.SeparatedNVQ;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedVectors;
 import io.github.jbellis.jvector.util.ExplicitThreadLocal;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
+import io.github.jbellis.jvector.util.ThreadScratch;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -502,6 +503,7 @@ public class TestRetainedMemoryAccounting {
         // which a projection can capture) are not owned.
         if (value instanceof Class<?> || value instanceof Enum<?>
                 || value instanceof ThreadLocal<?> || value instanceof ExplicitThreadLocal<?>
+                || value instanceof ThreadScratch<?>
                 || value instanceof io.github.jbellis.jvector.vector.VectorUtilSupport) return false;
         if (value.getClass().isArray() && value.getClass().getComponentType().isEnum()) return false;
         if (value instanceof Integer && value == Integer.valueOf((Integer) value)) return false;

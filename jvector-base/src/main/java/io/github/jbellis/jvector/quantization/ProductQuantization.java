@@ -26,6 +26,7 @@ import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.util.Accountable;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
+import io.github.jbellis.jvector.util.ThreadScratch;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
@@ -78,7 +79,8 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     private final io.github.jbellis.jvector.util.MaxVectorLength maxEncoded = new io.github.jbellis.jvector.util.MaxVectorLength();
     /** The first on-disk format version that stores {@link #maxEncodedNorm}. */
     static final int MAX_NORM_VERSION = 7;
-    private final ThreadLocal<VectorFloat<?>> partialSums; // for dot product, euclidean, and cosine partials
+    // for dot product, euclidean, and cosine partials; held here, as a pool may erase its threads' locals
+    private final ThreadScratch<VectorFloat<?>> partialSums;
     private final AtomicReference<VectorFloat<?>> partialSquaredMagnitudes; // for cosine partials
     // Codebooks back to back with per-dimension lookups, created on first diversity scoring.
     private final AtomicReference<CodebookLayout> codebookLayout = new AtomicReference<>();
@@ -242,7 +244,7 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         }
         this.zeroCenter = vectorTypeSupport.createFloatVector(originalDimension);
         this.anisotropicThreshold = anisotropicThreshold;
-        this.partialSums = ThreadLocal.withInitial(() -> vectorTypeSupport.createFloatVector(getSubspaceCount() * getClusterCount()));
+        this.partialSums = new ThreadScratch<>(() -> vectorTypeSupport.createFloatVector(getSubspaceCount() * getClusterCount()));
         this.partialSquaredMagnitudes = new AtomicReference<>(null);
         this.minSubspaceWidth = Arrays.stream(subvectorSizesAndOffsets).mapToInt(m -> m[0]).min().orElse(0);
         this.maxSubspaceWidth = Arrays.stream(subvectorSizesAndOffsets).mapToInt(m -> m[0]).max().orElse(0);
