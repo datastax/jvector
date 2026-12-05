@@ -1832,7 +1832,9 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 for (int j = 0; j < nNeighbors; j++) {
                     int neighbor = in.readInt();
                     float score = in.readFloat();
-                    ca.addInOrder(neighbor, sf.similarityTo(neighbor));
+                    // scored again, the stored order need not hold (scores can differ, or be asymmetric): sort
+                    float rescored = sf.similarityTo(neighbor);
+                    ca.insertAt(ca.descSortFindRightMostInsertionPoint(rescored), neighbor, rescored);
                 }
                 graph.connectNode(level, nodeId, ca);
                 nodeLevelMap.put(nodeId, level);
@@ -1874,7 +1876,9 @@ public class GraphIndexBuilder implements Closeable, Accountable {
             var ca = new NodeArray(nNeighbors);
             for (int j = 0; j < nNeighbors; j++) {
                 int neighbor = in.readInt();
-                ca.addInOrder(neighbor, sf.similarityTo(neighbor));
+                // scored again, the stored order need not hold (scores can differ, or be asymmetric): sort
+                float score = sf.similarityTo(neighbor);
+                ca.insertAt(ca.descSortFindRightMostInsertionPoint(score), neighbor, score);
             }
             graph.connectNode(0, nodeId, ca);
             graph.markComplete(new NodeAtLevel(0, nodeId));
