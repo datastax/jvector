@@ -36,7 +36,8 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
  */
 public final class ScratchBuffers {
     private static final VectorTypeSupport vectorTypeSupport = VectorizationProvider.getInstance().getVectorTypeSupport();
-    private static final ThreadLocal<ScratchBuffers> PER_THREAD = ThreadLocal.withInitial(ScratchBuffers::new);
+    // not a ThreadLocal: a pool may erase its threads' locals between tasks (the common pool does on JDK 24 and later)
+    private static final ThreadScratch<ScratchBuffers> PER_THREAD = new ThreadScratch<>(ScratchBuffers::new);
 
     /** Free buffers of one kind and length, used as a stack. */
     private static final class Free {
