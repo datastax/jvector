@@ -83,7 +83,7 @@ python3 jvector-examples/run-stress.py run --output ~/jvector-stress/a --cases 5
 | --- | --- | --- |
 | `--output DIR` | required | Directory for the cases and results. A later run into the same directory adds to it. |
 | `--cases N`, `--hours H` | one is required | Stop after N cases, or stop starting cases after H hours; with both, whichever comes first. |
-| `--seed S` | random | Master seed. The seed is printed and saved in `run.json`; the same seed, datasets and variants regenerate the same cases. |
+| `--seed S` | random | Master seed. The seed is printed and saved in `runs.jsonl`; the same seed, datasets and variants regenerate the same cases. |
 | `--datasets NAME...` | `e5-small-v2-100k gecko-100k cohere-english-v3-100k glove-50-angular sift-128-euclidean` | Datasets to sample from. Any of the public datasets listed in the script's `DATASETS` table; it covers dot-product and Euclidean data from 25 to 1536 dimensions. |
 | `--variants V...` | `native panama` | Each is `native`, `panama` or `default` (scalar Java), and `native@ISA` caps the native kernels, for example `native@avx2`, `native@sse42`, or `native@neon` on AArch64. The first variant runs every case. |
 | `--compare-rate F` | `0.25` | Fraction of cases that also run under the other variants. |
@@ -97,6 +97,7 @@ python3 jvector-examples/run-stress.py run --output ~/jvector-stress/a --cases 5
 | `--jvm-arg ARG` | none | Extra JVM argument, repeatable, for example `--jvm-arg=-XX:+UseZGC`. |
 | `--recall-floor F` | `0.5` | The strict recall floor; see [Recall floors](#recall-floors). |
 | `--recall-floor-unreranked F` | `0.2` | The loose recall floor; see [Recall floors](#recall-floors). |
+| `--recall-floor-bq F` | `0.05` | The recall floor for cases that search or build with BQ; see [Recall floors](#recall-floors). |
 | `--compare-tolerance F` | `0.03` | Largest recall difference between two variants of a case. Graph construction is concurrent, so two builds of one configuration differ a little. |
 | `--keep-artifacts` | off | Keep the indexes and caches of passing runs too. |
 | `--on-disk-version N` | the checkout's `default.yml` | `onDiskIndexVersion` written into each case. |
@@ -122,11 +123,14 @@ row gets the floor for what it searched with:
 | --- | --- |
 | Search scores source vectors (search compression `None`) | `--recall-floor` (0.5) |
 | ASH or PQ codes of at least one bit per original dimension, reranked with FP32 or NVQ, overquery 2 or more | `--recall-floor` (0.5) |
-| Any other row with codes of at least one bit per dimension, including all BQ rows | `--recall-floor-unreranked` (0.2) |
+| BQ search or BQ construction, reranked or not | `--recall-floor-bq` (0.05) |
+| Any other row with codes of at least one bit per dimension | `--recall-floor-unreranked` (0.2) |
 | Codes under one bit per dimension | a quarter of `--recall-floor-unreranked` (0.05) |
 
-The lowest floor only catches a collapse, such as codes scored against the wrong
-vectors. `cases.csv` records each case's `code_bits_per_dim`. A `low-recall` run
+The lowest floors only catch a collapse, such as codes scored against the wrong
+vectors. BQ gets one because its recall depends heavily on the data: on
+e5-small-v2 with `outDegree: 8` it reached 0.09 at overquery 1, reranked. A graph
+built from BQ codes is weak whatever searches it: exact search on one reached 0.43. `cases.csv` records each case's `code_bits_per_dim`. A `low-recall` run
 is worth a look, not proof of a bug: graph settings such as `outDegree: 8` without
 hierarchy can be weak on hard datasets. Raise or lower the floors for your
 datasets once you have seen a few runs.
@@ -135,7 +139,8 @@ datasets once you have seen a few runs.
 
 ```
 <output>/
-  run.json                 seed, source commit, jar, datasets, variants and arguments of each run
+  runs.jsonl               one line per invocation: seed, first case, source commit, jar,
+                           datasets, variants and arguments
   cases.jsonl              one record per case and variant, appended as runs finish
   cases.csv                the same as a table: outcome, detail, time, transients (queries
                            that matched only when checked again) and the sampled settings
@@ -159,7 +164,11 @@ separate one bug hit fifty times from fifty different bugs. Then open the
 `output.log` of a failing run.
 
 `results.csv` has a column for every field any case logged; load it in a
-spreadsheet or pandas to compare recall or build time across settings.
+spreadsheet or pandas to compare recall or build time across settings. Its
+throughput (`search.throughput.avg_qps`) is measured cold, with no warmup and one
+timed pass, and the variants of a case always run in the same order. It shows
+large differences and nothing finer; to compare throughput, run the case's
+`index.yml` with BenchYAML's default run configuration or `benchyaml-play.sh`.
 `summarize` rebuilds the three summary files, for example after copying an output
 directory from another machine:
 
@@ -189,7 +198,11 @@ index-parameters file.
 
 - Each case loads its dataset in a new JVM, so the small datasets keep cases short.
   Most cases take under a minute on a 16-core machine; streaming ASH cases with
-  a cold start and single-worker builds take longer.
+  a cold start, single-worker builds and the 1M-vector datasets (glove, sift) take
+  longer. Datasets above 300,000 vectors are never built on a single worker.
+- ASH codes are sampled with at least 16 projected dimensions (a quarter of the
+  dimension for smaller datasets), so a graph is never built or searched with
+  scores close to noise.
 - Runs do not reuse saved indexes or trained models; every case trains and
   builds from scratch.
 - The sampler does not generate configurations that the guide says BenchYAML

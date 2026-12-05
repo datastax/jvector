@@ -55,23 +55,30 @@ import time
 REPO = Path(__file__).resolve().parent.parent
 YAML_CONFIGS = REPO / "jvector-examples/yaml-configs"
 
-# Datasets from the public catalog, with their dimensions. The sampler keeps compression
-# settings valid and meaningful for the dimension (no BQ on small vectors, ASH projections
-# that fit the dimension, PQ subspaces of at least 4 dimensions). Int8 datasets are left out: they accept only uncompressed on-disk indexes.
+# Datasets from the public catalog: (dimension, base vectors). The sampler keeps compression
+# settings valid and meaningful for the dimension (no BQ on small vectors, ASH projections of
+# at least MIN_ASH_DIMS, PQ subspaces of at least 4 dimensions) and builds the larger datasets
+# on several workers. Int8 datasets are left out: they accept only uncompressed on-disk indexes.
 DATASETS = {
-    "e5-small-v2-100k": 384,
-    "gecko-100k": 768,
-    "cohere-english-v3-100k": 1024,
-    "ada002-100k": 1536,
-    "openai-v3-small-1536-100k": 1536,
-    "e5-base-v2-100k": 768,
-    "glove-25-angular": 25,
-    "glove-50-angular": 50,
-    "glove-100-angular": 100,
-    "nytimes-256-angular": 256,
-    "lastfm-64-dot": 65,
-    "sift-128-euclidean": 128,
+    "e5-small-v2-100k": (384, 99_443),
+    "gecko-100k": (768, 98_391),
+    "cohere-english-v3-100k": (1024, 99_685),
+    "ada002-100k": (1536, 99_287),
+    "openai-v3-small-1536-100k": (1536, 100_000),
+    "e5-base-v2-100k": (768, 99_446),
+    "glove-25-angular": (25, 1_183_514),
+    "glove-50-angular": (50, 1_183_514),
+    "glove-100-angular": (100, 1_183_514),
+    "nytimes-256-angular": (256, 290_000),
+    "lastfm-64-dot": (65, 292_385),
+    "sift-128-euclidean": (128, 1_000_000),
 }
+# Fewer projected dimensions than this make ASH scores close to noise: a graph built or searched
+# with them measures nothing useful (a 50-dimensional dataset once got 8, and recall 0.03).
+MIN_ASH_DIMS = 16
+# Datasets with more base vectors than this are never built on fewer than 2 workers: one worker
+# took up to 22 minutes on glove-50.
+SINGLE_WORKER_MAX_VECTORS = 300_000
 DEFAULT_DATASETS = ["e5-small-v2-100k", "gecko-100k", "cohere-english-v3-100k", "glove-50-angular",
                     "sift-128-euclidean"]
 
@@ -95,9 +102,11 @@ def ash_projected_dims(dim, ratio, bits):
 
 
 def sample_ash(rng, dim, construction_scoring=None):
-    """ASH parameters whose projected dimension count is between 1 and the dataset dimension."""
+    """ASH parameters whose projected dimension count is at least MIN_ASH_DIMS (a quarter of a
+    smaller dataset's dimension) and at most the dataset dimension."""
+    least = min(MIN_ASH_DIMS, max(1, dim // 4))
     choices = [(ratio, bits) for ratio in (8, 16, 32, 64, 128, 256) for bits in (1, 1, 2, 2, 3, 4, 4, 8)
-               if 1 <= ash_projected_dims(dim, ratio, bits) <= dim]
+               if least <= ash_projected_dims(dim, ratio, bits) <= dim]
     ratio, bits = rng.choice(choices)
     return {
         "compressionRatio": ratio,
@@ -131,7 +140,7 @@ def compression_entry(kind, params=None, scoring=None):
 def sample_case(rng, datasets, onDiskIndexVersion):
     """One index-parameters config as a dict, within BenchYAML's documented rules."""
     dataset = rng.choice(datasets)
-    dim = DATASETS.get(dataset, 0)
+    dim, base_vectors = DATASETS[dataset]
     big = dim >= 256
 
     index_type = rng.choice(["inMemory", "onDisk"])
@@ -158,7 +167,7 @@ def sample_case(rng, datasets, onDiskIndexVersion):
         construction["fusedGraph"] = ["Yes" if fused else "No"]
 
     if rng.random() < 0.3:
-        construction["workers"] = rng.choice([1, 2, 4])
+        construction["workers"] = rng.choice([1, 2, 4] if base_vectors <= SINGLE_WORKER_MAX_VECTORS else [2, 4])
     construction["outDegree"] = [rng.choice([8, 16, 32, 48, 64])]
     construction["efConstruction"] = [rng.choice([32, 64, 100, 200])]
     construction["neighborOverflow"] = [rng.choice([1.0, 1.2, 1.5, 2.0])]
@@ -284,7 +293,7 @@ def describe(config):
         "ash_bits": q.get("parameters", {}).get("bitsPerDimension", "") if q["type"] == "ASH" else "",
         "ash_landmarks": q.get("parameters", {}).get("landmarkCount", "") if q["type"] == "ASH" else "",
         "cold_start": (c.get("coldStartSize") or [""])[0],
-        "code_bits_per_dim": code_bits_per_dimension(q, DATASETS.get(config["dataset"], 1)),
+        "code_bits_per_dim": code_bits_per_dimension(q, DATASETS[config["dataset"]][0]),
     }
 
 
@@ -555,32 +564,34 @@ def recall_of(row):
     return None
 
 
-def floor_for(row, settings, code_bits):
-    """The recall floor for a row. Exact search, and ASH or PQ codes of at least one bit per
-    dimension rescored from at least twice the candidates, should come close to the graph's
-    own recall. Anything else can be weak without being wrong: smaller codes lose more, and
-    BQ depends heavily on the data."""
+def floor_for(row, settings, described):
+    """The recall floor for a row of the case described. Exact search, and ASH or PQ codes
+    of at least one bit per dimension rescored from at least twice the candidates, should come
+    close to the graph's own recall. Anything else can be weak without being wrong: smaller codes
+    lose more, and BQ depends heavily on the data, whether it searches the graph or built it."""
+    code_bits = described.get("code_bits_per_dim", 1.0)
     compressor = row.get("search_compressor") or "None"
+    if compressor.startswith("Binary") or described.get("build") == "BQ":
+        return settings["floor_bq"]
     if compressor.startswith("None"):
         return settings["floor"]
     try:
         overquery = float(row.get("overquery") or 1)
     except ValueError:
         overquery = 1.0
-    if (row.get("reranking_type") in ("FP32", "NVQ") and overquery >= 2 and code_bits >= 1
-            and not compressor.startswith("Binary")):
+    if row.get("reranking_type") in ("FP32", "NVQ") and overquery >= 2 and code_bits >= 1:
         return settings["floor"]
     # Codes under one bit per dimension only have to beat a collapse, such as codes scored
     # against the wrong vectors.
     return settings["floor_unreranked"] if code_bits >= 1 else settings["floor_unreranked"] / 4
 
 
-def check_recall(record, settings, code_bits):
+def check_recall(record, settings, described):
     if record["outcome"] != "pass":
         return
     for row in record["rows"]:
         recall = recall_of(row)
-        floor = floor_for(row, settings, code_bits)
+        floor = floor_for(row, settings, described)
         if recall is not None and recall < floor:
             record["outcome"] = "low-recall"
             record["detail"] = (f"recall {recall:.3f} < {floor} at topK {row.get('topK')} overquery "
@@ -615,7 +626,7 @@ def run_case(case_dir, case, config, variants, settings, config_tree):
     records = []
     for variant in variants:
         record = run_variant(case_dir, variant, settings, config_tree)
-        check_recall(record, settings, case["describe"]["code_bits_per_dim"])
+        check_recall(record, settings, case["describe"])
         records.append(record)
         if record["outcome"] in ("rejected",):
             break  # the config itself is at fault; other variants would reject it too
@@ -641,6 +652,7 @@ def settings_from(args, jar, ref):
         "jar": jar, "ref": ref, "java_home": args.java_home, "heap": args.heap, "timeout": args.timeout,
         "assertions": not args.no_assertions, "jvm_args": args.jvm_arg or [], "keep": args.keep_artifacts,
         "data_dir": args.data.resolve(), "floor": args.recall_floor, "floor_unreranked": args.recall_floor_unreranked,
+        "floor_bq": args.recall_floor_bq,
         "tolerance": args.compare_tolerance, "onDiskIndexVersion": args.on_disk_version,
     }
 
@@ -660,10 +672,12 @@ def command_run(args):
     seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2 ** 31)
     master = random.Random(seed)
     existing = len(list((output / "cases").glob("*"))) if (output / "cases").exists() else 0
-    (output / "run.json").write_text(json.dumps({
-        "seed": seed, "source_ref": ref, "jar": str(jar), "datasets": datasets, "variants": args.variants,
-        "compare_rate": args.compare_rate, "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "argv": sys.argv}, indent=2) + "\n")
+    # One line per invocation: a later run into the same directory adds cases and its own line.
+    with open(output / "runs.jsonl", "a") as f:
+        f.write(json.dumps({
+            "seed": seed, "first_case": f"{existing:05d}", "source_ref": ref, "jar": str(jar), "datasets": datasets,
+            "variants": args.variants, "compare_rate": args.compare_rate,
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "argv": sys.argv}) + "\n")
     print(f"Seed {seed}, source {ref}, variants {args.variants}, output {output}", flush=True)
 
     deadline = time.time() + args.hours * 3600 if args.hours else None
@@ -706,15 +720,14 @@ def command_replay(args):
     settings = settings_from(args, jar, source_ref())
     config_tree = prepare_config_tree(output, settings["data_dir"], args.catalog or [])
     case_file = case_dir / "case.json"
-    code_bits = (json.loads(case_file.read_text())["describe"].get("code_bits_per_dim", 1.0)
-                 if case_file.exists() else 1.0)
+    described = json.loads(case_file.read_text())["describe"] if case_file.exists() else {}
     replay_dir = case_dir / f"replay-{time.strftime('%Y%m%d-%H%M%S')}"
     replay_dir.mkdir()
     shutil.copy(case_dir / "index.yml", replay_dir / "index.yml")
     records = []
     for variant in variants:
         record = run_variant(replay_dir, variant, settings, config_tree)
-        check_recall(record, settings, code_bits)
+        check_recall(record, settings, described)
         records.append(record)
     compare_variants(records, settings["tolerance"])
     for record in records:
@@ -816,6 +829,9 @@ def main():
         p.add_argument("--recall-floor-unreranked", type=float, default=0.2,
                        help="minimum recall for every other row; a quarter of it for codes under one "
                             "bit per dimension (default 0.2)")
+        p.add_argument("--recall-floor-bq", type=float, default=0.05,
+                       help="minimum recall for cases that search or build with BQ, which depends heavily on the "
+                            "data (default 0.05)")
         p.add_argument("--compare-tolerance", type=float, default=0.03,
                        help="largest recall difference between variants of a case (default 0.03)")
         p.add_argument("--on-disk-version", type=int, default=default_on_disk_version(),
@@ -826,7 +842,7 @@ def main():
     run.add_argument("--output", type=Path, required=True, help="directory for cases and results")
     run.add_argument("--cases", type=int, help="stop after this many cases")
     run.add_argument("--hours", type=float, help="stop starting cases after this many hours")
-    run.add_argument("--seed", type=int, help="master seed (default: random, recorded in run.json)")
+    run.add_argument("--seed", type=int, help="master seed (default: random, recorded in runs.jsonl)")
     run.add_argument("--datasets", nargs="+", help=f"datasets to sample from (default: {' '.join(DEFAULT_DATASETS)})")
     run.add_argument("--variants", nargs="+", type=parse_variant, default=["native", "panama"],
                      help="provider[@isa] variants; the first runs every case (default: native panama)")
