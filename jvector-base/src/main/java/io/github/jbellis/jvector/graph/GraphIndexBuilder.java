@@ -1673,12 +1673,15 @@ public class GraphIndexBuilder implements Closeable, Accountable {
             } else {
                 gs.initializeInternal(searchScoreProvider, entry, bits);
 
-                // Move downward from entry.level to 1
+                // Move downward from entry.level to 1. Upper layers accept what layer 0 does, deleted nodes included,
+                // as searches do: a deleted node stays in the graph, with its edges, until cleanup removes it, and an
+                // upper layer may hold only deleted nodes (often just the entry), which would leave the layers below
+                // without entry points.
                 for (int lvl = entry.level; lvl > 0; lvl--) {
                     if (lvl > nodeLevel.level) {
-                        gs.searchOneLayer(searchScoreProvider, 1, Float.NEGATIVE_INFINITY, lvl, gs.getView().liveNodes());
+                        gs.searchOneLayer(searchScoreProvider, 1, Float.NEGATIVE_INFINITY, lvl, bits);
                     } else {
-                        gs.searchOneLayer(searchScoreProvider, beamWidth, Float.NEGATIVE_INFINITY, lvl, gs.getView().liveNodes());
+                        gs.searchOneLayer(searchScoreProvider, beamWidth, Float.NEGATIVE_INFINITY, lvl, bits);
                         NodeScore[] neighbors = new NodeScore[gs.approximateResults.size()];
                         AtomicInteger index = new AtomicInteger();
                         // TODO extract an interface that lets us avoid the copy here and in toScratchCandidates

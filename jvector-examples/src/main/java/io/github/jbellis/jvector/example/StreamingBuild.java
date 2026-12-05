@@ -58,8 +58,8 @@ import java.util.stream.IntStream;
  *   <li>ASH: a {@link StreamingASHIndex}, which encodes each vector as it arrives. With {@code coldStartSize} zero
  *   it starts with the construction compressor's model, standing in for a model inherited from an earlier index (a
  *   training window can stand in for that index's data). Otherwise it starts cold: it builds with exact scores until
- *   its first model is ready, trained on its sample with {@code trainWhileStreaming}, else a random projection
- *   fixed after {@code coldStartSize} vectors.</li>
+ *   {@code coldStartSize} vectors have arrived, then trains its model on a sample of them and switches to it; an
+ *   index that never got that far trains its model at the flush.</li>
  *   <li>PQ: starts with the construction compressor's model; each arriving vector is encoded into mutable PQ codes
  *   and then added to the graph, as an index under construction in a database does.</li>
  *   <li>None: each arriving vector is added to the graph with exact scores.</li>
@@ -240,9 +240,9 @@ final class StreamingBuild implements IndexBuildStrategy {
             Function<BuildScoreProvider, GraphIndexBuilder> builders =
                     scores -> GraphBuilderFactory.forCompressed(scores, dimension, build);
             var options = new StreamingASHIndex.Options();
-            options.reservoirSize = 20 * dimension;
-            if (coldStartSize > 0) options.coldStartSize = coldStartSize;
-            options.train = Boolean.TRUE.equals(build.trainWhileStreaming);
+            if (coldStartSize > 0) options.trainingCount = coldStartSize;
+            // The written index keeps the codes, so an index that never reached its training count trains at the flush.
+            options.finishModelAtFlush = true;
             StreamingASHIndex index = coldStartSize > 0
                     ? StreamingASHIndex.coldStart(vectors, ds.getSimilarityFunction(), ash.encodedBits(),
                             ash.bitsPerDimension(), builders, options)
@@ -289,7 +289,6 @@ final class StreamingBuild implements IndexBuildStrategy {
         @Override public VectorFloat<?> mean() { return index.mean(); }
         @Override public long ramBytesUsed() { return index.ramBytesUsed(); }
         @Override public boolean isTraining() { return index.isTraining(); }
-        @Override public boolean isChangingModel() { return index.isChangingModel(); }
 
         @Override
         public String start() {
@@ -299,10 +298,8 @@ final class StreamingBuild implements IndexBuildStrategy {
 
         @Override
         public String flushReport() {
-            return String.format(Locale.ROOT, "model %s trained at %d vectors; "
-                            + "%d zero codes for missing vectors; the first model held inserts for %.3f s",
-                    index.model(), index.vectorsAtLastTraining(), index.codes().reencodedMissing(),
-                    index.firstModelPauseNanos() / 1e9);
+            return String.format(Locale.ROOT, "model %s; publishing its codes held inserts for %.3f s",
+                    index.model(), index.publishPauseNanos() / 1e9);
         }
     }
 

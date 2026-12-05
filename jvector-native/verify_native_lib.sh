@@ -48,9 +48,18 @@ REQUIRED_SYMBOLS=(
   dot_product_f32
   cosine_f32
   euclidean_f32
+  dot_product_f32_be
+  cosine_f32_be
+  euclidean_f32_be
+  cosine_f32_be_be
+  dot_product_f32_be_be
+  euclidean_f32_be_be
   dot_product_f32_x2
   cosine_f32_x2
   euclidean_f32_x2
+  dot_product_f32_x2_be
+  cosine_f32_x2_be
+  euclidean_f32_x2_be
   add_in_place_f32
   add_scalar_in_place_f32
   sub_in_place_f32
