@@ -108,6 +108,12 @@ public class GraphIndexBuilder implements Closeable, Accountable {
 
     private final Random rng;
 
+    /**
+     * Whether the orphan repair uses the link choices made alongside its parallel searches; tests turn this off to
+     * check that the graph is the same when every choice is made as its edge is added.
+     */
+    boolean reuseLinkChoices = true;
+
     private static BuildScoreProvider getBuildScoreProvider(RandomAccessVectorValues vectorValues, VectorSimilarityFunction similarityFunction) {
         CompressionType type = resolveJmxBuildCompressionType();
         switch(type) {
@@ -1270,11 +1276,15 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      * of the farthest non-tree neighbor that {@code node} makes redundant under the alpha rule, as diversity pruning
      * would. Only when {@code mustLink} (the node has no link yet) does it fall back to the farthest non-tree neighbor.
      * The choice comes from {@code choices} when it was made for {@code from} in this batch and {@code from} has
-     * taken no edge since (it is not {@code linked}), as its list is then unchanged; otherwise it is made here.
+     * taken no edge since (it is not {@code linked}); otherwise it is made here. A stored choice is still the one made
+     * here because, within a batch, a marked node's list changes only when it takes an edge in this method (an
+     * orphan's exits change only the orphan's list), and a node's walk parent is written once, when the node is first
+     * reached: so a marked node that has taken no edge keeps the list and tree children its choice was made from.
+     * An assert checks the part that is cheap to check: a stored choice's edge is added.
      */
     private boolean linkTreeSafe(int level, int from, int node, float score, AtomicFixedBitSet visited, int[] parent,
                                  boolean mustLink, FixedBitSet linked, LinkChoices choices, Farther farther) {
-        int c = linked.get(from) ? -1 : choices.indexOf(from);
+        int c = !reuseLinkChoices || linked.get(from) ? -1 : choices.indexOf(from);
         long choice;
         if (c >= 0) {
             choice = choices.choices[c];
@@ -1285,12 +1295,19 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         }
         int evict = (int) (choice >> 32);
         if (evict == FREE_SLOT) {
-            return graph.replaceEdge(level, from, -1, node, score);
+            boolean added = graph.replaceEdge(level, from, -1, node, score);
+            assert added || c < 0 : "a stored link choice is stale";
+            return added;
         }
         if (evict < 0 && mustLink) {
             evict = (int) choice; // the fallback
         }
-        return evict >= 0 && graph.replaceEdge(level, from, evict, node, score);
+        if (evict < 0) {
+            return false;
+        }
+        boolean added = graph.replaceEdge(level, from, evict, node, score);
+        assert added || c < 0 : "a stored link choice is stale";
+        return added;
     }
 
     /**
