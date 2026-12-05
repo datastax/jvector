@@ -534,8 +534,8 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     /**
      * Encodes {@code count} vectors at once into {@code codes}, as {@link #encodeTo} would encode each one; a null
      * vector gets a zero code. Unweighted codes take one subspace at a time with the vectors in SIMD lanes, using the
-     * same block kernel as k-means training, which reads {@code codebooks} ({@link #rowMajorCodebooks}). Anisotropic
-     * codes, or a provider without that kernel, use encodeTo.
+     * same block kernel as k-means training, which reads {@code codebooks} ({@link #rowMajorCodebooks}; null for
+     * anisotropic models, which never read them). Anisotropic codes, or a provider without that kernel, use encodeTo.
      */
     void encodeBlock(VectorFloat<?>[] vectors, int count, ByteSequence<?>[] codes, VectorFloat<?>[] codebooks) {
         if (anisotropicThreshold > UNWEIGHTED || !encodeBlockUnweighted(vectors, count, codes, codebooks)) {
@@ -589,6 +589,8 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
                 float x = 0;
                 if (vector != null) {
                     x = vector.get(offset + j);
+                    // as encodeTo asserts its chosen distances finite; one compare on a value this loop already reads
+                    assert Float.isFinite(x) : "a vector in the block contains a non-finite value";
                     if (globalCentroid != null) {
                         x -= globalCentroid.get(offset + j);
                     }

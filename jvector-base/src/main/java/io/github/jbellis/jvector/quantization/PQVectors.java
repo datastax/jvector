@@ -212,8 +212,10 @@ public abstract class PQVectors implements CompressedVectors {
             // subspace at a time with the vectors in SIMD lanes.
             var local = ravv.threadLocalSupplier();
             int blocks = (vectorCount + ProductQuantization.ENCODE_BLOCK - 1) / ProductQuantization.ENCODE_BLOCK;
-            // row-major codebooks for the block kernel, copied once for this encode and shared by its threads
-            VectorFloat<?>[] codebooks = pq.rowMajorCodebooks();
+            // row-major codebooks for the block kernel, copied once for this encode and shared by its threads;
+            // anisotropic models encode one vector at a time and do not read them
+            VectorFloat<?>[] codebooks = pq.anisotropicThreshold > KMeansPlusPlusClusterer.UNWEIGHTED
+                                         ? null : pq.rowMajorCodebooks();
             simdExecutor.submit(() -> IntStream.range(0, blocks).parallel().forEach(b -> {
                 var values = local.get();
                 int first = b * ProductQuantization.ENCODE_BLOCK;
