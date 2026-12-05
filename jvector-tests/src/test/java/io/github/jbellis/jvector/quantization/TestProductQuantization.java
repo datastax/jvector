@@ -21,6 +21,7 @@ import com.carrotsearch.randomizedtesting.annotations.ThreadLeakScope;
 import io.github.jbellis.jvector.disk.SimpleMappedReader;
 import io.github.jbellis.jvector.disk.SimpleWriter;
 import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
+import io.github.jbellis.jvector.util.ScratchBuffers;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
@@ -599,8 +600,8 @@ public class TestProductQuantization extends RandomizedTest {
     }
 
     /**
-     * Each pool thread keeps its query table across tasks, also in a pool that erases its threads' locals between tasks
-     * (the common pool on JDK 24 and later), so builds do not allocate a table per task.
+     * Each pool thread gets back the query table it gave back in earlier tasks, also in a pool that erases its threads'
+     * locals between tasks (the common pool on JDK 24 and later), so builds do not allocate a table per task.
      */
     @Test
     public void testPartialSumsSurvivePoolTasks() {
@@ -610,11 +611,12 @@ public class TestProductQuantization extends RandomizedTest {
         var replaced = new AtomicInteger();
         for (int round = 0; round < 20; round++) {
             ForkJoinPool.commonPool().submit(() -> IntStream.range(0, 1000).parallel().forEach(i -> {
-                var sums = pq.reusablePartialSums();
+                var sums = pq.borrowPartialSums();
                 var first = seen.putIfAbsent(Thread.currentThread(), sums);
                 if (first != null && first != sums) {
                     replaced.incrementAndGet();
                 }
+                ScratchBuffers.giveBack(sums);
             })).join();
         }
         assertEquals("query tables made again for a thread", 0, replaced.get());
