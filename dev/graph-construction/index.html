@@ -1865,7 +1865,7 @@ in every layer is reachable from the entry node. The repair never removes an edg
 needs to stay reachable, keeps the maximum degree, and moves no node between layers.</p>
 <p>It is on by default and runs only when nodes are unreachable, which pruning causes in most large
 graphs. At 1M vectors it typically adds 0.2–0.6 s to <code>cleanup()</code>, more when pruning strands many
-nodes (about 6 s for 8,400 nodes on 8 cores); at 10M it added under 2 s. Turn it off JVM-wide with
+nodes (about 3.3 s for 16,000 nodes on 48 cores); at 10M it added under 2 s. Turn it off JVM-wide with
 <code>-Djvector.reconnectOrphans=false</code> or <code>GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)</code>
 (also over JMX); each builder reads the setting when it is created.</p>
 <p>It runs only inside <code>cleanup()</code>. Calling <code>removeDeletedNodes()</code> on its own, or merging indexes with
