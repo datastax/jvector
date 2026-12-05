@@ -33,7 +33,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * The single-point PQ encoder from transposed codebooks ({@code closestCentroidsTransposed}) picks, in every
  * provider, the first minimum of the same provider's EUCLIDEAN query table: both compute each distance with the same
  * operations, so the choice and the returned sum match exactly. Splits and cluster counts cover whole groups of
- * vectors, single vectors and masked tails.
+ * vectors, single vectors and masked tails, at both encode widths: Panama and native run 256 bits when the widest
+ * subspace has 8 to 15 dimensions ({8, 8, 8} and {7, 9, 1}) and 128 bits otherwise.
  */
 class TransposedClosestCentroidsTest {
     private static final int[][] SPLITS = {{2, 2, 2, 2}, {4, 4, 4}, {8, 8, 8}, {16, 16}, {32}, {3, 3, 2}, {7, 9, 1},

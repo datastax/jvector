@@ -2459,18 +2459,19 @@ HWY_FLATTEN void calculate_partial_sums_transposed_f32(const float *transposed,
 // strictly smaller distance so it holds the lane's first nearest centroid. The subspace's nearest is the smallest
 // index among the lanes holding the minimum, so equal distances keep the first centroid. Writes one code per
 // subspace and returns the sum of the chosen squared distances (not finite when the point is not).
-HWY_FLATTEN float closest_centroids_transposed_f32(const float *transposed,
-                                                   const int *subspaceSizes,
-                                                   const int *subspaceOffsets,
-                                                   int subspaceCount,
-                                                   int clusterCount,
-                                                   const float *point,
-                                                   const float *center,
-                                                   unsigned char *codes)
+template <size_t kLanes>
+HWY_INLINE float closest_centroids_transposed_lanes(const float *transposed,
+                                                    const int *subspaceSizes,
+                                                    const int *subspaceOffsets,
+                                                    int subspaceCount,
+                                                    int clusterCount,
+                                                    const float *point,
+                                                    const float *center,
+                                                    unsigned char *codes)
 {
-    // 128 bits on every CPU: an encode runs between other work on the same core, as in a graph insert, and dense
-    // wider multiply-adds there lower the core's clock for the code that follows.
-    const hn::CappedTag<float, 4> df;
+    // 128 or 256 bits, never 512: an encode runs between other work on the same core, as in a graph insert, and
+    // dense 512-bit multiply-adds there lower the core's clock for the code that follows.
+    const hn::CappedTag<float, kLanes> df;
     const size_t N = hn::Lanes(df);
     const size_t k = static_cast<size_t>(clusterCount);
     const auto step = hn::Set(df, static_cast<float>(N));
@@ -2536,6 +2537,26 @@ HWY_FLATTEN float closest_centroids_transposed_f32(const float *transposed,
         total += min;
     }
     return total;
+}
+
+// The width Panama uses: 256 bits when the widest subspace has 8 to 15 dimensions, else 128. Each lane sums one
+// centroid's distance in dimension order at either width, so the codes and the sum do not depend on it.
+HWY_FLATTEN float closest_centroids_transposed_f32(const float *transposed,
+                                                   const int *subspaceSizes,
+                                                   const int *subspaceOffsets,
+                                                   int subspaceCount,
+                                                   int clusterCount,
+                                                   const float *point,
+                                                   const float *center,
+                                                   unsigned char *codes)
+{
+    int widest = 0;
+    for (int m = 0; m < subspaceCount; ++m) widest = std::max(widest, subspaceSizes[m]);
+    if (widest >= 8 && widest < 16)
+        return closest_centroids_transposed_lanes<8>(transposed, subspaceSizes, subspaceOffsets, subspaceCount,
+                                                     clusterCount, point, center, codes);
+    return closest_centroids_transposed_lanes<4>(transposed, subspaceSizes, subspaceOffsets, subspaceCount,
+                                                 clusterCount, point, center, codes);
 }
 
 }  // namespace JV_ISA
