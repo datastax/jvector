@@ -242,11 +242,40 @@ HWY_INLINE hn::Vec<D> LoadDup256(D d, const float *HWY_RESTRICT ptr)
 // Base Fp32 kernels
 // =============================================================================
 
+// How a kernel loads the vector it compares q with. NativeOrderLoad is the plain load. SwappedOrderLoad reads floats
+// stored in the other byte order: it loads bytes (so the address need not be float-aligned, and a tail reads no byte
+// past the vector) and reverses each lane's bytes as part of the load, in the same loop, with no separate pass.
+struct NativeOrderLoad {
+    template <class D>
+    static HWY_INLINE hn::Vec<D> LoadU(D d, const float *p) { return hn::LoadU(d, p); }
+    template <class D>
+    static HWY_INLINE hn::Vec<D> LoadN(D d, const float *p, size_t n) { return hn::LoadN(d, p, n); }
+};
+
+struct SwappedOrderLoad {
+    template <class D>
+    static HWY_INLINE hn::Vec<D> LoadU(D d, const float *p)
+    {
+        const hn::Repartition<uint8_t, D> d8;
+        const hn::RebindToUnsigned<D> du;
+        const auto bytes = hn::LoadU(d8, reinterpret_cast<const uint8_t *>(p));
+        return hn::BitCast(d, hn::ReverseLaneBytes(hn::BitCast(du, bytes)));
+    }
+    template <class D>
+    static HWY_INLINE hn::Vec<D> LoadN(D d, const float *p, size_t n)
+    {
+        const hn::Repartition<uint8_t, D> d8;
+        const hn::RebindToUnsigned<D> du;
+        const auto bytes = hn::LoadN(d8, reinterpret_cast<const uint8_t *>(p), n * sizeof(float));
+        return hn::BitCast(d, hn::ReverseLaneBytes(hn::BitCast(du, bytes)));
+    }
+};
+
 // Dot product kernel templated on the Highway tag type, shared by the
 // full-width ScalableTag path and the HWY_CAPPED fast paths.
 // The 4x unrolled loop hides FMA latency; for capped tags the loop body
 // is never entered for small sizes and the single-vector path handles them.
-template <class Tag>
+template <class LoadB = NativeOrderLoad, class LoadA = NativeOrderLoad, class Tag>
 HWY_INLINE float DotProductImpl(Tag tag, const float *a, const float *b, size_t size)
 {
     const size_t lanes = hn::Lanes(tag);
@@ -254,25 +283,25 @@ HWY_INLINE float DotProductImpl(Tag tag, const float *a, const float *b, size_t 
     auto acc2 = hn::Zero(tag), acc3 = hn::Zero(tag);
     size_t ii = 0;
     for (; ii + 4 * lanes <= size; ii += 4 * lanes) {
-        acc0 = hn::MulAdd(hn::LoadU(tag, a + ii + 0*lanes), hn::LoadU(tag, b + ii + 0*lanes), acc0);
-        acc1 = hn::MulAdd(hn::LoadU(tag, a + ii + 1*lanes), hn::LoadU(tag, b + ii + 1*lanes), acc1);
-        acc2 = hn::MulAdd(hn::LoadU(tag, a + ii + 2*lanes), hn::LoadU(tag, b + ii + 2*lanes), acc2);
-        acc3 = hn::MulAdd(hn::LoadU(tag, a + ii + 3*lanes), hn::LoadU(tag, b + ii + 3*lanes), acc3);
+        acc0 = hn::MulAdd(LoadA::LoadU(tag, a + ii + 0*lanes), LoadB::LoadU(tag, b + ii + 0*lanes), acc0);
+        acc1 = hn::MulAdd(LoadA::LoadU(tag, a + ii + 1*lanes), LoadB::LoadU(tag, b + ii + 1*lanes), acc1);
+        acc2 = hn::MulAdd(LoadA::LoadU(tag, a + ii + 2*lanes), LoadB::LoadU(tag, b + ii + 2*lanes), acc2);
+        acc3 = hn::MulAdd(LoadA::LoadU(tag, a + ii + 3*lanes), LoadB::LoadU(tag, b + ii + 3*lanes), acc3);
     }
     auto acc = hn::Add(hn::Add(acc0, acc1), hn::Add(acc2, acc3));
     for (; ii + lanes <= size; ii += lanes) {
-        acc = hn::MulAdd(hn::LoadU(tag, a + ii), hn::LoadU(tag, b + ii), acc);
+        acc = hn::MulAdd(LoadA::LoadU(tag, a + ii), LoadB::LoadU(tag, b + ii), acc);
     }
     if (ii < size) {
-        acc = hn::MulAdd(hn::LoadN(tag, a + ii, size - ii),
-                         hn::LoadN(tag, b + ii, size - ii), acc);
+        acc = hn::MulAdd(LoadA::LoadN(tag, a + ii, size - ii),
+                         LoadB::LoadN(tag, b + ii, size - ii), acc);
     }
     return hn::ReduceSum(tag, acc);
 }
 
 // L2 square distance kernel templated on the Highway tag type, shared by
 // the full-width ScalableTag path and the HWY_CAPPED fast paths.
-template <class Tag>
+template <class LoadB = NativeOrderLoad, class LoadA = NativeOrderLoad, class Tag>
 HWY_INLINE float L2SquareDistanceImpl(Tag tag, const float *a, const float *b, size_t size)
 {
     const size_t lanes = hn::Lanes(tag);
@@ -280,10 +309,10 @@ HWY_INLINE float L2SquareDistanceImpl(Tag tag, const float *a, const float *b, s
     auto acc2 = hn::Zero(tag), acc3 = hn::Zero(tag);
     size_t ii = 0;
     for (; ii + 4 * lanes <= size; ii += 4 * lanes) {
-        auto d0 = hn::Sub(hn::LoadU(tag, a + ii + 0*lanes), hn::LoadU(tag, b + ii + 0*lanes));
-        auto d1 = hn::Sub(hn::LoadU(tag, a + ii + 1*lanes), hn::LoadU(tag, b + ii + 1*lanes));
-        auto d2 = hn::Sub(hn::LoadU(tag, a + ii + 2*lanes), hn::LoadU(tag, b + ii + 2*lanes));
-        auto d3 = hn::Sub(hn::LoadU(tag, a + ii + 3*lanes), hn::LoadU(tag, b + ii + 3*lanes));
+        auto d0 = hn::Sub(LoadA::LoadU(tag, a + ii + 0*lanes), LoadB::LoadU(tag, b + ii + 0*lanes));
+        auto d1 = hn::Sub(LoadA::LoadU(tag, a + ii + 1*lanes), LoadB::LoadU(tag, b + ii + 1*lanes));
+        auto d2 = hn::Sub(LoadA::LoadU(tag, a + ii + 2*lanes), LoadB::LoadU(tag, b + ii + 2*lanes));
+        auto d3 = hn::Sub(LoadA::LoadU(tag, a + ii + 3*lanes), LoadB::LoadU(tag, b + ii + 3*lanes));
         acc0 = hn::MulAdd(d0, d0, acc0);
         acc1 = hn::MulAdd(d1, d1, acc1);
         acc2 = hn::MulAdd(d2, d2, acc2);
@@ -291,11 +320,11 @@ HWY_INLINE float L2SquareDistanceImpl(Tag tag, const float *a, const float *b, s
     }
     auto acc = hn::Add(hn::Add(acc0, acc1), hn::Add(acc2, acc3));
     for (; ii + lanes <= size; ii += lanes) {
-        auto d = hn::Sub(hn::LoadU(tag, a + ii), hn::LoadU(tag, b + ii));
+        auto d = hn::Sub(LoadA::LoadU(tag, a + ii), LoadB::LoadU(tag, b + ii));
         acc = hn::MulAdd(d, d, acc);
     }
     if (ii < size) {
-        auto d = hn::Sub(hn::LoadN(tag, a + ii, size - ii), hn::LoadN(tag, b + ii, size - ii));
+        auto d = hn::Sub(LoadA::LoadN(tag, a + ii, size - ii), LoadB::LoadN(tag, b + ii, size - ii));
         acc = hn::MulAdd(d, d, acc);
     }
     return hn::ReduceSum(tag, acc);
@@ -303,22 +332,22 @@ HWY_INLINE float L2SquareDistanceImpl(Tag tag, const float *a, const float *b, s
 
 // Cosine distance kernel templated on the Highway tag type, shared by
 // the full-width ScalableTag path and the HWY_CAPPED fast paths.
-template <class Tag>
+template <class LoadB = NativeOrderLoad, class LoadA = NativeOrderLoad, class Tag>
 HWY_INLINE float CosineDistanceImpl(Tag tag, const float *a, const float *b, size_t size)
 {
     const size_t lanes = hn::Lanes(tag);
     auto sum_ab = hn::Zero(tag), sum_aa = hn::Zero(tag), sum_bb = hn::Zero(tag);
     size_t ii = 0;
     for (; ii + lanes <= size; ii += lanes) {
-        auto va = hn::LoadU(tag, a + ii);
-        auto vb = hn::LoadU(tag, b + ii);
+        auto va = LoadA::LoadU(tag, a + ii);
+        auto vb = LoadB::LoadU(tag, b + ii);
         sum_ab = hn::MulAdd(va, vb, sum_ab);
         sum_aa = hn::MulAdd(va, va, sum_aa);
         sum_bb = hn::MulAdd(vb, vb, sum_bb);
     }
     if (ii < size) {
-        auto va = hn::LoadN(tag, a + ii, size - ii);
-        auto vb = hn::LoadN(tag, b + ii, size - ii);
+        auto va = LoadA::LoadN(tag, a + ii, size - ii);
+        auto vb = LoadB::LoadN(tag, b + ii, size - ii);
         sum_ab = hn::MulAdd(va, vb, sum_ab);
         sum_aa = hn::MulAdd(va, va, sum_aa);
         sum_bb = hn::MulAdd(vb, vb, sum_bb);
@@ -332,6 +361,7 @@ HWY_INLINE float CosineDistanceImpl(Tag tag, const float *a, const float *b, siz
 // Short-vector fast paths: when the register width is wider than the vector
 // (e.g. a 4-element input on AVX-512), using the full register wastes lanes
 // and can hurt latency.  Capped tags keep execution in narrow registers.
+template <class LoadB = NativeOrderLoad, class LoadA = NativeOrderLoad>
 HWY_INLINE float DotProduct(const float *a,
                             size_t aoffset,
                             const float *b,
@@ -341,28 +371,30 @@ HWY_INLINE float DotProduct(const float *a,
     a += aoffset;
     b += boffset;
 #if HWY_MAX_BYTES > 16
-    if (length <= 4) { return DotProductImpl(HWY_CAPPED(float, 4){}, a, b, length); }
+    if (length <= 4) { return DotProductImpl<LoadB, LoadA>(HWY_CAPPED(float, 4){}, a, b, length); }
 #if HWY_MAX_BYTES > 32
-    if (length <= 8) { return DotProductImpl(HWY_CAPPED(float, 8){}, a, b, length); }
+    if (length <= 8) { return DotProductImpl<LoadB, LoadA>(HWY_CAPPED(float, 8){}, a, b, length); }
 #endif
 #endif
-    return DotProductImpl(hn::ScalableTag<float>{}, a, b, length);
+    return DotProductImpl<LoadB, LoadA>(hn::ScalableTag<float>{}, a, b, length);
 }
 
+template <class LoadB = NativeOrderLoad, class LoadA = NativeOrderLoad>
 HWY_INLINE float CosineDistance(
         const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
 {
     const float *ap = a + aoffset;
     const float *bp = b + boffset;
 #if HWY_MAX_BYTES > 16
-    if (length <= 4) { return CosineDistanceImpl(HWY_CAPPED(float, 4){}, ap, bp, length); }
+    if (length <= 4) { return CosineDistanceImpl<LoadB, LoadA>(HWY_CAPPED(float, 4){}, ap, bp, length); }
 #if HWY_MAX_BYTES > 32
-    if (length <= 8) { return CosineDistanceImpl(HWY_CAPPED(float, 8){}, ap, bp, length); }
+    if (length <= 8) { return CosineDistanceImpl<LoadB, LoadA>(HWY_CAPPED(float, 8){}, ap, bp, length); }
 #endif
 #endif
-    return CosineDistanceImpl(hn::ScalableTag<float>{}, ap, bp, length);
+    return CosineDistanceImpl<LoadB, LoadA>(hn::ScalableTag<float>{}, ap, bp, length);
 }
 
+template <class LoadB = NativeOrderLoad, class LoadA = NativeOrderLoad>
 HWY_INLINE float L2SquareDistance(const float *a,
                                   size_t aoffset,
                                   const float *b,
@@ -372,12 +404,12 @@ HWY_INLINE float L2SquareDistance(const float *a,
     a += aoffset;
     b += boffset;
 #if HWY_MAX_BYTES > 16
-    if (length <= 4) { return L2SquareDistanceImpl(HWY_CAPPED(float, 4){}, a, b, length); }
+    if (length <= 4) { return L2SquareDistanceImpl<LoadB, LoadA>(HWY_CAPPED(float, 4){}, a, b, length); }
 #if HWY_MAX_BYTES > 32
-    if (length <= 8) { return L2SquareDistanceImpl(HWY_CAPPED(float, 8){}, a, b, length); }
+    if (length <= 8) { return L2SquareDistanceImpl<LoadB, LoadA>(HWY_CAPPED(float, 8){}, a, b, length); }
 #endif
 #endif
-    return L2SquareDistanceImpl(hn::ScalableTag<float>{}, a, b, length);
+    return L2SquareDistanceImpl<LoadB, LoadA>(hn::ScalableTag<float>{}, a, b, length);
 }
 
 namespace JV_ISA {
@@ -409,6 +441,47 @@ HWY_FLATTEN float euclidean_f32(
         const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
 {
     return L2SquareDistance(a, aoffset, b, boffset, length);
+}
+
+// The three kernels above with b stored big-endian, at any address: the same templates, with each lane's bytes
+// reversed in the load. Little-endian stored vectors use the kernels above directly.
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the _be kernels assume a little-endian host");
+
+HWY_FLATTEN float cosine_f32_be(
+        const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+{
+    return CosineDistance<SwappedOrderLoad>(a, aoffset, b, boffset, length);
+}
+
+HWY_FLATTEN float dot_product_f32_be(
+        const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+{
+    return DotProduct<SwappedOrderLoad>(a, aoffset, b, boffset, length);
+}
+
+HWY_FLATTEN float euclidean_f32_be(
+        const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+{
+    return L2SquareDistance<SwappedOrderLoad>(a, aoffset, b, boffset, length);
+}
+
+// The same three kernels with both a and b stored big-endian: two vectors read in place from the same store.
+HWY_FLATTEN float cosine_f32_be_be(
+        const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+{
+    return CosineDistance<SwappedOrderLoad, SwappedOrderLoad>(a, aoffset, b, boffset, length);
+}
+
+HWY_FLATTEN float dot_product_f32_be_be(
+        const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+{
+    return DotProduct<SwappedOrderLoad, SwappedOrderLoad>(a, aoffset, b, boffset, length);
+}
+
+HWY_FLATTEN float euclidean_f32_be_be(
+        const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+{
+    return L2SquareDistance<SwappedOrderLoad, SwappedOrderLoad>(a, aoffset, b, boffset, length);
 }
 
 // =============================================================================
@@ -443,28 +516,28 @@ HWY_FLATTEN float euclidean_f32(
 // its own accumulator. The unrolled loops call it once per strided accumulator, in the order the single-pair kernels
 // use. Accumulators are passed by reference rather than kept in an array because Highway vectors are sizeless on
 // SVE and cannot be array elements.
-template <class Tag, class V>
+template <class LoadT = NativeOrderLoad, class Tag, class V>
 HWY_INLINE void DotX2Step(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
                           const float *HWY_RESTRICT t1, size_t at, V &acc0, V &acc1)
 {
     const auto vq = hn::LoadU(tag, q + at);
-    acc0 = hn::MulAdd(vq, hn::LoadU(tag, t0 + at), acc0);
-    acc1 = hn::MulAdd(vq, hn::LoadU(tag, t1 + at), acc1);
+    acc0 = hn::MulAdd(vq, LoadT::LoadU(tag, t0 + at), acc0);
+    acc1 = hn::MulAdd(vq, LoadT::LoadU(tag, t1 + at), acc1);
 }
 
 // As DotX2Step, accumulating (q - t)^2, with the difference taken as L2SquareDistanceImpl takes it (q minus target).
-template <class Tag, class V>
+template <class LoadT = NativeOrderLoad, class Tag, class V>
 HWY_INLINE void L2X2Step(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
                          const float *HWY_RESTRICT t1, size_t at, V &acc0, V &acc1)
 {
     const auto vq = hn::LoadU(tag, q + at);
-    const auto d0 = hn::Sub(vq, hn::LoadU(tag, t0 + at));
-    const auto d1 = hn::Sub(vq, hn::LoadU(tag, t1 + at));
+    const auto d0 = hn::Sub(vq, LoadT::LoadU(tag, t0 + at));
+    const auto d1 = hn::Sub(vq, LoadT::LoadU(tag, t1 + at));
     acc0 = hn::MulAdd(d0, d0, acc0);
     acc1 = hn::MulAdd(d1, d1, acc1);
 }
 
-template <class Tag>
+template <class LoadT = NativeOrderLoad, class Tag>
 HWY_INLINE void DotProductX2Impl(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
                                  const float *HWY_RESTRICT t1, size_t size, float *HWY_RESTRICT out)
 {
@@ -473,27 +546,27 @@ HWY_INLINE void DotProductX2Impl(Tag tag, const float *HWY_RESTRICT q, const flo
     auto a10 = hn::Zero(tag), a11 = hn::Zero(tag), a12 = hn::Zero(tag), a13 = hn::Zero(tag);
     size_t ii = 0;
     for (; ii + 4 * lanes <= size; ii += 4 * lanes) {
-        DotX2Step(tag, q, t0, t1, ii + 0 * lanes, a00, a10);
-        DotX2Step(tag, q, t0, t1, ii + 1 * lanes, a01, a11);
-        DotX2Step(tag, q, t0, t1, ii + 2 * lanes, a02, a12);
-        DotX2Step(tag, q, t0, t1, ii + 3 * lanes, a03, a13);
+        DotX2Step<LoadT>(tag, q, t0, t1, ii + 0 * lanes, a00, a10);
+        DotX2Step<LoadT>(tag, q, t0, t1, ii + 1 * lanes, a01, a11);
+        DotX2Step<LoadT>(tag, q, t0, t1, ii + 2 * lanes, a02, a12);
+        DotX2Step<LoadT>(tag, q, t0, t1, ii + 3 * lanes, a03, a13);
     }
     auto acc0 = hn::Add(hn::Add(a00, a01), hn::Add(a02, a03));
     auto acc1 = hn::Add(hn::Add(a10, a11), hn::Add(a12, a13));
     for (; ii + lanes <= size; ii += lanes) {
-        DotX2Step(tag, q, t0, t1, ii, acc0, acc1);
+        DotX2Step<LoadT>(tag, q, t0, t1, ii, acc0, acc1);
     }
     if (ii < size) {
         const size_t rem = size - ii;
         const auto vq = hn::LoadN(tag, q + ii, rem);
-        acc0 = hn::MulAdd(vq, hn::LoadN(tag, t0 + ii, rem), acc0);
-        acc1 = hn::MulAdd(vq, hn::LoadN(tag, t1 + ii, rem), acc1);
+        acc0 = hn::MulAdd(vq, LoadT::LoadN(tag, t0 + ii, rem), acc0);
+        acc1 = hn::MulAdd(vq, LoadT::LoadN(tag, t1 + ii, rem), acc1);
     }
     out[0] = hn::ReduceSum(tag, acc0);
     out[1] = hn::ReduceSum(tag, acc1);
 }
 
-template <class Tag>
+template <class LoadT = NativeOrderLoad, class Tag>
 HWY_INLINE void L2SquareDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
                                        const float *HWY_RESTRICT t1, size_t size, float *HWY_RESTRICT out)
 {
@@ -502,21 +575,21 @@ HWY_INLINE void L2SquareDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, con
     auto a10 = hn::Zero(tag), a11 = hn::Zero(tag), a12 = hn::Zero(tag), a13 = hn::Zero(tag);
     size_t ii = 0;
     for (; ii + 4 * lanes <= size; ii += 4 * lanes) {
-        L2X2Step(tag, q, t0, t1, ii + 0 * lanes, a00, a10);
-        L2X2Step(tag, q, t0, t1, ii + 1 * lanes, a01, a11);
-        L2X2Step(tag, q, t0, t1, ii + 2 * lanes, a02, a12);
-        L2X2Step(tag, q, t0, t1, ii + 3 * lanes, a03, a13);
+        L2X2Step<LoadT>(tag, q, t0, t1, ii + 0 * lanes, a00, a10);
+        L2X2Step<LoadT>(tag, q, t0, t1, ii + 1 * lanes, a01, a11);
+        L2X2Step<LoadT>(tag, q, t0, t1, ii + 2 * lanes, a02, a12);
+        L2X2Step<LoadT>(tag, q, t0, t1, ii + 3 * lanes, a03, a13);
     }
     auto acc0 = hn::Add(hn::Add(a00, a01), hn::Add(a02, a03));
     auto acc1 = hn::Add(hn::Add(a10, a11), hn::Add(a12, a13));
     for (; ii + lanes <= size; ii += lanes) {
-        L2X2Step(tag, q, t0, t1, ii, acc0, acc1);
+        L2X2Step<LoadT>(tag, q, t0, t1, ii, acc0, acc1);
     }
     if (ii < size) {
         const size_t rem = size - ii;
         const auto vq = hn::LoadN(tag, q + ii, rem);
-        const auto d0 = hn::Sub(vq, hn::LoadN(tag, t0 + ii, rem));
-        const auto d1 = hn::Sub(vq, hn::LoadN(tag, t1 + ii, rem));
+        const auto d0 = hn::Sub(vq, LoadT::LoadN(tag, t0 + ii, rem));
+        const auto d1 = hn::Sub(vq, LoadT::LoadN(tag, t1 + ii, rem));
         acc0 = hn::MulAdd(d0, d0, acc0);
         acc1 = hn::MulAdd(d1, d1, acc1);
     }
@@ -524,7 +597,7 @@ HWY_INLINE void L2SquareDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, con
     out[1] = hn::ReduceSum(tag, acc1);
 }
 
-template <class Tag>
+template <class LoadT = NativeOrderLoad, class Tag>
 HWY_INLINE void CosineDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
                                      const float *HWY_RESTRICT t1, size_t size, float *HWY_RESTRICT out)
 {
@@ -534,8 +607,8 @@ HWY_INLINE void CosineDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, const
     size_t ii = 0;
     for (; ii + lanes <= size; ii += lanes) {
         const auto va = hn::LoadU(tag, q + ii);
-        const auto v0 = hn::LoadU(tag, t0 + ii);
-        const auto v1 = hn::LoadU(tag, t1 + ii);
+        const auto v0 = LoadT::LoadU(tag, t0 + ii);
+        const auto v1 = LoadT::LoadU(tag, t1 + ii);
         sum_aa = hn::MulAdd(va, va, sum_aa);
         ab0 = hn::MulAdd(va, v0, ab0); bb0 = hn::MulAdd(v0, v0, bb0);
         ab1 = hn::MulAdd(va, v1, ab1); bb1 = hn::MulAdd(v1, v1, bb1);
@@ -543,8 +616,8 @@ HWY_INLINE void CosineDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, const
     if (ii < size) {
         const size_t rem = size - ii;
         const auto va = hn::LoadN(tag, q + ii, rem);
-        const auto v0 = hn::LoadN(tag, t0 + ii, rem);
-        const auto v1 = hn::LoadN(tag, t1 + ii, rem);
+        const auto v0 = LoadT::LoadN(tag, t0 + ii, rem);
+        const auto v1 = LoadT::LoadN(tag, t1 + ii, rem);
         sum_aa = hn::MulAdd(va, va, sum_aa);
         ab0 = hn::MulAdd(va, v0, ab0); bb0 = hn::MulAdd(v0, v0, bb0);
         ab1 = hn::MulAdd(va, v1, ab1); bb1 = hn::MulAdd(v1, v1, bb1);
@@ -597,6 +670,45 @@ HWY_FLATTEN uint64_t cosine_f32_x2(const float *q, const float *t0, const float 
     } else {
         s[0] = CosineDistance(q, 0, t0, 0, length);
         s[1] = CosineDistance(q, 0, t1, 0, length);
+    }
+    return PackTwoScores(s);
+}
+
+// The three kernels above for targets stored big-endian, at any address: the same templates, with each lane's bytes
+// reversed in the load. Little-endian targets use the kernels above directly.
+
+HWY_FLATTEN uint64_t dot_product_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+{
+    float s[2];
+    if (length > 8) {
+        DotProductX2Impl<SwappedOrderLoad>(hn::ScalableTag<float>{}, q, t0, t1, length, s);
+    } else {
+        s[0] = DotProduct<SwappedOrderLoad>(q, 0, t0, 0, length);
+        s[1] = DotProduct<SwappedOrderLoad>(q, 0, t1, 0, length);
+    }
+    return PackTwoScores(s);
+}
+
+HWY_FLATTEN uint64_t euclidean_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+{
+    float s[2];
+    if (length > 8) {
+        L2SquareDistanceX2Impl<SwappedOrderLoad>(hn::ScalableTag<float>{}, q, t0, t1, length, s);
+    } else {
+        s[0] = L2SquareDistance<SwappedOrderLoad>(q, 0, t0, 0, length);
+        s[1] = L2SquareDistance<SwappedOrderLoad>(q, 0, t1, 0, length);
+    }
+    return PackTwoScores(s);
+}
+
+HWY_FLATTEN uint64_t cosine_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+{
+    float s[2];
+    if (length > 8) {
+        CosineDistanceX2Impl<SwappedOrderLoad>(hn::ScalableTag<float>{}, q, t0, t1, length, s);
+    } else {
+        s[0] = CosineDistance<SwappedOrderLoad>(q, 0, t0, 0, length);
+        s[1] = CosineDistance<SwappedOrderLoad>(q, 0, t1, 0, length);
     }
     return PackTwoScores(s);
 }
@@ -2199,13 +2311,9 @@ HWY_FLATTEN int64_t nvq_cosine_8bit_packed(const float   *HWY_RESTRICT vector,
 // 64 bytes per VPDPBUSD clock in a single instruction.
 // =============================================================================
 
-// Horizontal dot product of two signed int8 vectors.
-HWY_FLATTEN float dot_product_i8(const int8_t *HWY_RESTRICT a, size_t aoffset,
-                                  const int8_t *HWY_RESTRICT b, size_t boffset,
-                                  size_t length)
+// Horizontal dot product of two signed int8 vectors, as an exact int32.
+HWY_INLINE int32_t DotProductI8(const int8_t *HWY_RESTRICT a, const int8_t *HWY_RESTRICT b, size_t length)
 {
-    a += aoffset;
-    b += boffset;
     const hn::ScalableTag<int8_t>                     d8;
     const hn::RepartitionToWideX2<decltype(d8)>       d32; // int32, lanes = len(d8)/4
     const hn::Repartition<int16_t, decltype(d32)>     d16; // int16
@@ -2253,7 +2361,25 @@ HWY_FLATTEN float dot_product_i8(const int8_t *HWY_RESTRICT a, size_t aoffset,
     }
     int32_t result = hn::ReduceSum(d32, acc);
     for (; i < length; i++) result += (int32_t)a[i] * (int32_t)b[i];
-    return (float)result;
+    return result;
+}
+
+HWY_FLATTEN float dot_product_i8(const int8_t *HWY_RESTRICT a, size_t aoffset,
+                                  const int8_t *HWY_RESTRICT b, size_t boffset,
+                                  size_t length)
+{
+    return (float)DotProductI8(a + aoffset, b + boffset, length);
+}
+
+// The exact int8 dot products of a query with `count` rows `stride` bytes apart, for scoring a gathered batch of
+// int8-quantized vectors in one call.
+HWY_FLATTEN void dot_rows_i8(const int8_t *HWY_RESTRICT q, size_t qoffset, const int8_t *HWY_RESTRICT rows,
+                             size_t stride, size_t count, size_t length, int32_t *HWY_RESTRICT out)
+{
+    q += qoffset;
+    for (size_t r = 0; r < count; ++r) {
+        out[r] = DotProductI8(q, rows + r * stride, length);
+    }
 }
 
 // Sum of squared differences of two signed int8 vectors.

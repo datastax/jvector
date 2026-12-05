@@ -1,11 +1,12 @@
 # Upgrading from 4.0.x to 4.1.x
 
 ## On-disk format version 7
-- Version 7 of the on-disk graph format adds three features: fused ASH (`FeatureId.FUSED_ASH`), ASH codes
+- Version 7 of the on-disk graph format adds five features: fused ASH (`FeatureId.FUSED_ASH`), ASH codes
   stored in the graph alongside each node's neighbors; page alignment (`FeatureId.PAGE_ALIGNMENT`),
-  written only when a graph writer builder is given `withPageAlignment(pageBytes)`; and inline int8
+  written only when a graph writer builder is given `withPageAlignment(pageBytes)`; inline int8
   vectors (`FeatureId.INLINE_BYTE_VECTORS`), each node's byte vector stored inline, one byte per
-  dimension. It also stores the largest vector length that adaptive dot-product stopping needs: one float
+  dimension; separated int8 vectors (`FeatureId.SEPARATED_BYTE_VECTORS`), the byte vectors stored
+  apart from the node records; and inline Affine INT8 rows (`FeatureId.INLINE_AINT8_VECTORS`), for reranking. It also stores the largest vector length that adaptive dot-product stopping needs: one float
   at the end of each serialized PQ model, and of the inline-vector and separated-vector feature headers.
   The inline int8 header stores it too, as the largest length of the stored byte vectors; nothing reads it
   yet, and int8 adaptive stopping, when added, must map it through int8 scores rather than the float rule.
@@ -21,7 +22,7 @@
 - To keep a rollback to 4.0.x possible, pass the version explicitly until every reader runs 4.1:
   `withVersion(6)` on graph writer builders and `write(out, 6)` for compressors and compressed vectors.
   Versions 6 and below still write inline vectors, NVQ, separated vectors and fused PQ exactly as before,
-  and 4.0.x reads them. A version 6 writer rejects fused ASH, page alignment and inline int8 vectors, and
+  and 4.0.x reads them. A version 6 writer rejects fused ASH, page alignment, int8 vectors (inline or separated) and inline AINT8 rows, and
   ASH models reject version 6.
 - `OnDiskGraphIndexCompactor` writes `CURRENT_VERSION` by default; pass `withVersion(6)` to keep a rollback
   to 4.0.x possible (its compressed sidecar is written at the same version). It does not compact page-aligned
@@ -32,6 +33,14 @@
   native FP16, FP32 and INT8 query projection and bounded queued query execution. See
   [ASH configuration and defaults](docs/ash-configuration.md) and
   [Integrating ASH queries into a database](docs/ash-query-integration.md).
+- Streaming indexes for every vector type, built and searched while vectors arrive from any number of
+  threads: `StreamingExactIndex` (full precision and int8), `StreamingPQIndex` and `StreamingASHIndex`, behind
+  the `StreamingIndex` interface. Each holds no copy of the vectors; a source that implements
+  `InPlaceVectorValues` is scored where its vectors are stored. See
+  [Streaming index construction](docs/streaming-indexes.md).
+- Affine INT8 (AINT8) vectors: `AffineInt8Quantization` and `AffineInt8Vectors` for bulk builds, a streaming
+  `StreamingAffineInt8Index`, rows kept beside an on-disk graph, and inline AINT8 rows (format 7) that rerank
+  PQ or ASH codes. See [Affine INT8 graphs](docs/aint8.md).
 - `AsymmetricHashing.setQueryOptions(ASHQueryProjection, maxBatchSize)` sets a model's query projection
   precision and batch size in code; the `jvector.ash.queryProjection` and `jvector.ash.queryBatchSize`
   properties remain the defaults.
@@ -49,6 +58,14 @@
   executor passed to `AsymmetricHashing.initialize(..., ForkJoinPool executor)`.
 
 ## Behavior changes
+- `StreamingASHIndex` (experimental, new in the 4.1 release candidates) now trains its model once, at
+  `Options.trainingCount` vectors (10 times the dimension by default), and keeps it for the life of the
+  index; to use a newer model, start the next index with `withModel`. Removed with in-index retraining:
+  `Options.coldStartSize`, `reservoirSize`, `train`, `trainAfter`, `retrainGrowth`, `reencodePerInsert` and
+  `insertsWhileTraining`, and the methods `retrain`, `trainNextModel`, `finishModelChange`,
+  `isChangingModel`, `vectorsAtLastTraining`, `firstModelPauseNanos` and `reservoir`. `prepareForFlush`
+  no longer trains; set `Options.finishModelAtFlush` for an index that should train at flush when it never
+  reached its training count.
 - `ramBytesUsed()` now counts caches created after loading, so its value can grow while an index is open;
   see [Retained memory accounting](docs/retained-memory-accounting.md).
 - Saved (immutable) PQ vectors no longer build a scoring table per similarity function for graph-construction

@@ -47,7 +47,7 @@ class PanamaNoBoxingTest {
 
     private static final Class<?>[] PANAMA_CLASSES = {PanamaVectorUtilSupport.class, PanamaASHKernels.class,
             PanamaASHProjection.class, PanamaASHProjection.Int8.class, PanamaASHProjection.Fp16.class,
-            Panama22VectorUtilSupport.class};
+            Panama22VectorUtilSupport.class, PanamaInPlaceKernels.class};
 
     private static final String VF = "Lio/github/jbellis/jvector/vector/types/VectorFloat;";
     private static final String BS = "Lio/github/jbellis/jvector/vector/types/ByteSequence;";
@@ -72,6 +72,13 @@ class PanamaNoBoxingTest {
             "pqDecodeCompare4", "pqDecodeCompare8", "pqDecodeCompare12", "pqDecodeCompare6", "pqDecodeCompareNarrow",
             "decodeDot4", "decodeDot8", "decodeDot12", "decodeDot6", "decodeDotNarrow",
             "rowDot", "rowSquareDistance",
+            "int8Dot512", "int8Dot256", "int8DotRows512", "int8DotRows256",
+            // Copies of the heap kernels above for vectors stored in native memory, one per byte order. Not listed, as
+            // their originals are not: cosineLE/BE (the original cosine is below the limit).
+            "dotProductPreferredLE", "dotProductPreferredBE", "dotProduct4LE", "dotProduct4BE",
+            "squareDistance4LE", "squareDistance4BE", "cosine4LE", "cosine4BE",
+            "dotProductLE(" + VF + "IJII)F", "dotProductBE(" + VF + "IJII)F",
+            "squareDistanceLE(" + VF + "IJII)F", "squareDistanceBE(" + VF + "IJII)F",
             // Not listed: pqDecode4/8/12/6/Narrow and decode4/8/12/6/Narrow decode one code and stay below the limit; they
             // take and return only arrays, segments and primitives, so inlining them cannot box a vector.
     };

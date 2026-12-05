@@ -27,6 +27,7 @@ package io.github.jbellis.jvector.vector;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
+import java.nio.ByteOrder;
 import java.util.List;
 
 /** Utilities for computations with numeric arrays */
@@ -131,6 +132,127 @@ public final class VectorUtil {
       if (targets[i].length() != length) {
         throw new IllegalArgumentException("vector dimensions differ: " + length + "!=" + targets[i].length());
       }
+    }
+  }
+
+  /**
+   * Whether the provider scores vectors stored at native addresses: the methods below that take a {@code long}
+   * address. When it does not, those methods throw {@link UnsupportedOperationException}.
+   */
+  public static boolean supportsInPlaceScoring() {
+    return impl.supportsInPlaceScoring();
+  }
+
+  /**
+   * Returns the dot product of {@code a} and the {@code a.length()} floats stored at native address {@code b} in
+   * {@code bOrder}, with no alignment required; the caller keeps them readable for the call.
+   *
+   * @throws IllegalArgumentException if {@code b} is not positive.
+   */
+  public static float dotProduct(VectorFloat<?> a, long b, ByteOrder bOrder) {
+    checkAddress(b);
+    float r = impl.dotProduct(a, b, bOrder);
+    assert Float.isFinite(r) : String.format("dotProduct(%s, %s) = %s", a, b, r);
+    return r;
+  }
+
+  /** {@link #dotProduct(VectorFloat, int, VectorFloat, int, int)} with the second vector stored at native address {@code b}. */
+  public static float dotProduct(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+    checkAddress(b);
+    float r = impl.dotProduct(a, aoffset, b, bOrder, length);
+    assert Float.isFinite(r) : String.format("dotProduct(%s, %s) = %s", a, b, r);
+    return r;
+  }
+
+  /** {@link #cosine(VectorFloat, VectorFloat)} with the second vector stored at native address {@code b}; see {@link #dotProduct(VectorFloat, long, ByteOrder)}. */
+  public static float cosine(VectorFloat<?> a, long b, ByteOrder bOrder) {
+    checkAddress(b);
+    float r = impl.cosine(a, b, bOrder);
+    assert Float.isFinite(r) : String.format("cosine(%s, %s) = %s", a, b, r);
+    return r;
+  }
+
+  /** {@link #squareL2Distance(VectorFloat, VectorFloat)} with the second vector stored at native address {@code b}; see {@link #dotProduct(VectorFloat, long, ByteOrder)}. */
+  public static float squareL2Distance(VectorFloat<?> a, long b, ByteOrder bOrder) {
+    checkAddress(b);
+    float r = impl.squareDistance(a, b, bOrder);
+    assert Float.isFinite(r) : String.format("squareDistance(%s, %s) = %s", a, b, r);
+    return r;
+  }
+
+  /** {@link #squareL2Distance(VectorFloat, int, VectorFloat, int, int)} with the second vector stored at native address {@code b}. */
+  public static float squareL2Distance(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+    checkAddress(b);
+    float r = impl.squareDistance(a, aoffset, b, bOrder, length);
+    assert Float.isFinite(r);
+    return r;
+  }
+
+  /**
+   * Returns the dot product of the {@code length} floats stored at native addresses {@code a} and {@code b}, both in
+   * {@code order}, with no alignment required: two vectors of one store, both read in place. The caller keeps them
+   * readable for the call.
+   *
+   * @throws IllegalArgumentException if {@code a} or {@code b} is not positive.
+   */
+  public static float dotProduct(long a, long b, ByteOrder order, int length) {
+    checkAddress(a);
+    checkAddress(b);
+    float r = impl.dotProduct(a, b, order, length);
+    assert Float.isFinite(r) : String.format("dotProduct(%s, %s) = %s", a, b, r);
+    return r;
+  }
+
+  /** {@link #cosine(VectorFloat, VectorFloat)} of two vectors stored in place; see {@link #dotProduct(long, long, ByteOrder, int)}. */
+  public static float cosine(long a, long b, ByteOrder order, int length) {
+    checkAddress(a);
+    checkAddress(b);
+    float r = impl.cosine(a, b, order, length);
+    assert Float.isFinite(r) : String.format("cosine(%s, %s) = %s", a, b, r);
+    return r;
+  }
+
+  /** {@link #squareL2Distance(VectorFloat, VectorFloat)} of two vectors stored in place; see {@link #dotProduct(long, long, ByteOrder, int)}. */
+  public static float squareL2Distance(long a, long b, ByteOrder order, int length) {
+    checkAddress(a);
+    checkAddress(b);
+    float r = impl.squareDistance(a, b, order, length);
+    assert Float.isFinite(r) : String.format("squareDistance(%s, %s) = %s", a, b, r);
+    return r;
+  }
+
+  /**
+   * The bulk form of {@link #dotProduct(VectorFloat, long, ByteOrder)}: {@code results[i]} receives the dot product of
+   * {@code q} and the vector stored at {@code targets[i]}, for each {@code i < count}. A target of 0 or less is
+   * skipped and its result left unchanged, for the caller to score another way.
+   */
+  public static void dotProduct(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+    checkBulkLengths(targets, count, results);
+    impl.dotProduct(q, targets, targetOrder, count, results);
+  }
+
+  /** The bulk form of {@link #cosine(VectorFloat, long, ByteOrder)}; see {@link #dotProduct(VectorFloat, long[], ByteOrder, int, float[])}. */
+  public static void cosine(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+    checkBulkLengths(targets, count, results);
+    impl.cosine(q, targets, targetOrder, count, results);
+  }
+
+  /** The bulk form of {@link #squareL2Distance(VectorFloat, long, ByteOrder)}; see {@link #dotProduct(VectorFloat, long[], ByteOrder, int, float[])}. */
+  public static void squareL2Distance(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+    checkBulkLengths(targets, count, results);
+    impl.squareDistance(q, targets, targetOrder, count, results);
+  }
+
+  // Address 0 is null; a negative one is never a stored vector's.
+  private static void checkAddress(long address) {
+    if (address <= 0) {
+      throw new IllegalArgumentException("not a stored vector's address: " + address);
+    }
+  }
+
+  private static void checkBulkLengths(long[] targets, int count, float[] results) {
+    if (count < 0 || count > targets.length || count > results.length) {
+      throw new IllegalArgumentException("count " + count + " exceeds targets (" + targets.length + ") or results (" + results.length + ")");
     }
   }
 
@@ -352,6 +474,16 @@ public final class VectorUtil {
 
   public static float assembleAndSumPQ(VectorFloat<?> data, int subspaceCount, ByteSequence<?> dataOffsets1, int dataOffsetsOffset1, ByteSequence<?> dataOffsets2, int dataOffsetsOffset2, int clusterCount) {
     return impl.assembleAndSumPQ(data, subspaceCount, dataOffsets1, dataOffsetsOffset1, dataOffsets2, dataOffsetsOffset2, clusterCount);
+  }
+
+  /** See {@link VectorUtilSupport#int8DotProduct}. */
+  public static int int8DotProduct(byte[] a, int aOffset, byte[] b, int bOffset, int length) {
+    return impl.int8DotProduct(a, aOffset, b, bOffset, length);
+  }
+
+  /** See {@link VectorUtilSupport#int8DotProducts}. */
+  public static void int8DotProducts(byte[] query, int queryOffset, byte[] rows, int stride, int count, int length, int[] out) {
+    impl.int8DotProducts(query, queryOffset, rows, stride, count, length, out);
   }
 
   /**
