@@ -44,6 +44,10 @@ import java.util.stream.IntStream;
 public abstract class PQVectors implements CompressedVectors {
     private static final Logger log = LoggerFactory.getLogger(PQVectors.class);
     private static final VectorTypeSupport vectorTypeSupport = VectorizationProvider.getInstance().getVectorTypeSupport();
+    // Off by default: outside builds, scoreFunctionFor reads the transposed codebooks strided, with no extra memory.
+    // -Djvector.pq.rowMajorScoreFunction=true has it read the model's row-major copy, made when needed, at the cost of
+    // about dimension * clusterCount floats per model. Enable only if it is hot; prefer precomputedScoreFunctionFor.
+    private static final boolean ROW_MAJOR_SCORE_FUNCTION = Boolean.getBoolean("jvector.pq.rowMajorScoreFunction");
 
     final ProductQuantization pq;
     protected ByteSequence<?>[] compressedDataChunks;
@@ -315,10 +319,14 @@ public abstract class PQVectors implements CompressedVectors {
         }
     }
 
+    /**
+     * Reads centroids strided outside builds unless {@code jvector.pq.rowMajorScoreFunction} is set; for many scores
+     * per query, use {@link #precomputedScoreFunctionFor}.
+     */
     public ScoreFunction.ApproximateScoreFunction scoreFunctionFor(VectorFloat<?> q, VectorSimilarityFunction similarityFunction) {
         VectorFloat<?> centeredQuery = pq.globalCentroid == null ? q : VectorUtil.sub(q, pq.globalCentroid);
-        // a build's row-major codebooks if live, so each centroid is read in one piece; never made here
-        var layout = pq.liveCodebookLayout();
+        // the row-major codebooks, so each centroid is read in one piece: a build's if live, or made here if enabled
+        var layout = ROW_MAJOR_SCORE_FUNCTION ? pq.codebookLayout() : pq.liveCodebookLayout();
 
         final int subspaceCount = pq.getSubspaceCount();
         switch (similarityFunction) {
