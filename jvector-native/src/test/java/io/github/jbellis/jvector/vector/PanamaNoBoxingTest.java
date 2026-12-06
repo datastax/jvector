@@ -67,7 +67,7 @@ class PanamaNoBoxingTest {
             "closestCentroidsGroup", "closestCentroidsAnisotropicGroup", "updateMinima",
             "ashOffsetBinaryInt8Dot", "ashOffsetBinaryDot1", "ashOffsetBinaryDot1Wide", "ashPreparedDot4", "ashSignMagnitudeDot1",
             "nvqDotProduct8bit", "nvqSquareL2Distance8bit", "nvqQuantize8bit", "nvqUniformLoss",
-            "dotProduct(" + VF + "I" + VF + "II)F", "squareDistance(" + VF + "I" + VF + "II)F",
+            "dotProduct(" + VF + "I" + VF + "II)F", "squareDistance(" + VF + "I" + VF + "II)F", "cosine(" + VF + "I" + VF + "II)F",
             "dotProduct(" + BS + BS + ")F", "squareDistance(" + BS + BS + ")F", "cosine(" + BS + BS + ")F",
             "pqDecodeCompare4", "pqDecodeCompare8", "pqDecodeCompare12", "pqDecodeCompare6", "pqDecodeCompareNarrow",
             "decodeDot4", "decodeDot8", "decodeDot12", "decodeDot6", "decodeDotNarrow",

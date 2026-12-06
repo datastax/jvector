@@ -1462,52 +1462,29 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         if (v1.length() != v2.length()) {
             throw new IllegalArgumentException("Vectors must have the same length");
         }
-
-        var vsum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vbMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-
-        int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(v1.length());
-        // Process the vectorized part, convert from 8 bytes to 8 ints
-        for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), i);
-            var b = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), i);
-            vsum = a.lanewise(VectorOperators.FMA, b, vsum);
-            vaMagnitude = a.lanewise(VectorOperators.FMA, a, vaMagnitude);
-            vbMagnitude = b.lanewise(VectorOperators.FMA, b, vbMagnitude);
-        }
-
-        float sum = vsum.reduceLanes(VectorOperators.ADD);
-        float aMagnitude = vaMagnitude.reduceLanes(VectorOperators.ADD);
-        float bMagnitude = vbMagnitude.reduceLanes(VectorOperators.ADD);
-
-        // Process the tail
-        for (int i = vectorizedLength; i < v1.length(); i++) {
-            sum += v1.get(i) * v2.get(i);
-            aMagnitude += v1.get(i) * v1.get(i);
-            bMagnitude += v2.get(i) * v2.get(i);
-        }
-
-        return (float) (sum / Math.sqrt(aMagnitude * bMagnitude));
+        return cosine(v1, 0, v2, 0, v1.length());
     }
 
     @Override
     public float cosine(VectorFloat<?> v1, int v1offset, VectorFloat<?> v2, int v2offset, int length) {
-        var vsum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vbMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        // Every vector is cast to its class where held and used: loop values keep their exact class across iterations,
+        // and the casts keep this body above C2's 325-bytecode inline limit, so it compiles on its own; inlined deep
+        // in a caller, the smaller body lost its vector types on JDK 22 and put vectors on the heap.
+        var vsum = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
+        var vaMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
+        var vbMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
         int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset + i);
-            var b = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset + i);
-            vsum = a.lanewise(VectorOperators.FMA, b, vsum);
-            vaMagnitude = a.lanewise(VectorOperators.FMA, a, vaMagnitude);
-            vbMagnitude = b.lanewise(VectorOperators.FMA, b, vbMagnitude);
+            var a = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset + i));
+            var b = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v2), v2offset + i));
+            vsum = (FloatVector) PREFERRED_FLOAT_CLASS.cast(a.lanewise(VectorOperators.FMA, b, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vsum)));
+            vaMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(a.lanewise(VectorOperators.FMA, a, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vaMagnitude)));
+            vbMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(b.lanewise(VectorOperators.FMA, b, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vbMagnitude)));
         }
 
-        float sum = vsum.reduceLanes(VectorOperators.ADD);
-        float aMagnitude = vaMagnitude.reduceLanes(VectorOperators.ADD);
-        float bMagnitude = vbMagnitude.reduceLanes(VectorOperators.ADD);
+        float sum = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vsum)).reduceLanes(VectorOperators.ADD);
+        float aMagnitude = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vaMagnitude)).reduceLanes(VectorOperators.ADD);
+        float bMagnitude = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vbMagnitude)).reduceLanes(VectorOperators.ADD);
 
         for (int i = vectorizedLength; i < length; i++) {
             sum += v1.get(v1offset + i) * v2.get(v2offset + i);
