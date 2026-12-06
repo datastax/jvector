@@ -253,15 +253,42 @@ public class TestSimpleMappedReader {
             // Immediate delete proves deterministic unmapping (especially on Windows)
             Files.delete(file);
             assertFalse(Files.exists(file));
+        } finally {
+            Files.deleteIfExists(file);
+        }
+    }
 
-            // On Java 22+, verify the Arena-backed mapping is active by asserting closed-arena access throws ISE
-            if (Runtime.version().feature() >= 22) {
-                try {
-                    reader.readInt();
-                    fail("Expected IllegalStateException when reading from a closed Arena-backed SimpleMappedReader");
-                } catch (IllegalStateException expected) {
-                    // expected when FFM Arena has been closed
-                }
+    @Test
+    public void testArenaBackedReadAfterCloseThrows() throws IOException {
+        Assume.assumeTrue("Requires JDK 22+", Runtime.version().feature() >= 22);
+        Assume.assumeTrue("Requires jvector-native on classpath", isMemorySegmentFactoryOnClasspath());
+
+        assertEquals("Expected MemorySegmentMappedBufferFactory on JDK 22+ when jvector-native is present",
+                SimpleMappedReader.MEMORY_SEGMENT_FACTORY_CLASSNAME,
+                SimpleMappedReader.Supplier.bufferFactoryClass().getName());
+
+        Path file = Files.createTempFile("simple-mapped-arena-close", ".bin");
+        try {
+            ByteBuffer data = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN);
+            data.putInt(0xCAFEBABE);
+            data.putInt(0x01020304);
+            Files.write(file, data.array());
+
+            SimpleMappedReader.Supplier supplier = new SimpleMappedReader.Supplier(file);
+            SimpleMappedReader reader;
+            try {
+                reader = supplier.get();
+                assertEquals(0xCAFEBABE, reader.readInt());
+                reader.seek(0L);
+            } finally {
+                supplier.close();
+            }
+
+            try {
+                reader.readInt();
+                fail("Expected IllegalStateException when reading from a closed Arena-backed SimpleMappedReader");
+            } catch (IllegalStateException expected) {
+                // expected when FFM Arena has been closed
             }
         } finally {
             Files.deleteIfExists(file);
@@ -271,9 +298,15 @@ public class TestSimpleMappedReader {
     @Test
     public void testNoUnsafeWarningOnJdk24Plus() throws Exception {
         Assume.assumeTrue("Requires JDK 24+", Runtime.version().feature() >= 24);
+        Assume.assumeTrue("Requires jvector-native on classpath", isMemorySegmentFactoryOnClasspath());
 
         runChildProbe();
         runChildProbe("--sun-misc-unsafe-memory-access=deny");
+    }
+
+    private static boolean isMemorySegmentFactoryOnClasspath() {
+        String resource = "/" + SimpleMappedReader.MEMORY_SEGMENT_FACTORY_CLASSNAME.replace('.', '/') + ".class";
+        return SimpleMappedReader.class.getResource(resource) != null;
     }
 
     private static void runChildProbe(String... extraJvmArgs) throws Exception {

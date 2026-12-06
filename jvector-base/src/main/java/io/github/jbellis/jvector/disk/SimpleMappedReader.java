@@ -37,7 +37,7 @@ import java.util.logging.Logger;
  */
 public class SimpleMappedReader extends ByteBufferReader {
     private static final Logger LOG = Logger.getLogger(SimpleMappedReader.class.getName());
-    private static final String MEMORY_SEGMENT_FACTORY_CLASSNAME =
+    static final String MEMORY_SEGMENT_FACTORY_CLASSNAME =
             "io.github.jbellis.jvector.disk.MemorySegmentMappedBufferFactory";
 
     interface MappedBuffer {
@@ -77,6 +77,10 @@ public class SimpleMappedReader extends ByteBufferReader {
      */
     public static class Supplier implements ReaderSupplier {
         private static final MappedBufferFactory FACTORY = createBufferFactory();
+
+        static Class<? extends MappedBufferFactory> bufferFactoryClass() {
+            return FACTORY.getClass();
+        }
 
         private final MappedBuffer mapping;
         private final ByteBuffer buffer;
