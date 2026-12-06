@@ -26,6 +26,8 @@ import java.util.Arrays;
  * thread serves every index; it is replaced only when an index needs another shape.
  */
 final class NVQScratch {
+    // a ThreadLocal is enough: rerankers run on the searching thread, and a pool that erases it costs one small vector
+    // per task
     private static final ThreadLocal<NVQScratch> PER_THREAD = ThreadLocal.withInitial(NVQScratch::new);
 
     private int[][] shape;
