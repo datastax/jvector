@@ -23,7 +23,10 @@ import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
+import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -38,7 +41,9 @@ import java.util.concurrent.ForkJoinPool;
  * is a fixed, small amount.
  *
  * <p>Usage: {@code -Dprobe.case=<case> PanamaAllocationProbe}; prints
- * {@code RESULT <case> <worst bytes per op> <allowed> depth=<worst depth>} and the figure for each depth.
+ * {@code RESULT <case> <worst bytes per op> <allowed> <Vector API bytes per op> <their allocation events>
+ * depth=<worst depth>} and the figure for each depth. Vector API objects are counted with JFR
+ * ({@link ForkedPanamaJvms#record}) over all of the measurement, since compiled code never allocates them.
  */
 public final class PanamaAllocationProbe {
     /** One operation; returns a value so the work is not dead. */
@@ -127,7 +132,7 @@ public final class PanamaAllocationProbe {
     private static final Case CASE = select(NAME);
     private static final Op OP = CASE.op;
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws IOException {
         // The Panama provider uses the JDK 22 support when this module is present.
         if (IMPL.getClass() != PanamaVectorUtilSupport.class && IMPL.getClass() != Panama22VectorUtilSupport.class) {
             throw new IllegalStateException("Panama provider required, got " + IMPL.getClass().getName());
@@ -150,6 +155,9 @@ public final class PanamaAllocationProbe {
         }
         // Then measure each root in a few rounds; the smallest round is the figure (it leaves out one-off
         // allocation such as a late recompilation's). The worst depth is the result.
+        var recording = ForkedPanamaJvms.record();
+        var measureStart = Instant.now();
+        long measuredOps = 0;
         double worst = 0;
         int worstDepth = 0;
         StringBuilder perDepth = new StringBuilder();
@@ -163,6 +171,7 @@ public final class PanamaAllocationProbe {
                     sink += root(depth, i++);
                     ops += ROOT_OPS;
                 }
+                measuredOps += ops;
                 long bytes = threads.getCurrentThreadAllocatedBytes() - before;
                 best = Math.min(best, (double) bytes / ops);
             }
@@ -172,8 +181,21 @@ public final class PanamaAllocationProbe {
                 worstDepth = depth;
             }
         }
-        System.out.println("RESULT " + NAME + " " + worst + " " + CASE.allowedBytes + " depth=" + worstDepth
-                + " sink=" + (sink == 42 ? 1 : 0));
+        var measureEnd = Instant.now();
+        recording.stop();
+        var jfr = Files.createTempFile("allocation-probe", ".jfr");
+        recording.dump(jfr);
+        recording.close();
+        long[] vectors = new long[2];
+        ForkedPanamaJvms.read(jfr, (t, weight) -> {
+            if (!t.isBefore(measureStart) && !t.isAfter(measureEnd)) {
+                vectors[0] += weight;
+                vectors[1]++;
+            }
+        }, m -> {});
+        Files.delete(jfr);
+        System.out.println("RESULT " + NAME + " " + worst + " " + CASE.allowedBytes + " " + (double) vectors[0] / measuredOps
+                + " " + vectors[1] + " depth=" + worstDepth + " sink=" + (sink == 42 ? 1 : 0));
         System.out.println("DEPTHS " + NAME + perDepth);
     }
 

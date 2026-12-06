@@ -2,6 +2,11 @@ name: Unit Test CI
 
 on:
   workflow_dispatch:
+    inputs:
+      boxing_checks:
+        description: 'Also run the Panama boxing checks (allocation probe and deep-inline boxing; about an hour)'
+        type: boolean
+        default: false
   pull_request:
   push:
     branches:
@@ -184,3 +189,42 @@ jobs:
 
 
         
+
+  # Opt-in: runs only from a manual run with boxing_checks checked.
+  panama-boxing:
+    if: github.event_name == 'workflow_dispatch' && inputs.boxing_checks
+    strategy:
+      fail-fast: false
+      matrix:
+        jdk: [ 22, 24 ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK
+        uses: actions/setup-java@v3
+        with:
+          java-version: ${{ matrix.jdk }}
+          distribution: temurin
+          cache: maven
+      - name: Install native build dependencies
+        run: |
+          sudo apt update && sudo apt install -y cmake meson ninja-build
+      - name: Panama boxing checks (JDK ${{ matrix.jdk }})
+        run: >-
+          mvn -B -pl jvector-native -am test
+          -Dsurefire.failIfNoSpecifiedTests=false
+          -Dtest=PanamaNoBoxingTest,PanamaDeepInlineBoxingTest
+          -Djvector.test.allocationProbe=true
+          -Djvector.test.deepInlineBoxing=true
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2
+        with:
+          paths: |
+            **/target/surefire-reports/TEST-*.xml
+      - name: Upload Surefire Test Results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: surefire-results--panama-boxing-${{ matrix.jdk }}
+          path: "**/target/surefire-reports/**"

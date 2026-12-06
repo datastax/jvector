@@ -19,19 +19,18 @@ package io.github.jbellis.jvector.vector;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import org.junit.jupiter.api.Test;
 
-import java.io.BufferedReader;
 import java.io.DataInputStream;
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.concurrent.TimeUnit;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentSkipListSet;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -300,53 +299,75 @@ class PanamaNoBoxingTest {
     }
 
     /**
-     * Every case of {@link PanamaAllocationProbe}, each in a fresh JVM on the Panama provider: after warm-up, the
-     * bytes allocated per operation stay within what the operation allocates by design. It starts about 80 JVMs
-     * (around 12 minutes), so it runs only with {@code -Djvector.test.allocationProbe=true}. One JVM per case is
-     * evidence, not proof: a kernel can box in only some JVMs (by compile order), so run a suspect case in several.
+     * Every case of {@link PanamaAllocationProbe}, each in fresh JVMs ({@link ForkedPanamaJvms}): after warm-up, the
+     * bytes allocated per operation stay within what the operation allocates by design, and no Vector API objects are
+     * allocated (more than 8 bytes per operation). Successive cases take the providers in turn. It starts
+     * about 80 JVMs (about 3 minutes on 32 cores, longer where kernels box), so it runs only with
+     * {@code -Djvector.test.allocationProbe=true}.
+     * A kernel can box in only some JVMs (by compile order), so run a suspect case in more:
+     * {@code -Djvector.test.allocationProbe.jvms} sets the JVMs per case (default 1).
      */
     @Test
     @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "jvector.test.allocationProbe", matches = "true")
     void realisticCallersDoNotAllocateVectors() throws Exception {
-        String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
-        String classPath = System.getProperty("java.class.path");
-        List<String> failures = new ArrayList<>();
-        for (String name : PanamaAllocationProbe.caseNames()) {
-            // k-means kernels also run after every other case (probe.mixed), since they boxed only once other register
-            // sizes had passed through the JDK's shared vector methods
-            var command = List.of(java, "--add-modules", "jdk.incubator.vector", "--enable-native-access=ALL-UNNAMED",
-                    "-Djvector.vectorization_provider=panama", "-Dprobe.case=" + name, "-Dprobe.mixed=" + name.startsWith("kmeans-"),
-                    "-Xmx2g", "-cp", classPath, PanamaAllocationProbe.class.getName());
-            Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
-            StringBuilder output = new StringBuilder();
-            String result = null;
-            try (var reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-                for (String line; (line = reader.readLine()) != null; ) {
-                    output.append(line).append('\n');
-                    if (line.startsWith("RESULT ")) result = line;
-                }
+        int jvms = Integer.getInteger("jvector.test.allocationProbe.jvms", 1);
+        Set<String> failures = new ConcurrentSkipListSet<>();
+        List<Callable<Void>> runs = new ArrayList<>();
+        List<String> names = PanamaAllocationProbe.caseNames();
+        for (int c = 0; c < names.size(); c++) {
+            String name = names.get(c);
+            for (int jvm = 1; jvm <= jvms; jvm++) {
+                // Not the native provider: the probe calls kernels directly, which it would run natively
+                String provider = ForkedPanamaJvms.provider(c + jvm, false);
+                String where = name + " (JVM " + jvm + ", " + provider + ")";
+                // k-means kernels also run after every other case (probe.mixed), since they boxed only once other register
+                // sizes had passed through the JDK's shared vector methods
+                var command = ForkedPanamaJvms.command(provider, List.of("-Dprobe.case=" + name,
+                        "-Dprobe.mixed=" + name.startsWith("kmeans-"), "-Xmx2g"), PanamaAllocationProbe.class);
+                runs.add(() -> {
+                    String output = ForkedPanamaJvms.run(command, where);
+                    String result = output.lines().filter(l -> l.startsWith("RESULT ")).findFirst().orElse(null);
+                    assertNotNull(result, where + " printed no result:\n" + output);
+                    String[] f = result.split(" ");
+                    double bytes = Double.parseDouble(f[2]), allowed = Double.parseDouble(f[3]);
+                    double vectorBytes = Double.parseDouble(f[4]);
+                    if (bytes > allowed) failures.add(where + ": " + bytes + " bytes per operation, allowed " + allowed);
+                    // A boxed vector costs 16 bytes or more per operation; a few events allow for stray warm-up
+                    if (vectorBytes > 8 && Integer.parseInt(f[5]) >= 3) {
+                        failures.add(where + ": " + vectorBytes + " bytes of vectors per operation");
+                    }
+                    return null;
+                });
             }
-            assertTrue(process.waitFor(5, TimeUnit.MINUTES), name + " timed out");
-            assertEquals(0, process.exitValue(), name + " failed:\n" + output);
-            assertNotNull(result, name + " printed no result:\n" + output);
-            String[] fields = result.split(" ");
-            double bytes = Double.parseDouble(fields[2]), allowed = Double.parseDouble(fields[3]);
-            if (bytes > allowed) failures.add(name + ": " + bytes + " bytes per operation, allowed " + allowed);
         }
+        ForkedPanamaJvms.inParallel(runs);
         assertTrue(failures.isEmpty(), "Panama kernels allocated more than designed, which means vectors were "
-                + "boxed on the heap somewhere on the path: " + failures);
+                + "boxed on the heap somewhere on the path:\n  " + String.join("\n  ", failures));
     }
 
-    // ---- minimal class-file reader: method names, descriptors and bytecode lengths ----
+    /** Methods of the Panama classes whose code calls the Vector API, as class.name(descriptor). */
+    static Set<String> vectorMethods() throws IOException {
+        Set<String> methods = new TreeSet<>();
+        for (Class<?> c : PANAMA_CLASSES) {
+            for (Method m : methods(c)) {
+                if (m.callsVectorApi) methods.add(c.getName() + "." + m.name + m.descriptor);
+            }
+        }
+        return methods;
+    }
+
+    // ---- minimal class-file reader: method names, descriptors, bytecode lengths and Vector API calls ----
 
     private static final class Method {
         final String name, descriptor;
         final int codeLength;
+        final boolean callsVectorApi;
 
-        Method(String name, String descriptor, int codeLength) {
+        Method(String name, String descriptor, int codeLength, boolean callsVectorApi) {
             this.name = name;
             this.descriptor = descriptor;
             this.codeLength = codeLength;
+            this.callsVectorApi = callsVectorApi;
         }
     }
 
@@ -368,14 +389,19 @@ class PanamaNoBoxingTest {
             in.readUnsignedShort();
             int count = in.readUnsignedShort();
             String[] utf8 = new String[count];
+            // For a class entry its name, for a method entry its class entry
+            int[] ref = new int[count];
+            boolean[] method = new boolean[count];
             for (int i = 1; i < count; i++) {
                 int tag = in.readUnsignedByte();
                 switch (tag) {
                     case 1: utf8[i] = in.readUTF(); break;
                     case 3: case 4: in.readInt(); break;
                     case 5: case 6: in.readLong(); i++; break;
-                    case 7: case 8: case 16: case 19: case 20: in.readUnsignedShort(); break;
-                    case 9: case 10: case 11: case 12: case 17: case 18: in.readInt(); break;
+                    case 7: ref[i] = in.readUnsignedShort(); break;
+                    case 8: case 16: case 19: case 20: in.readUnsignedShort(); break;
+                    case 10: case 11: method[i] = true; ref[i] = in.readUnsignedShort(); in.readUnsignedShort(); break;
+                    case 9: case 12: case 17: case 18: in.readInt(); break;
                     case 15: in.readUnsignedByte(); in.readUnsignedShort(); break;
                     default: fail("unknown constant pool tag " + tag);
                 }
@@ -396,6 +422,7 @@ class PanamaNoBoxingTest {
                 String name = utf8[in.readUnsignedShort()];
                 String descriptor = utf8[in.readUnsignedShort()];
                 int codeLength = 0;
+                boolean callsVectorApi = false;
                 int attributes = in.readUnsignedShort();
                 for (int a = 0; a < attributes; a++) {
                     String attribute = utf8[in.readUnsignedShort()];
@@ -404,15 +431,46 @@ class PanamaNoBoxingTest {
                         in.readUnsignedShort();
                         in.readUnsignedShort();
                         codeLength = in.readInt();
-                        in.skipBytes(length - 8);
+                        byte[] code = in.readNBytes(codeLength);
+                        for (int pc = 0; pc < codeLength; pc += instructionLength(code, pc)) {
+                            int op = code[pc] & 0xFF;
+                            if (op >= 0xb6 && op <= 0xb9) {
+                                int index = ((code[pc + 1] & 0xFF) << 8) | (code[pc + 2] & 0xFF);
+                                callsVectorApi |= method[index] && utf8[ref[ref[index]]].startsWith("jdk/incubator/vector/");
+                            }
+                        }
+                        in.skipBytes(length - 8 - codeLength);
                     } else {
                         in.skipBytes(length);
                     }
                 }
-                methods.add(new Method(name, descriptor, codeLength));
+                methods.add(new Method(name, descriptor, codeLength, callsVectorApi));
             }
             return methods;
         }
+    }
+
+    /** The length in bytes of the JVM instruction at {@code pc}. */
+    private static int instructionLength(byte[] code, int pc) {
+        int op = code[pc] & 0xFF;
+        if (op == 0xaa || op == 0xab) { // tableswitch, lookupswitch: padded to 4 bytes, then 32-bit operands
+            int at = (pc + 4) & ~3;
+            if (op == 0xab) return at - pc + 8 + 8 * readInt(code, at + 4);
+            return at - pc + 12 + 4 * (readInt(code, at + 8) - readInt(code, at + 4) + 1);
+        }
+        if (op == 0xc4) return (code[pc + 1] & 0xFF) == 0x84 ? 6 : 4; // wide
+        if (op == 0x10 || op == 0x12 || (op >= 0x15 && op <= 0x19) || (op >= 0x36 && op <= 0x3a) || op == 0xa9
+                || op == 0xbc) return 2;
+        if (op == 0x11 || op == 0x13 || op == 0x14 || op == 0x84 || (op >= 0x99 && op <= 0xa8)
+                || (op >= 0xb2 && op <= 0xb8) || op == 0xbb || op == 0xbd || op == 0xc0 || op == 0xc1 || op == 0xc6
+                || op == 0xc7) return 3;
+        if (op == 0xc5) return 4;
+        if (op == 0xb9 || op == 0xba || op == 0xc8 || op == 0xc9) return 5;
+        return 1;
+    }
+
+    private static int readInt(byte[] code, int at) {
+        return ((code[at] & 0xFF) << 24) | ((code[at + 1] & 0xFF) << 16) | ((code[at + 2] & 0xFF) << 8) | (code[at + 3] & 0xFF);
     }
 
     private static void skipAttributes(DataInputStream in) throws IOException {
