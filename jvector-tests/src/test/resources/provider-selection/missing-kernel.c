@@ -54,6 +54,7 @@ void calculate_partial_sums_dot_f32(void) {}
 void calculate_partial_sums_euclidean_f32(void) {}
 void calculate_partial_sums_self_magnitude_f32(void) {}
 void calculate_partial_sums_transposed_f32(void) {}
+void closest_centroids_transposed_f32(void) {}
 void nvq_quantize_8bit(void) {}
 void nvq_uniform_loss(void) {}
 void nvq_square_l2_distance_8bit(void) {}

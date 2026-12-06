@@ -37,7 +37,6 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.concurrent.ForkJoinPool;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.IntUnaryOperator;
 import java.util.stream.IntStream;
@@ -94,6 +93,16 @@ public abstract class PQVectors implements CompressedVectors {
         }
         for (int i = 0; i < diversityDecoders.length(); i++) diversityDecoders.set(i, null);
         pq.releaseBuildCaches();
+    }
+
+    /**
+     * Decodes vector {@code ordinal} into {@code target} during a build: from the model's row-major codebook copy, a
+     * build cache made here if diversity scoring has not made it yet and dropped by {@link #releaseBuildCaches}, so a
+     * build's per-node decodes read each centroid in one piece.
+     */
+    public void decodeForBuild(int ordinal, VectorFloat<?> target) {
+        pq.codebookLayout();
+        pq.decode(get(ordinal), target);
     }
 
     /** The centroid-pair tables created so far, with their holder. Allocates nothing. */
@@ -203,6 +212,10 @@ public abstract class PQVectors implements CompressedVectors {
             // subspace at a time with the vectors in SIMD lanes.
             var local = ravv.threadLocalSupplier();
             int blocks = (vectorCount + ProductQuantization.ENCODE_BLOCK - 1) / ProductQuantization.ENCODE_BLOCK;
+            // row-major codebooks for the block kernel, copied once for this encode and shared by its threads;
+            // anisotropic models encode one vector at a time and do not read them
+            VectorFloat<?>[] codebooks = pq.anisotropicThreshold > KMeansPlusPlusClusterer.UNWEIGHTED
+                                         ? null : pq.rowMajorCodebooks();
             simdExecutor.submit(() -> IntStream.range(0, blocks).parallel().forEach(b -> {
                 var values = local.get();
                 int first = b * ProductQuantization.ENCODE_BLOCK;
@@ -213,7 +226,7 @@ public abstract class PQVectors implements CompressedVectors {
                     vectors[i] = values.getVector(ordinalsMapping.applyAsInt(first + i));
                     codes[i] = PQVectors.get(chunks, first + i, layout.fullChunkVectors, pq.getSubspaceCount());
                 }
-                pq.encodeBlock(vectors, count, codes);
+                pq.encodeBlock(vectors, count, codes, codebooks);
             })).join();
             return new ImmutablePQVectors(pq, chunks, vectorCount, layout.fullChunkVectors, false);
         }
@@ -304,6 +317,8 @@ public abstract class PQVectors implements CompressedVectors {
 
     public ScoreFunction.ApproximateScoreFunction scoreFunctionFor(VectorFloat<?> q, VectorSimilarityFunction similarityFunction) {
         VectorFloat<?> centeredQuery = pq.globalCentroid == null ? q : VectorUtil.sub(q, pq.globalCentroid);
+        // a build's row-major codebooks if live, so each centroid is read in one piece; never made here
+        var layout = pq.liveCodebookLayout();
 
         final int subspaceCount = pq.getSubspaceCount();
         switch (similarityFunction) {
@@ -315,9 +330,7 @@ public abstract class PQVectors implements CompressedVectors {
                     float dp = 0;
                     for (int m = 0; m < subspaceCount; m++) {
                         int centroidIndex = Byte.toUnsignedInt(encodedChunk.get(m + encodedOffset));
-                        int centroidLength = pq.subvectorSizesAndOffsets[m][0];
-                        int centroidOffset = pq.subvectorSizesAndOffsets[m][1];
-                        dp += VectorUtil.dotProduct(pq.codebooks[m], centroidIndex * centroidLength, centeredQuery, centroidOffset, centroidLength);
+                        dp += pq.centroidDotProduct(layout, m, centroidIndex, centeredQuery);
                     }
                     // scale to [0, 1]
                     return (1 + dp) / 2;
@@ -332,11 +345,8 @@ public abstract class PQVectors implements CompressedVectors {
                     float norm2 = 0;
                     for (int m = 0; m < subspaceCount; m++) {
                         int centroidIndex = Byte.toUnsignedInt(encodedChunk.get(m + encodedOffset));
-                        int centroidLength = pq.subvectorSizesAndOffsets[m][0];
-                        int centroidOffset = pq.subvectorSizesAndOffsets[m][1];
-                        var codebookOffset = centroidIndex * centroidLength;
-                        sum += VectorUtil.dotProduct(pq.codebooks[m], codebookOffset, centeredQuery, centroidOffset, centroidLength);
-                        norm2 += VectorUtil.dotProduct(pq.codebooks[m], codebookOffset, pq.codebooks[m], codebookOffset, centroidLength);
+                        sum += pq.centroidDotProduct(layout, m, centroidIndex, centeredQuery);
+                        norm2 += pq.centroidNormSquared(m, centroidIndex);
                     }
                     float cosine = sum / (float) Math.sqrt(norm1 * norm2);
                     // scale to [0, 1]
@@ -350,9 +360,7 @@ public abstract class PQVectors implements CompressedVectors {
                     float sum = 0;
                     for (int m = 0; m < subspaceCount; m++) {
                         int centroidIndex = Byte.toUnsignedInt(encodedChunk.get(m + encodedOffset));
-                        int centroidLength = pq.subvectorSizesAndOffsets[m][0];
-                        int centroidOffset = pq.subvectorSizesAndOffsets[m][1];
-                        sum += VectorUtil.squareL2Distance(pq.codebooks[m], centroidIndex * centroidLength, centeredQuery, centroidOffset, centroidLength);
+                        sum += pq.centroidSquareDistance(layout, m, centroidIndex, centeredQuery);
                     }
                     // scale to [0, 1]
                     return 1 / (1 + sum);
@@ -544,7 +552,7 @@ public abstract class PQVectors implements CompressedVectors {
         return pq.reusablePartialSums();
     }
 
-    AtomicReference<VectorFloat<?>> partialSquaredMagnitudes() {
+    VectorFloat<?> partialSquaredMagnitudes() {
         return pq.partialSquaredMagnitudes();
     }
 

@@ -403,15 +403,25 @@ public final class VectorUtil {
     impl.calculatePartialSums(codebook, codebookIndex, size, clusterCount, query, offset, vsf, partialSums);
   }
 
-  public static boolean supportsTransposedPartialSums() {
-    return impl.supportsTransposedPartialSums();
-  }
-
   public static void calculatePartialSumsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
                                                     int clusterCount, VectorFloat<?> query, VectorFloat<?> center,
                                                     VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
     impl.calculatePartialSumsTransposed(transposed, subspaceSizes, subspaceOffsets, clusterCount, query, center, vsf,
                                         partialSums);
+  }
+
+  /**
+   * PQ-encodes one point from transposed codebooks: see {@link VectorUtilSupport#closestCentroidsTransposed}. Callers
+   * must supply finite centroids; with assertions enabled, the chosen distances are checked, which also catches a
+   * non-finite point (a free check on the returned sum). Returns the sum of the chosen squared distances.
+   */
+  public static float closestCentroidsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
+                                                int clusterCount, VectorFloat<?> point, VectorFloat<?> center,
+                                                ByteSequence<?> codes) {
+    float distance = impl.closestCentroidsTransposed(transposed, subspaceSizes, subspaceOffsets, clusterCount, point,
+                                                     center, codes);
+    assert Float.isFinite(distance);
+    return distance;
   }
 
   public static void calculatePartialSelfMagnitudes(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> partialMagnitudes) {
