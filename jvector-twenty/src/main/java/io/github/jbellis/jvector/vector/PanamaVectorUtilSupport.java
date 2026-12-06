@@ -3763,6 +3763,8 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     private static final Class<?> PREFERRED_INT_CLASS = IntVector.SPECIES_PREFERRED.vectorType();
     private static final Class<?> PREFERRED_BYTE_CLASS = ByteVector.SPECIES_PREFERRED.vectorType();
     private static final Class<?> PREFERRED_BYTE_MASK_CLASS = ByteVector.SPECIES_PREFERRED.maskAll(true).getClass();
+    // Masks too: an uncast mask's not() stays a virtual call in some compiles, and the ops using it fall back.
+    private static final Class<?> PREFERRED_FLOAT_MASK_CLASS = FloatVector.SPECIES_PREFERRED.maskAll(true).getClass();
 
     float logisticNQT(float value, float alpha, float x0) {
         float temp = Math.fma(value, alpha, -alpha * x0);
@@ -3809,16 +3811,21 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             // logisticNQT, written out in place (see the scalar version)
             var x = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i));
             var lt = (FloatVector) PREFERRED_FLOAT_CLASS.cast(x.lanewise(VectorOperators.FMA, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vScaledAlpha), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vAlphaOffset)));
-            var lp = (IntVector) PREFERRED_INT_CLASS.cast(lt.lanewise(VectorOperators.ADD, const1f, lt.test(VectorOperators.IS_NEGATIVE).not())
-                    .convertShape(VectorOperators.F2I, IntVector.SPECIES_PREFERRED, 0).reinterpretAsInts());
-            var lm = (IntVector) PREFERRED_INT_CLASS.cast(lt.lanewise(VectorOperators.SUB, lp.convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0).reinterpretAsFloats())
-                    .lanewise(VectorOperators.FMA, const05f, const1f).reinterpretAsInts());
-            lt = (FloatVector) PREFERRED_FLOAT_CLASS.cast(lm.lanewise(VectorOperators.ADD, lp.lanewise(VectorOperators.LSHL, 23)).reinterpretAsFloats());
+            // The mask is cast before and after not() (see PREFERRED_FLOAT_MASK_CLASS), so not() stays an intrinsic
+            @SuppressWarnings("unchecked")
+            var nonNegative = (VectorMask<Float>) PREFERRED_FLOAT_MASK_CLASS.cast(
+                    ((VectorMask<Float>) PREFERRED_FLOAT_MASK_CLASS.cast(lt.test(VectorOperators.IS_NEGATIVE))).not());
+            // Results are cast and bit reinterprets name their species (reinterpretShape): reinterpretAs*() looks the
+            // species up at run time, which some compiles cannot fold, and then the conversion boxes.
+            var lp = (IntVector) PREFERRED_INT_CLASS.cast(lt.lanewise(VectorOperators.ADD, const1f, nonNegative)
+                    .convertShape(VectorOperators.F2I, IntVector.SPECIES_PREFERRED, 0));
+            var lm = (IntVector) PREFERRED_INT_CLASS.cast(lt.lanewise(VectorOperators.SUB, (FloatVector) PREFERRED_FLOAT_CLASS.cast(lp.convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0)))
+                    .lanewise(VectorOperators.FMA, const05f, const1f).reinterpretShape(IntVector.SPECIES_PREFERRED, 0));
+            lt = (FloatVector) PREFERRED_FLOAT_CLASS.cast(lm.lanewise(VectorOperators.ADD, lp.lanewise(VectorOperators.LSHL, 23)).reinterpretShape(FloatVector.SPECIES_PREFERRED, 0));
             var arr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(lt.lanewise(VectorOperators.DIV, lt.lanewise(VectorOperators.ADD, const1f)));
             arr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(arr.lanewise(VectorOperators.SUB, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticBias)).lanewise(VectorOperators.MUL, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vInvLogisticScale)));
             var bytes = (ByteVector) PREFERRED_BYTE_CLASS.cast(arr.lanewise(VectorOperators.ADD, const05f)
-                    .convertShape(VectorOperators.F2B, ByteVector.SPECIES_PREFERRED, 0)
-                    .reinterpretAsBytes());
+                    .convertShape(VectorOperators.F2B, ByteVector.SPECIES_PREFERRED, 0));
             @SuppressWarnings("unchecked")
             var m = (VectorMask<Byte>) PREFERRED_BYTE_MASK_CLASS.cast(mask);
 
@@ -3865,27 +3872,31 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             var arr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(vector), i));
             var lt = (FloatVector) PREFERRED_FLOAT_CLASS.cast(arr.lanewise(VectorOperators.FMA,
                     (FloatVector) PREFERRED_FLOAT_CLASS.cast(vScaledAlpha), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vAlphaOffset)));
-            var lp = (IntVector) PREFERRED_INT_CLASS.cast(lt.lanewise(VectorOperators.ADD, const1f, lt.test(VectorOperators.IS_NEGATIVE).not())
-                    .convertShape(VectorOperators.F2I, IntVector.SPECIES_PREFERRED, 0).reinterpretAsInts());
-            var lm = (IntVector) PREFERRED_INT_CLASS.cast(lt.lanewise(VectorOperators.SUB, lp.convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0).reinterpretAsFloats())
-                    .lanewise(VectorOperators.FMA, const05f, const1f).reinterpretAsInts());
-            lt = (FloatVector) PREFERRED_FLOAT_CLASS.cast(lm.lanewise(VectorOperators.ADD, lp.lanewise(VectorOperators.LSHL, 23)).reinterpretAsFloats());
+            // The mask is cast before and after not() (see PREFERRED_FLOAT_MASK_CLASS), so not() stays an intrinsic
+            @SuppressWarnings("unchecked")
+            var nonNegative = (VectorMask<Float>) PREFERRED_FLOAT_MASK_CLASS.cast(
+                    ((VectorMask<Float>) PREFERRED_FLOAT_MASK_CLASS.cast(lt.test(VectorOperators.IS_NEGATIVE))).not());
+            // Results are cast and bit reinterprets name their species (reinterpretShape): reinterpretAs*() looks the
+            // species up at run time, which some compiles cannot fold, and then the conversion boxes.
+            var lp = (IntVector) PREFERRED_INT_CLASS.cast(lt.lanewise(VectorOperators.ADD, const1f, nonNegative)
+                    .convertShape(VectorOperators.F2I, IntVector.SPECIES_PREFERRED, 0));
+            var lm = (IntVector) PREFERRED_INT_CLASS.cast(lt.lanewise(VectorOperators.SUB, (FloatVector) PREFERRED_FLOAT_CLASS.cast(lp.convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0)))
+                    .lanewise(VectorOperators.FMA, const05f, const1f).reinterpretShape(IntVector.SPECIES_PREFERRED, 0));
+            lt = (FloatVector) PREFERRED_FLOAT_CLASS.cast(lm.lanewise(VectorOperators.ADD, lp.lanewise(VectorOperators.LSHL, 23)).reinterpretShape(FloatVector.SPECIES_PREFERRED, 0));
             var lr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(lt.lanewise(VectorOperators.DIV, lt.lanewise(VectorOperators.ADD, const1f)));
-            var rq = (FloatVector) PREFERRED_FLOAT_CLASS.cast(lr.lanewise(VectorOperators.SUB, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticBias))
+            var rq = (FloatVector) PREFERRED_FLOAT_CLASS.cast(((IntVector) PREFERRED_INT_CLASS.cast(lr.lanewise(VectorOperators.SUB, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticBias))
                     .lanewise(VectorOperators.MUL, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vInvLogisticScale)).lanewise(VectorOperators.ADD, const05f)
-                    .convertShape(VectorOperators.F2I, IntVector.SPECIES_PREFERRED, 0)
-                    .reinterpretAsInts()
-                    .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0)
-                    .reinterpretAsFloats());
+                    .convertShape(VectorOperators.F2I, IntVector.SPECIES_PREFERRED, 0)))
+                    .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0));
             rq = (FloatVector) PREFERRED_FLOAT_CLASS.cast(rq.lanewise(VectorOperators.FMA,
                     (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticScale), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vLogisticBias)));
             // logitNQT, written out in place (see the scalar version)
-            var zrecArr = (IntVector) PREFERRED_INT_CLASS.cast(rq.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, rq)).reinterpretAsInts());
+            var zrecArr = (IntVector) PREFERRED_INT_CLASS.cast(rq.lanewise(VectorOperators.DIV, const1f.lanewise(VectorOperators.SUB, rq)).reinterpretShape(IntVector.SPECIES_PREFERRED, 0));
             var precArr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(zrecArr.lanewise(VectorOperators.AND, NVQ_EXPONENT_MASK)
                     .lanewise(VectorOperators.LSHR, 23).lanewise(VectorOperators.SUB, NVQ_EXPONENT_BIAS)
-                    .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0).reinterpretAsFloats());
-            var recArr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(zrecArr.lanewise(VectorOperators.AND, NVQ_MANTISSA_MASK)
-                    .lanewise(VectorOperators.ADD, NVQ_ONE_BITS).reinterpretAsFloats()
+                    .convertShape(VectorOperators.I2F, FloatVector.SPECIES_PREFERRED, 0));
+            var recArr = (FloatVector) PREFERRED_FLOAT_CLASS.cast(((FloatVector) PREFERRED_FLOAT_CLASS.cast(zrecArr.lanewise(VectorOperators.AND, NVQ_MANTISSA_MASK)
+                    .lanewise(VectorOperators.ADD, NVQ_ONE_BITS).reinterpretShape(FloatVector.SPECIES_PREFERRED, 0)))
                     .lanewise(VectorOperators.ADD, precArr)
                     .lanewise(VectorOperators.FMA, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vInvScaledAlpha), (FloatVector) PREFERRED_FLOAT_CLASS.cast(vScaledX0)));
 
