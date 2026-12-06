@@ -21,10 +21,13 @@ import sun.misc.Unsafe;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
@@ -34,21 +37,34 @@ import java.util.logging.Logger;
  */
 public class SimpleMappedReader extends ByteBufferReader {
     private static final Logger LOG = Logger.getLogger(SimpleMappedReader.class.getName());
+    private static final String MEMORY_SEGMENT_FACTORY_CLASSNAME =
+            "io.github.jbellis.jvector.disk.MemorySegmentMappedBufferFactory";
 
-    private static Unsafe getUnsafe() {
-        try {
-            Field f = Unsafe.class.getDeclaredField("theUnsafe");
-            f.setAccessible(true);
-            return (Unsafe) f.get(null);
-        } catch (Exception e) {
-            LOG.warning("MappedRandomAccessReader can't acquire needed Unsafe access");
-            return null;
-        }
+    interface MappedBuffer {
+        ByteBuffer buffer();
+
+        void close();
     }
 
+    interface MappedBufferFactory {
+        MappedBuffer map(Path path) throws IOException;
+    }
 
-    SimpleMappedReader(MappedByteBuffer mbb) {
-        super(mbb);
+    private static MappedBufferFactory createBufferFactory() {
+        if (Runtime.version().feature() >= 22) {
+            try {
+                var factoryClass = Class.forName(MEMORY_SEGMENT_FACTORY_CLASSNAME);
+                return (MappedBufferFactory) factoryClass.getDeclaredConstructor().newInstance();
+            } catch (Exception | LinkageError e) {
+                LOG.log(Level.WARNING, "MemorySegmentMappedBufferFactory not available, falling back to MappedByteBuffer. Reason: {0}: {1}",
+                        new Object[]{e.getClass().getName(), e.getMessage()});
+            }
+        }
+        return LegacyMappedBuffer::map;
+    }
+
+    SimpleMappedReader(ByteBuffer bb) {
+        super(bb);
     }
 
     @Override
@@ -60,8 +76,10 @@ public class SimpleMappedReader extends ByteBufferReader {
      * Supplier for SimpleMappedReader instances.
      */
     public static class Supplier implements ReaderSupplier {
-        private final MappedByteBuffer buffer;
-        private static final Unsafe unsafe = getUnsafe();
+        private static final MappedBufferFactory FACTORY = createBufferFactory();
+
+        private final MappedBuffer mapping;
+        private final ByteBuffer buffer;
 
         /**
          * Creates a Supplier for the given path.
@@ -69,29 +87,69 @@ public class SimpleMappedReader extends ByteBufferReader {
          * @throws IOException if an I/O error occurs
          */
         public Supplier(Path path) throws IOException {
-            try (var raf = new RandomAccessFile(path.toString(), "r")) {
-                if (raf.length() > Integer.MAX_VALUE) {
-                    throw new RuntimeException("SimpleMappedReader doesn't support files above 2GB");
-                }
-                this.buffer = raf.getChannel().map(FileChannel.MapMode.READ_ONLY, 0, raf.length());
-                this.buffer.order(ByteOrder.BIG_ENDIAN);
-                this.buffer.load();
-            }
+            this.mapping = FACTORY.map(path);
+            this.buffer = mapping.buffer();
         }
 
         @Override
         public SimpleMappedReader get() {
-            return new SimpleMappedReader((MappedByteBuffer) buffer.duplicate());
+            return new SimpleMappedReader(buffer.duplicate());
         }
 
         @Override
         public void close() {
-            if (unsafe != null) {
+            mapping.close();
+        }
+    }
+
+    private static final class LegacyMappedBuffer implements MappedBuffer {
+        private static final Unsafe UNSAFE = getUnsafe();
+
+        private final MappedByteBuffer buffer;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+
+        private LegacyMappedBuffer(MappedByteBuffer buffer) {
+            this.buffer = buffer;
+        }
+
+        private static Unsafe getUnsafe() {
+            try {
+                Field f = Unsafe.class.getDeclaredField("theUnsafe");
+                f.setAccessible(true);
+                return (Unsafe) f.get(null);
+            } catch (Exception | LinkageError e) {
+                LOG.warning("SimpleMappedReader can't acquire needed Unsafe access");
+                return null;
+            }
+        }
+
+        static MappedBuffer map(Path path) throws IOException {
+            try (var raf = new RandomAccessFile(path.toString(), "r")) {
+                if (raf.length() > Integer.MAX_VALUE) {
+                    throw new RuntimeException("SimpleMappedReader doesn't support files above 2GB");
+                }
+                MappedByteBuffer buffer = raf.getChannel().map(FileChannel.MapMode.READ_ONLY, 0, raf.length());
+                buffer.order(ByteOrder.BIG_ENDIAN);
+                buffer.load();
+                return new LegacyMappedBuffer(buffer);
+            }
+        }
+
+        @Override
+        public ByteBuffer buffer() {
+            return buffer;
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true) && UNSAFE != null) {
                 try {
-                    unsafe.invokeCleaner(buffer);
+                    UNSAFE.invokeCleaner(buffer);
                 } catch (IllegalArgumentException e) {
                     // empty catch, this was a duplicated/indirect buffer or
                     // otherwise not cleanable
+                } catch (RuntimeException | LinkageError e) {
+                    LOG.log(Level.WARNING, "SimpleMappedReader could not unmap buffer using Unsafe.invokeCleaner", e);
                 }
             }
         }
