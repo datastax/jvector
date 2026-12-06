@@ -36,7 +36,8 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
  */
 public final class ScratchBuffers {
     private static final VectorTypeSupport vectorTypeSupport = VectorizationProvider.getInstance().getVectorTypeSupport();
-    // not a ThreadLocal: a pool may erase its threads' locals between tasks (the common pool does on JDK 24 and later)
+    // not a ThreadLocal: the JDK 24+ common pool erases those between tasks, so each task would reallocate its
+    // buffers (see TestProductQuantization.testPartialSumsSurvivePoolTasks)
     private static final ThreadScratch<ScratchBuffers> PER_THREAD = new ThreadScratch<>(ScratchBuffers::new);
 
     /** Free buffers of one kind and length, used as a stack. */
