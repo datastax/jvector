@@ -369,15 +369,15 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
      */
     private void encodeAnisotropic(VectorFloat<?> vector, ByteSequence<?> result) {
         // compute the residuals from each subvector to each corresponding codebook centroid
-        Residual[][] residuals = computeResiduals(vector);
-        assert residuals.length == M : "Residuals length mismatch " + residuals.length + " != " + M;
+        float[] residuals = computeResiduals(vector);
+        assert residuals.length == 2 * M * clusterCount : "Residuals length mismatch " + residuals.length;
         // start with centroids that minimize the residual norms
         initializeToMinResidualNorms(residuals, result);
         // sum the initial parallel residual component
         float parallelResidualComponentSum = 0;
         for (int i = 0; i < result.length(); i++) {
             int centroidIdx = Byte.toUnsignedInt(result.get(i));
-            parallelResidualComponentSum += residuals[i][centroidIdx].parallelResidualComponent;
+            parallelResidualComponentSum += residuals[2 * (i * clusterCount + centroidIdx) + 1];
         }
 
         // SCANN sorts the subspaces by residual norm here (and adds a sorted->original subspace index map),
@@ -389,9 +389,10 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         for (int iter = 0; iter < MAX_ITERATIONS; iter++) {
             // loop over each subspace
             boolean changed = false;
-            for (int i = 0; i < residuals.length; i++) {
+            for (int i = 0; i < M; i++) {
                 int oldIdx = Byte.toUnsignedInt(result.get(i));
-                CoordinateDescentResult cdr = optimizeSingleSubspace(residuals[i], oldIdx, parallelResidualComponentSum);
+                CoordinateDescentResult cdr = optimizeSingleSubspace(residuals, 2 * i * clusterCount, oldIdx,
+                                                                     parallelResidualComponentSum);
                 if (cdr.newCenterIdx != oldIdx) {
                     parallelResidualComponentSum = cdr.newParallelResidualComponent;
                     result.set(i, (byte) cdr.newCenterIdx);
@@ -405,26 +406,28 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         }
     }
 
-    private CoordinateDescentResult optimizeSingleSubspace(Residual[] residuals, int oldIdx, float oldParallelResidualSum) {
+    /** {@code base} is this subspace's first index in {@code residuals} (see {@link #computeResiduals}). */
+    private CoordinateDescentResult optimizeSingleSubspace(float[] residuals, int base, int oldIdx,
+                                                           float oldParallelResidualSum) {
         // (this is global to all subspaces but it's not worth stashing in a field)
         float pcm = KMeansPlusPlusClusterer.computeParallelCostMultiplier(anisotropicThreshold, originalDimension);
 
-        float oldResidualNormSquared = residuals[oldIdx].residualNormSquared;
-        float oldParallelComponent = residuals[oldIdx].parallelResidualComponent;
+        float oldResidualNormSquared = residuals[base + 2 * oldIdx];
+        float oldParallelComponent = residuals[base + 2 * oldIdx + 1];
 
         float bestCostDelta = 0;
         int bestIndex = oldIdx;
         float bestParallelResidualSum = oldParallelResidualSum;
 
         // loop over potential new centers
-        for (int thisIdx = 0; thisIdx < residuals.length; thisIdx++) {
+        for (int thisIdx = 0; thisIdx < clusterCount; thisIdx++) {
             if (thisIdx == oldIdx) {
                 continue;
             }
 
             // compute the new parallel residual sum and parallel norm delta
-            Residual rs = residuals[thisIdx];
-            float thisParallelResidualSum = oldParallelResidualSum - oldParallelComponent + rs.parallelResidualComponent;
+            int rs = base + 2 * thisIdx;
+            float thisParallelResidualSum = oldParallelResidualSum - oldParallelComponent + residuals[rs + 1];
             float parallelNormDelta = square(thisParallelResidualSum) - square(oldParallelResidualSum);
             // quit early if new parallel norm is worse than the old
             if (parallelNormDelta > 0) {
@@ -432,7 +435,7 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
             }
 
             // compute the total cost delta
-            float residualNormDelta = rs.residualNormSquared - oldResidualNormSquared;
+            float residualNormDelta = residuals[rs] - oldResidualNormSquared;
             float perpendicularNormDelta = residualNormDelta - parallelNormDelta;
             float costDelta = pcm * parallelNormDelta + perpendicularNormDelta;
 
@@ -463,15 +466,15 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     /**
      * @return codebook ordinals representing the cluster centroids for each subspace that minimize the residual norm
      */
-    private void initializeToMinResidualNorms(Residual[][] residualStats, ByteSequence<?> dest) {
+    private void initializeToMinResidualNorms(float[] residualStats, ByteSequence<?> dest) {
         // for each subspace
-        for (int i = 0; i < residualStats.length; i++) {
+        for (int i = 0; i < M; i++) {
             int minIndex = -1;
             double minNormSquared = Double.MAX_VALUE;
             // find the centroid with the smallest residual norm in this subspace
-            for (int j = 0; j < residualStats[i].length; j++) {
-                if (residualStats[i][j].residualNormSquared < minNormSquared) {
-                    minNormSquared = residualStats[i][j].residualNormSquared;
+            for (int j = 0; j < clusterCount; j++) {
+                if (residualStats[2 * (i * clusterCount + j)] < minNormSquared) {
+                    minNormSquared = residualStats[2 * (i * clusterCount + j)];
                     minIndex = j;
                 }
             }
@@ -480,10 +483,11 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
     }
 
     /**
-     * @return the parallel-cost residuals for each subspace and cluster
+     * @return the parallel-cost residuals for each subspace and cluster, as (residual norm squared, parallel residual
+     * component) pairs at {@code 2 * (subspace * clusterCount + cluster)}
      */
-    private Residual[][] computeResiduals(VectorFloat<?> vector) {
-        Residual[][] residuals = new Residual[M][];
+    private float[] computeResiduals(VectorFloat<?> vector) {
+        float[] residuals = new float[2 * M * clusterCount];
         // every centroid's dot product with the vector's slice, in one table call
         VectorFloat<?> centroidDots = vectorTypeSupport.createFloatVector(M * clusterCount);
         calculatePartialSums(vector, VectorSimilarityFunction.DOT_PRODUCT, centroidDots);
@@ -491,35 +495,24 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         float inverseNorm = (float) (1.0 / sqrt(dotProduct(vector, vector)));
         for (int i = 0; i < M; i++) {
             float xNormSquared = dotProduct(vector, subspaceOffsets[i], vector, subspaceOffsets[i], subspaceSizes[i]);
-            residuals[i] = new Residual[clusterCount];
 
             for (int j = 0; j < clusterCount; j++) {
-                residuals[i][j] = computeResidual(centroidDots.get(i * clusterCount + j), centroidNormsSquared[i][j],
-                                                  xNormSquared, inverseNorm);
+                computeResidual(residuals, 2 * (i * clusterCount + j), centroidDots.get(i * clusterCount + j),
+                                centroidNormsSquared[i][j], xNormSquared, inverseNorm);
             }
         }
 
         return residuals;
     }
 
-    /**
-     * Represents the residual after subtracting a cluster centroid from a [sub]vector.
-     */
-    private static class Residual {
-        final float residualNormSquared;
-        final float parallelResidualComponent;
-
-        Residual(float residualNormSquared, float parallelResidualComponent) {
-            this.residualNormSquared = residualNormSquared;
-            this.parallelResidualComponent = parallelResidualComponent;
-        }
-    }
-
-    private static Residual computeResidual(float cDotX, float cNormSquared, float xNormSquared, float inverseNorm) {
+    /** Writes the residual after subtracting a cluster centroid from a [sub]vector to {@code residuals[at, at + 1]}. */
+    private static void computeResidual(float[] residuals, int at, float cDotX, float cNormSquared, float xNormSquared,
+                                        float inverseNorm) {
         float residualNormSquared = cNormSquared - 2 * cDotX + xNormSquared;
         float parallelErrorSubtotal = cDotX - xNormSquared;
         float parallelResidualComponent = square(parallelErrorSubtotal) * inverseNorm;
-        return new Residual(residualNormSquared, parallelResidualComponent);
+        residuals[at] = residualNormSquared;
+        residuals[at + 1] = parallelResidualComponent;
     }
 
     /** Writes each subspace's nearest centroid to {@code dest}, for a vector not yet centered (the kernel centers it). */
