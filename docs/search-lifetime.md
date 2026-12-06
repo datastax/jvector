@@ -13,8 +13,10 @@ use follow the searches open at once rather than every index a thread has search
 ## The rules
 
 - A search ends at `GraphSearcher.endSearch()`, at the searcher's next search with a different score provider, or at
-  `close()`. Its score functions must not be used after that.
-- A search, its resumes and its end run on the thread that started it.
+  `close()`. Its score functions must not be used after that: a search or resume started with one throws
+  `IllegalStateException`.
+- A search and its resumes run on the thread that started it. Ending it on another thread (closing every worker's
+  searcher from one thread, for example) is safe, but its buffers then go to the garbage collector, not back for reuse.
 - A score function that is never given back is not a leak: the garbage collector reclaims its table. The cost is that
   the next search allocates a new one.
 

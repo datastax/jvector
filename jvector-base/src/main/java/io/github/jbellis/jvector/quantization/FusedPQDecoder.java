@@ -42,6 +42,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
     private final boolean borrowedNeighborCodes;
     // decoder state; borrowed for this search, null once released
     protected VectorFloat<?> partialSums;
+    private final Thread owner = Thread.currentThread(); // the thread that borrowed them
     protected final VectorSimilarityFunction vsf;
     protected int origin;
     // this thread's gather scratch, taken once like partialSums (see VectorUtil.gatherScratch)
@@ -80,8 +81,15 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
         ByteSequence<?> codes = neighborCodes;
         neighborCodes = null;
         origin = -1;
+        // only to the borrower's free buffers: a thread that closes others' searches would keep their buffers for good
+        if (Thread.currentThread() != owner) return;
         ScratchBuffers.giveBack(table);
         if (borrowedNeighborCodes) ScratchBuffers.giveBack(codes);
+    }
+
+    @Override
+    public boolean isReleased() {
+        return partialSums == null;
     }
 
     @Override

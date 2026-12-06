@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.github.jbellis.jvector.TestUtil.createRandomVectors;
 import static org.junit.Assert.assertArrayEquals;
@@ -105,6 +106,61 @@ public class TestPQScratchRelease extends RandomizedTest {
             assertThrows(IllegalStateException.class, () -> searcher.resume(5, 10));
             searcher.endSearch(); // again: does nothing
         }
+    }
+
+    /** A search or resume started with a score function whose search ended fails with the cause, not mid-search. */
+    @Test
+    public void testUseAfterEndFails() throws Exception {
+        var index = new Index();
+        var query = TestUtil.randomVector(getRandom(), DIMENSION);
+        // the same function under a new provider: the searcher ends the old provider's search first
+        try (var searcher = index.searcher()) {
+            var first = index.provider(query, VectorSimilarityFunction.EUCLIDEAN);
+            searcher.search(first, 5, 10, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+            var retry = new DefaultSearchScoreProvider(first.scoreFunction(), first.reranker());
+            assertThrows(IllegalStateException.class,
+                         () -> searcher.search(retry, 10, 20, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL));
+        }
+        // a provider whose searcher closed, in a new searcher
+        var closed = index.provider(query, VectorSimilarityFunction.EUCLIDEAN);
+        try (var searcher = index.searcher()) {
+            searcher.search(closed, 5, 10, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+        }
+        try (var searcher = index.searcher()) {
+            assertThrows(IllegalStateException.class,
+                         () -> searcher.search(closed, 5, 10, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL));
+        }
+        // two searchers sharing a provider: one moves on, the other resumes
+        try (var a = index.searcher(); var b = index.searcher()) {
+            var shared = index.provider(query, VectorSimilarityFunction.EUCLIDEAN);
+            a.search(shared, 5, 10, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+            b.search(shared, 5, 10, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+            a.search(index.provider(query, VectorSimilarityFunction.EUCLIDEAN), 5, 10,
+                     Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+            assertThrows(IllegalStateException.class, () -> b.resume(5, 10));
+        }
+    }
+
+    /**
+     * A search ended on another thread (as closing every worker's searcher from one thread does) does not put its
+     * table among that thread's free buffers, where nothing would borrow it again.
+     */
+    @Test
+    public void testEndOnAnotherThreadDoesNotKeepTheTable() throws Exception {
+        var index = new Index();
+        var query = TestUtil.randomVector(getRandom(), DIMENSION);
+        var searcher = index.searcher();
+        var provider = new AtomicReference<DefaultSearchScoreProvider>();
+        var worker = new Thread(() -> {
+            // borrowed from the worker's free buffers when created here
+            provider.set(index.provider(query, VectorSimilarityFunction.EUCLIDEAN));
+            searcher.search(provider.get(), 5, 10, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+        });
+        worker.start();
+        worker.join();
+        var table = ((PQDecoder.CachingDecoder) provider.get().scoreFunction()).partialSums;
+        searcher.close();
+        assertNotSame(table, ScratchBuffers.borrowFloats(table.length()));
     }
 
     /** One thread interleaving searches and resumes on several indexes, as a merge over segments does. */

@@ -117,6 +117,11 @@ public interface ScoreFunction {
     default void release() {
     }
 
+    /** Whether {@link #release} gave back scratch this function needs to score; never true if it borrows none. */
+    default boolean isReleased() {
+        return false;
+    }
+
 
     interface ExactScoreFunction extends ScoreFunction {
         default boolean isExact() {
