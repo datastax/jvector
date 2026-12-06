@@ -300,6 +300,23 @@ public final class VectorUtil {
     return impl.assembleAndSum(data, dataBase, dataOffsets, dataOffsetsOffset, dataOffsetsLength);
   }
 
+  /**
+   * The calling thread's gather scratch for the overloads that take one: get it once per scorer, on the thread that
+   * scores, as {@code reusablePartialSums}. May be null when the provider needs none.
+   */
+  public static int[] gatherScratch() {
+    return impl.gatherScratch();
+  }
+
+  /**
+   * As {@link #assembleAndSum(VectorFloat, int, ByteSequence, int, int)}, gathering through {@code scratch} (from
+   * {@link #gatherScratch}). Hot callers pass it in: a per-thread lookup inside the kernel deoptimizes it when a new
+   * thread first calls it.
+   */
+  public static float assembleAndSum(VectorFloat<?> data, int dataBase, ByteSequence<?> dataOffsets, int dataOffsetsOffset, int dataOffsetsLength, int[] scratch) {
+    return impl.assembleAndSum(data, dataBase, dataOffsets, dataOffsetsOffset, dataOffsetsLength, scratch);
+  }
+
   public static int pqCodePairStride(int minWidth, int maxWidth) {
     return impl.pqCodePairStride(minWidth, maxWidth);
   }
@@ -452,6 +469,11 @@ public final class VectorUtil {
 
   public static float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude) {
     return impl.pqDecodedCosineSimilarity(encoded, encodedOffset, encodedLength, clusterCount, partialSums, aMagnitude, bMagnitude);
+  }
+
+  /** As the overload without {@code scratch}, gathering through it (see {@link #gatherScratch}). */
+  public static float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude, int[] scratch) {
+    return impl.pqDecodedCosineSimilarity(encoded, encodedOffset, encodedLength, clusterCount, partialSums, aMagnitude, bMagnitude, scratch);
   }
 
   /**

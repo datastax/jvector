@@ -34,6 +34,8 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
 
     protected static abstract class CachingDecoder extends PQDecoder {
         protected final VectorFloat<?> partialSums;
+        // this thread's gather scratch, taken once like partialSums (see VectorUtil.gatherScratch)
+        protected final int[] gatherScratch = VectorUtil.gatherScratch();
 
         protected CachingDecoder(PQVectors cv, VectorFloat<?> query, VectorSimilarityFunction vsf) {
             super(cv);
@@ -44,7 +46,7 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
         }
 
         protected float decodedSimilarity(ByteSequence<?> encoded, int offset, int length) {
-            return VectorUtil.assembleAndSum(partialSums, cv.pq.getClusterCount(), encoded, offset, length);
+            return VectorUtil.assembleAndSum(partialSums, cv.pq.getClusterCount(), encoded, offset, length, gatherScratch);
         }
     }
 
@@ -88,6 +90,8 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
         protected final VectorFloat<?> partialSums;
         protected final VectorFloat<?> aMagnitude;
         protected final float bMagnitude;
+        // this thread's gather scratch, taken once like partialSums (see VectorUtil.gatherScratch)
+        protected final int[] gatherScratch = VectorUtil.gatherScratch();
 
         public CosineDecoder(PQVectors cv, VectorFloat<?> query) {
             super(cv);
@@ -117,7 +121,7 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
             ByteSequence<?> encoded = cv.getChunk(node2);
             int offset = cv.getOffsetInChunk(node2);
 
-            return VectorUtil.pqDecodedCosineSimilarity(encoded, offset, cv.pq.getSubspaceCount(), cv.pq.getClusterCount(), partialSums, aMagnitude, bMagnitude);
+            return VectorUtil.pqDecodedCosineSimilarity(encoded, offset, cv.pq.getSubspaceCount(), cv.pq.getClusterCount(), partialSums, aMagnitude, bMagnitude, gatherScratch);
         }
     }
 }

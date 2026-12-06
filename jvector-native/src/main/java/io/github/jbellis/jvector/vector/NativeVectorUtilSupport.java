@@ -445,6 +445,18 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
         return NativeSimdOps.assemble_and_sum_f32(((MemorySegmentVectorFloat) data).get(), dataBase, ((MemorySegmentByteSequence) baseOffsets).get(), baseOffsetsOffset, (long) baseOffsetsLength);
     }
 
+    @Override
+    public int[] gatherScratch() {
+        return null; // the native kernels need none
+    }
+
+    @Override
+    public float assembleAndSum(VectorFloat<?> data, int dataBase, ByteSequence<?> baseOffsets, int baseOffsetsOffset,
+                                int baseOffsetsLength, int[] scratch) {
+        // the native kernel needs no scratch
+        return assembleAndSum(data, dataBase, baseOffsets, baseOffsetsOffset, baseOffsetsLength);
+    }
+
     private static void checkSameLength(VectorFloat<?> v1, VectorFloat<?> v2) {
         if (v1.length() != v2.length()) {
             throw new IllegalArgumentException("Vectors must have the same length");
@@ -633,6 +645,13 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
         assert encoded.offset() == 0 : "Bulk shuffle shuffles are expected to have an offset of 0. Found: " + encoded.offset();
         // encoded is a pointer into a PQ chunk - we need to index into it by encodedOffset and provide encodedLength to the native code
         return NativeSimdOps.pq_decoded_cosine_similarity_f32(((MemorySegmentByteSequence) encoded).get(), encodedOffset, (long) encodedLength, clusterCount, ((MemorySegmentVectorFloat) partialSums).get(), ((MemorySegmentVectorFloat) aMagnitude).get(), bMagnitude);
+    }
+
+    @Override
+    public float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount,
+                                           VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude, int[] scratch) {
+        // the native kernel needs no scratch
+        return pqDecodedCosineSimilarity(encoded, encodedOffset, encodedLength, clusterCount, partialSums, aMagnitude, bMagnitude);
     }
 
     @Override

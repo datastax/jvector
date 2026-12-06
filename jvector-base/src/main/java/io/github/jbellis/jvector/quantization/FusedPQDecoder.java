@@ -42,6 +42,8 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
     protected final VectorFloat<?> partialSums;
     protected final VectorSimilarityFunction vsf;
     protected int origin;
+    // this thread's gather scratch, taken once like partialSums (see VectorUtil.gatherScratch)
+    protected final int[] gatherScratch = VectorUtil.gatherScratch();
 
     protected FusedPQDecoder(ProductQuantization pq,
                              Int2ObjectHashMap<FusedFeature.InlineSource> hierarchyCachedFeatures,
@@ -86,7 +88,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
         }
 
         var code2 = (FusedPQ.FusedPQInlineSource) hierarchyCachedFeatures.get(node2);
-        float sim = VectorUtil.assembleAndSum(partialSums, pq.getClusterCount(), code2.getCode());
+        float sim = VectorUtil.assembleAndSum(partialSums, pq.getClusterCount(), code2.getCode(), 0, code2.getCode().length(), gatherScratch);
         return distanceToScore(sim);
     }
 
@@ -96,7 +98,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
             throw new IllegalArgumentException("origin must be the same as the origin used to enable similarityToNeighbor");
         }
         int position = neighborIndex * pq.getSubspaceCount();
-        float sim = VectorUtil.assembleAndSum(partialSums, pq.getClusterCount(), neighborCodes, position, pq.getSubspaceCount());
+        float sim = VectorUtil.assembleAndSum(partialSums, pq.getClusterCount(), neighborCodes, position, pq.getSubspaceCount(), gatherScratch);
         return distanceToScore(sim);
     }
 
@@ -173,7 +175,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
             }
 
             var code2 = (FusedPQ.FusedPQInlineSource) hierarchyCachedFeatures.get(node2);
-            float cos = VectorUtil.pqDecodedCosineSimilarity(code2.getCode(), 0, pq.getSubspaceCount(), pq.getClusterCount(), partialSums, partialSquaredMagnitudes, queryMagnitudeSquared);
+            float cos = VectorUtil.pqDecodedCosineSimilarity(code2.getCode(), 0, pq.getSubspaceCount(), pq.getClusterCount(), partialSums, partialSquaredMagnitudes, queryMagnitudeSquared, gatherScratch);
             return distanceToScore(cos);
         }
 
@@ -183,7 +185,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
                 throw new IllegalArgumentException("origin must be the same as the origin used to enable similarityToNeighbor");
             }
             int position = neighborIndex * pq.getSubspaceCount();
-            float cos = VectorUtil.pqDecodedCosineSimilarity(neighborCodes, position, pq.getSubspaceCount(), pq.getClusterCount(), partialSums, partialSquaredMagnitudes, queryMagnitudeSquared);
+            float cos = VectorUtil.pqDecodedCosineSimilarity(neighborCodes, position, pq.getSubspaceCount(), pq.getClusterCount(), partialSums, partialSquaredMagnitudes, queryMagnitudeSquared, gatherScratch);
             return distanceToScore(cos);
         }
 

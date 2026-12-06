@@ -2397,16 +2397,28 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         return assembleAndSum(data, dataBase, baseOffsets, 0, baseOffsets.length());
     }
 
+    @Override
+    public int[] gatherScratch() {
+        return PREFERRED_BIT_SIZE == 512 ? scratchInt512.get() : scratchInt256.get();
+    }
+
+    @Override
+    public float assembleAndSum(VectorFloat<?> data, int dataBase, ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength) {
+        return assembleAndSum(data, dataBase, baseOffsets, baseOffsetsOffset, baseOffsetsLength, gatherScratch());
+    }
+
     /**
      * Search calls this for every node it scores. The register size is chosen here once and every size's loop is
      * written out in this one method, which is then too large to inline (above C2's FreqInlineSize, 325 bytecodes)
      * and so always compiled on its own: as separate small methods inlined deep in a scorer, the gathers were
-     * sometimes left as calls that put vectors on the heap. The loops are unchanged.
+     * sometimes left as calls that put vectors on the heap. The loops are unchanged. The gather indices go through the
+     * caller's {@code scratch}: a per-thread lookup in here would deoptimize the whole body when a new thread first
+     * calls it, and the vectors would box until it recompiled.
      */
     @Override
-    public float assembleAndSum(VectorFloat<?> data, int dataBase, ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength) {
+    public float assembleAndSum(VectorFloat<?> data, int dataBase, ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength, int[] scratch) {
         if (PREFERRED_BIT_SIZE == 512) {
-            int[] convOffsets = scratchInt512.get();
+            int[] convOffsets = scratch;
             FloatVector sum = FloatVector.zero(FloatVector.SPECIES_512);
             int i = 0;
             int limit = ByteVector.SPECIES_128.loopBound(baseOffsetsLength);
@@ -2435,7 +2447,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             return res;
         }
         if (PREFERRED_BIT_SIZE == 256) {
-            int[] convOffsets = scratchInt256.get();
+            int[] convOffsets = scratch;
             FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
             int i = 0;
             int limit = ByteVector.SPECIES_64.loopBound(baseOffsetsLength);
@@ -3648,14 +3660,23 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         return Byte.toUnsignedInt(shuffles.get(offset + blockSize * codebookPosition + positionWithinBlock));
     }
 
-    /** As {@link #assembleAndSum}: every register size's loop in this one method, compiled on its own; loops unchanged. */
     @Override
     public float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude) {
+        return pqDecodedCosineSimilarity(encoded, encodedOffset, encodedLength, clusterCount, partialSums, aMagnitude, bMagnitude,
+                                         gatherScratch());
+    }
+
+    /**
+     * As {@link #assembleAndSum}: every register size's loop in this one method, compiled on its own, with the gather
+     * indices in the caller's {@code scratch}; loops unchanged.
+     */
+    @Override
+    public float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude, int[] scratch) {
         if (PREFERRED_BIT_SIZE == 512) {
             FloatVector sum = FloatVector.zero(FloatVector.SPECIES_512);
             FloatVector vaMagnitude = FloatVector.zero(FloatVector.SPECIES_512);
 
-            int[] convOffsets = scratchInt512.get();
+            int[] convOffsets = scratch;
             int i = 0;
             int limit = i + ByteVector.SPECIES_128.loopBound(encodedLength);
 
@@ -3693,7 +3714,7 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             FloatVector sum = FloatVector.zero(FloatVector.SPECIES_256);
             FloatVector vaMagnitude = FloatVector.zero(FloatVector.SPECIES_256);
 
-            int[] convOffsets = scratchInt256.get();
+            int[] convOffsets = scratch;
             int i = 0;
             int limit = ByteVector.SPECIES_64.loopBound(encodedLength);
 

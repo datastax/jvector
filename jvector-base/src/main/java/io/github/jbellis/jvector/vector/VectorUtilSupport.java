@@ -485,6 +485,20 @@ public interface VectorUtilSupport {
    */
   float assembleAndSum(VectorFloat<?> data, int baseIndex, ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength);
 
+  /** The calling thread's gather scratch for the overloads that take one, or null when this provider needs none. */
+  default int[] gatherScratch() {
+    return null;
+  }
+
+  /**
+   * As {@link #assembleAndSum(VectorFloat, int, ByteSequence, int, int)}, gathering through {@code scratch}
+   * ({@link #gatherScratch}, used on the thread it came from).
+   */
+  default float assembleAndSum(VectorFloat<?> data, int baseIndex, ByteSequence<?> baseOffsets, int baseOffsetsOffset,
+                               int baseOffsetsLength, int[] scratch) {
+    return assembleAndSum(data, baseIndex, baseOffsets, baseOffsetsOffset, baseOffsetsLength);
+  }
+
   /**
    * The centroid slot width, in floats, for the codebook layout {@link #pqCodePairSimilarity} reads, given the
    * narrowest and widest subspace; 0 keeps each subspace's own width. A nonzero stride is at least {@code maxWidth}.
@@ -775,6 +789,12 @@ public interface VectorUtilSupport {
   default float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude)
   {
     return pqDecodedCosineSimilarity(encoded, 0, encoded.length(), clusterCount, partialSums, aMagnitude, bMagnitude);
+  }
+
+  /** As the overload without {@code scratch}, gathering through it (see {@link #assembleAndSum(VectorFloat, int, ByteSequence, int, int, int[])}). */
+  default float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount,
+                                          VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude, int[] scratch) {
+    return pqDecodedCosineSimilarity(encoded, encodedOffset, encodedLength, clusterCount, partialSums, aMagnitude, bMagnitude);
   }
 
   default float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude)
