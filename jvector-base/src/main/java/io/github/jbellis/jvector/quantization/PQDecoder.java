@@ -29,6 +29,7 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
 
     protected final PQVectors cv;
     protected VectorFloat<?> partialSums; // the query table, borrowed for this search; null once released
+    private final Thread owner = Thread.currentThread(); // the thread that borrowed it
 
     protected PQDecoder(PQVectors cv) {
         this.cv = cv;
@@ -39,7 +40,13 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
         VectorFloat<?> table = partialSums;
         if (table == null) return;
         partialSums = null;
-        ScratchBuffers.giveBack(table);
+        // only to the borrower's free buffers: a thread that closes others' searches would keep their tables for good
+        if (Thread.currentThread() == owner) ScratchBuffers.giveBack(table);
+    }
+
+    @Override
+    public boolean isReleased() {
+        return partialSums == null;
     }
 
     protected static abstract class CachingDecoder extends PQDecoder {

@@ -72,7 +72,9 @@
   has searched ([#870](https://github.com/datastax/jvector/pull/870)). A `SearchScoreProvider` passed to
   `GraphSearcher.search` or `GraphIndexBuilder.addGraphNode` belongs to that search until it ends:
   `GraphSearcher.endSearch()`, the searcher's next search with another provider, or `close()`. Its score functions
-  must not be used afterwards, and the search, its resumes and its end must run on the thread that started it.
+  must not be used afterwards: a search or resume started with one throws `IllegalStateException`. The search and its
+  resumes must run on the thread that started it; ending it on another thread is safe but leaves its buffers to the
+  garbage collector.
   Callers that keep a search open for `resume` should call `endSearch()` when done; code that uses a PQ score function
   outside a `GraphSearcher` should call `ScoreFunction.release()` when done, or each call allocates a new table. See
   [Query tables and search lifetime](docs/search-lifetime.md) for before-and-after examples.
