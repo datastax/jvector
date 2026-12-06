@@ -548,8 +548,8 @@ public abstract class PQVectors implements CompressedVectors {
     }
 
 
-    VectorFloat<?> reusablePartialSums() {
-        return pq.reusablePartialSums();
+    VectorFloat<?> borrowPartialSums() {
+        return pq.borrowPartialSums();
     }
 
     VectorFloat<?> partialSquaredMagnitudes() {

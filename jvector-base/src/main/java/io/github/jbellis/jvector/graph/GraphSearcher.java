@@ -136,6 +136,10 @@ public class GraphSearcher implements Closeable {
     }
 
     private void initializeScoreProvider(SearchScoreProvider scoreProvider) {
+        if (this.scoreProvider != null && this.scoreProvider != scoreProvider) {
+            this.scoreProvider.release(); // the previous search can no longer be resumed
+        }
+        checkNotReleased(scoreProvider);
         this.scoreProvider = scoreProvider;
         if (scoreProvider.reranker() == null) {
             cachingReranker = null;
@@ -143,6 +147,16 @@ public class GraphSearcher implements Closeable {
         }
 
         cachingReranker = new CachingReranker(scoreProvider);
+    }
+
+    // Once per search or resume: a function whose search ended has given back its scratch, so fail here with the cause
+    // rather than mid-search with a NullPointerException.
+    private static void checkNotReleased(SearchScoreProvider scoreProvider) {
+        ScoreFunction.ExactScoreFunction reranker = scoreProvider.reranker();
+        if (scoreProvider.scoreFunction().isReleased() || (reranker != null && reranker.isReleased())) {
+            throw new IllegalStateException("A score function was used after its search ended; "
+                                            + "create new score functions for each search");
+        }
     }
 
     public ImmutableGraphIndex.View getView() {
@@ -286,6 +300,9 @@ public class GraphSearcher implements Closeable {
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
      *                        that we don't search the entire graph trying to satisfy topK.
      * @return a SearchResult containing the topK results and the number of nodes visited during the search.
+     * The search owns {@code scoreProvider} until it ends ({@link #endSearch}, the next search with another provider,
+     * or {@link #close}); its score functions must not be used after that, and a search or resume started with one
+     * throws {@link IllegalStateException}. A search and its resumes must run on the thread that started it.
      */
     @Experimental
     public SearchResult search(SearchScoreProvider scoreProvider,
@@ -658,6 +675,10 @@ public class GraphSearcher implements Closeable {
     }
 
     SearchResult resume(int topK, int rerankK, float threshold, float rerankFloor) {
+        if (scoreProvider == null) {
+            throw new IllegalStateException("No search to resume: none was started, or it was ended");
+        }
+        checkNotReleased(scoreProvider);
         if (topK == 0) {
             return new SearchResult(new SearchResult.NodeScore[0], 0, 0, 0, 0, Float.POSITIVE_INFINITY);
         }
@@ -754,8 +775,22 @@ public class GraphSearcher implements Closeable {
         return resume(additionalK, rerankK, resumeThreshold, Float.NEGATIVE_INFINITY);
     }
 
+    /**
+     * Ends the current search: its score functions give back the scratch they borrowed, and it can no longer be
+     * resumed. Call it when no more {@link #resume} calls will follow; otherwise the next search or {@link #close}
+     * ends it. Ending it on another thread leaves its scratch to the garbage collector. Calling it again does nothing.
+     */
+    public void endSearch() {
+        SearchScoreProvider ended = scoreProvider;
+        if (ended == null) return;
+        scoreProvider = null;
+        cachingReranker = null;
+        ended.release();
+    }
+
     @Override
     public void close() throws IOException {
+        endSearch();
         view.close();
     }
 
