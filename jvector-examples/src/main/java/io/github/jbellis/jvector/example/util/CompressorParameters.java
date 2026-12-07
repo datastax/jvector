@@ -77,6 +77,24 @@ public abstract class CompressorParameters {
             this.anisotropicThreshold = anisotropicThreshold;
         }
 
+        /** Subspaces, one byte per code each. */
+        public int m() {
+            return m;
+        }
+
+        /** Clusters per subspace. */
+        public int k() {
+            return k;
+        }
+
+        public boolean isCentered() {
+            return isCentered;
+        }
+
+        public float anisotropicThreshold() {
+            return anisotropicThreshold;
+        }
+
         @Override
         public void validateFor(DataSet ds, boolean fused, String ashConstructionMode) {
             if (m < 1 || m > ds.getDimension()) {

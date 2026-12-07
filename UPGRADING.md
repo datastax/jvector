@@ -67,6 +67,10 @@
   created with. Removed with model changes: `addModel`, `useModel`, `currentModel`, `model(int)`, `pageModel`,
   `isPageComplete`, `reencodePage`, `rebuild`, `rebuildQuiesced`, `PageRebuild`, `reencodedMissing`,
   `modelsInUse` and `modelOf`. `buildScoreProvider` no longer takes the vectors.
+- BenchYAML streaming builds use the streaming indexes: `StreamingASHIndex`, `StreamingPQIndex` and
+  `StreamingExactIndex`. `coldStartSize` now starts PQ as well as ASH indexes cold, and is optional for both.
+  Removed: `trainWhileStreaming` (a cold index always trains at its count) and `refineAfter` (an index keeps one
+  model for its life).
 - `ramBytesUsed()` now counts caches created after loading, so its value can grow while an index is open;
   see [Retained memory accounting](docs/retained-memory-accounting.md).
 - Saved (immutable) PQ vectors no longer build a scoring table per similarity function for graph-construction
