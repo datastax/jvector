@@ -182,7 +182,7 @@ public class TestStreamingASHIndex extends RandomizedTest {
         assertEquals(data.size(), index.graph().size(0));
         var model = index.model();
         var codes = index.codes();
-        assertEquals(1, codes.modelsInUse().length);
+        assertSame(model, codes.getCompressor());
         for (int i = 0; i < data.size(); i++) assertEquals(model.encode(data.get(i)), codes.get(i));
         // The mean kept as vectors arrived covers both phases, deleted vectors included.
         var mean = index.mean();

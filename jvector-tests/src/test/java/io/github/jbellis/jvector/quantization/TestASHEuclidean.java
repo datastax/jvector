@@ -267,8 +267,6 @@ public class TestASHEuclidean {
         assertEquals(1f, legacy.unit, 0f);
         assertThrows(IllegalArgumentException.class,
                 () -> legacy.encodeAll(MockVectorValues.fromValues(data)).scoreFunctionFor(data[0], L2));
-        var mutable = new MutableASHVectors(ash);
-        assertThrows(IllegalArgumentException.class, () -> mutable.addModel(legacy));
 
         int size = ash.compressorSize() + Integer.BYTES
                 + data.length * AsymmetricHashing.QuantizedVector.serializedSizeBytes(ash.quantizedDim, ash.bitsPerDimension);

@@ -63,6 +63,10 @@
   `isChangingModel`, `vectorsAtLastTraining` and `reservoir`; `firstModelPauseNanos` is now
   `publishPauseNanos`. `prepareForFlush` no longer trains; set `Options.finishModelAtFlush` for an index that
   should train at flush when it never reached its training count.
+- `MutableASHVectors` (experimental, new in the 4.1 release candidates) holds codes of one model, the one it is
+  created with. Removed with model changes: `addModel`, `useModel`, `currentModel`, `model(int)`, `pageModel`,
+  `isPageComplete`, `reencodePage`, `rebuild`, `rebuildQuiesced`, `PageRebuild`, `reencodedMissing`,
+  `modelsInUse` and `modelOf`. `buildScoreProvider` no longer takes the vectors.
 - `ramBytesUsed()` now counts caches created after loading, so its value can grow while an index is open;
   see [Retained memory accounting](docs/retained-memory-accounting.md).
 - Saved (immutable) PQ vectors no longer build a scoring table per similarity function for graph-construction

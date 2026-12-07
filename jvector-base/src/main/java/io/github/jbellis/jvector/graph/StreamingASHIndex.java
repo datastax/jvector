@@ -96,7 +96,7 @@ public final class StreamingASHIndex extends AbstractTrainedStreamingIndex<Mutab
     private StreamingASHIndex(RandomAccessVectorValues vectors, VectorSimilarityFunction similarity,
                               Function<BuildScoreProvider, GraphIndexBuilder> builders, AsymmetricHashing model,
                               int encodedBits, int bitsPerDimension, Options options) {
-        super(vectors, similarity, builders, model == null ? null : newLive(new MutableASHVectors(model), vectors),
+        super(vectors, similarity, builders, model == null ? null : newLive(new MutableASHVectors(model)),
                 options.trainingCount > 0 ? options.trainingCount : 10L * vectors.dimension(),
                 options.finishModelAtFlush);
         this.encodedBits = encodedBits;
@@ -139,13 +139,13 @@ public final class StreamingASHIndex extends AbstractTrainedStreamingIndex<Mutab
         return new StreamingASHIndex(vectors, similarity, builders, null, encodedBits, bitsPerDimension, options);
     }
 
-    private static Live<MutableASHVectors> newLive(MutableASHVectors codes, RandomAccessVectorValues vectors) {
-        return new Live<>(codes, codes.buildScoreProvider(vectors), codes.bytesPerVector());
+    private static Live<MutableASHVectors> newLive(MutableASHVectors codes) {
+        return new Live<>(codes, codes.buildScoreProvider(), codes.bytesPerVector());
     }
 
     @Override
     protected Live<MutableASHVectors> live(MutableASHVectors codes) {
-        return newLive(codes, source);
+        return newLive(codes);
     }
 
     /**
