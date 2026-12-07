@@ -129,7 +129,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
             }
             case BQ: {
                 BQVectors bqVectors = (BQVectors) BinaryQuantization.compute(vectorValues).encodeAll(vectorValues, ForkJoinPool.commonPool());
-                return BuildScoreProvider.bqBuildScoreProvider(bqVectors);
+                return BuildScoreProvider.bqBuildScoreProvider(similarityFunction, bqVectors);
             }
             default:
                 throw new IllegalArgumentException("Unsupported build compression type: " + type);
@@ -586,7 +586,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         this.simdExecutor = simdExecutor;
         this.parallelExecutor = parallelExecutor;
 
-        this.graph = new OnHeapGraphIndex(maxDegrees, dimension, neighborOverflow, new VamanaDiversityProvider(scoreProvider, alpha), addHierarchy);
+        this.graph = new OnHeapGraphIndex(maxDegrees, dimension, neighborOverflow, new VamanaDiversityProvider(scoreProvider, alpha), addHierarchy,
+                scoreProvider.similarityFunction(), scoreProvider.byteSimilarityFunction());
 
         this.searchers = ExplicitThreadLocal.withInitial(() -> {
             var gs = new GraphSearcher(graph);
@@ -2122,7 +2123,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
 
         var diversityProvider = new VamanaDiversityProvider(buildScoreProvider, alpha);
 
-        try (MutableGraphIndex graph = OnHeapGraphIndex.load(in, newVectors.dimension(), overflowRatio, diversityProvider);) {
+        try (MutableGraphIndex graph = OnHeapGraphIndex.load(in, newVectors.dimension(), overflowRatio, diversityProvider,
+                buildScoreProvider.similarityFunction());) {
 
             GraphIndexBuilder builder = GraphIndexBuilder.builder(buildScoreProvider, newVectors.dimension(), graph)
                     .withBeamWidth(beamWidth)

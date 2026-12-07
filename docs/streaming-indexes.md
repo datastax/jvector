@@ -24,7 +24,9 @@ its encoding and its scoring kernels differ.
    inserts helping, and the index switches to scoring with the codes, reranked with exact scores.
    The graph is never rebuilt.
 3. **The model is fixed for the life of the index.** No vector is ever re-encoded.
-4. **The model is handed to the next index**, which starts with its codes and has no cold phase.
+4. **The model is handed to the next index**, which starts with its codes and has no cold phase. The
+   model carries the index's similarity, and the next index takes it as its own (`withModel` takes
+   no similarity).
 5. **Flush never trains by default.** `prepareForFlush` waits for a training under way but starts
    none, unless the index was created with `finishModelAtFlush`.
 
@@ -39,7 +41,7 @@ Hierarchical and flat graphs are both supported: the index builds with the calle
 | --- | --- | --- | --- |
 | FP | none | none: never switches | nothing |
 | INT8 | none | none: never switches | nothing |
-| PQ | codebooks, trained once on the sample | 64 vectors per cluster (16,384 for 256 clusters) | the codebooks (`model()`) |
+| PQ | codebooks, trained once on the sample | 64 vectors per cluster (16,384 for 256 clusters) | the codebooks and similarity (`model()`) |
 | ASH | projection, ITQ trained once on the sample | 10 × the dimension | the trained model (`model()`) |
 
 Why these counts: each is enough to train the model well, and no more, since the index scores

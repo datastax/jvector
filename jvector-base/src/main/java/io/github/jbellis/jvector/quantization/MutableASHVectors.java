@@ -551,6 +551,11 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
             }
 
             @Override
+            public VectorSimilarityFunction similarityFunction() {
+                return MutableASHVectors.this.similarityFunction();
+            }
+
+            @Override
             public VectorFloat<?> approximateCentroid() {
                 return model.ash.landmarks[0].copy();
             }

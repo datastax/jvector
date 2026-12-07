@@ -20,6 +20,8 @@ import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
+import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
+import io.github.jbellis.jvector.graph.disk.feature.IndexSimilarity;
 import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
@@ -28,11 +30,14 @@ import io.github.jbellis.jvector.graph.disk.feature.SeparatedByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedFeature;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedNVQ;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedVectors;
+import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 import org.agrona.collections.Int2IntHashMap;
 
 import java.io.IOException;
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -86,9 +91,9 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
         this.dimension = dimension;
 
         this.featureMap = graphIndexFormat.orderFeatures(features);
-        // Page alignment places records but adds no bytes to them, so it is not an inline feature.
+        // Header-only features, such as page alignment, add no bytes to records, so they are not inline features.
         this.inlineFeatures = this.featureMap.values().stream()
-                .filter(f -> !(f instanceof SeparatedFeature) && f.id() != FeatureId.PAGE_ALIGNMENT)
+                .filter(f -> !(f instanceof SeparatedFeature) && !f.id().isHeaderOnly())
                 .collect(Collectors.toList());
 
         long fusedFeaturesCount = this.inlineFeatures.stream().filter(Feature::isFused).count();
@@ -130,7 +135,11 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
      * @return the feature set
      */
     public Set<FeatureId> getFeatureSet() {
-        return featureMap.keySet();
+        // The similarity is written among the header's features but is a property of the index, not a feature.
+        if (!featureMap.containsKey(FeatureId.SIMILARITY)) return featureMap.keySet();
+        var features = EnumSet.copyOf(featureMap.keySet());
+        features.remove(FeatureId.SIMILARITY);
+        return features;
     }
 
     WriteContext createContext(long startOffset) {
@@ -217,6 +226,7 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
         OrdinalMapper ordinalMapper;
         int version;
         int pageAlignment;
+        IndexSimilarity similarity;
 
         /**
          * Constructs a Builder.
@@ -268,6 +278,31 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
         }
 
         /**
+         * Sets the similarity a version 7 index records, for a graph that does not know its own (one built with a
+         * caller's own {@link io.github.jbellis.jvector.graph.similarity.BuildScoreProvider} that does not say, or
+         * read from a file that does not record it). A graph that knows its similarity records that one, and this
+         * must agree with it. Earlier versions record no similarity.
+         *
+         * @param similarity the similarity of an index over float vectors
+         * @return this builder
+         */
+        public Builder<K, T> withSimilarity(VectorSimilarityFunction similarity) {
+            this.similarity = new IndexSimilarity(similarity);
+            return this;
+        }
+
+        /**
+         * As {@link #withSimilarity(VectorSimilarityFunction)}, for an index over int8 vectors.
+         *
+         * @param similarity the similarity of an index over int8 vectors
+         * @return this builder
+         */
+        public Builder<K, T> withSimilarity(ByteVectorSimilarityFunction similarity) {
+            this.similarity = new IndexSimilarity(similarity);
+            return this;
+        }
+
+        /**
          * Returns where in the file the index starts; page alignment counts pages from the start of the file.
          * @return the start offset, 0 for writers that always start at the beginning of their output
          */
@@ -276,13 +311,17 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
         }
 
         /**
-         * Adds a feature. Page alignment is set with {@link #withPageAlignment} instead.
+         * Adds a feature. Page alignment is set with {@link #withPageAlignment} instead, and the similarity is taken
+         * from the graph or set with {@link #withSimilarity}.
          * @param feature the feature
          * @return this builder
          */
         public Builder<K, T> with(Feature feature) {
             if (feature.id() == FeatureId.PAGE_ALIGNMENT) {
                 throw new IllegalArgumentException("Use withPageAlignment instead of adding PAGE_ALIGNMENT directly");
+            }
+            if (feature.id() == FeatureId.SIMILARITY) {
+                throw new IllegalArgumentException("The similarity is taken from the graph or set with withSimilarity");
             }
             features.put(feature.id(), feature);
             return this;
@@ -334,6 +373,10 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
                 ordinalMapper = new OrdinalMapper.MapMapper(sequentialRenumbering(graphIndex));
             }
             // Recomputed on every build, so a builder can be built again.
+            features.remove(FeatureId.SIMILARITY);
+            if (format.supportsFeature(FeatureId.SIMILARITY)) {
+                features.put(FeatureId.SIMILARITY, recordedSimilarity());
+            }
             features.remove(FeatureId.PAGE_ALIGNMENT);
             String note = null;
             if (pageAlignment > 0) {
@@ -361,6 +404,39 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
             K writer = reallyBuild(dimension);
             writer.alignmentNote = note;
             return writer;
+        }
+
+        /**
+         * The similarity the index records: the graph's own, or the one set with {@link #withSimilarity}, which must
+         * agree with it and with the kind of vectors the index stores.
+         */
+        private IndexSimilarity recordedSimilarity() {
+            var graphSimilarity = graphIndex.similarityFunction() != null
+                    ? new IndexSimilarity(graphIndex.similarityFunction())
+                    : graphIndex.byteSimilarityFunction() != null
+                            ? new IndexSimilarity(graphIndex.byteSimilarityFunction()) : null;
+            if (graphSimilarity != null && similarity != null && !graphSimilarity.equals(similarity)) {
+                throw new IllegalArgumentException("The graph was built for similarity " + graphSimilarity
+                        + ", not " + similarity);
+            }
+            var recorded = graphSimilarity != null ? graphSimilarity : similarity;
+            if (recorded == null) {
+                throw new IllegalArgumentException("A version " + version + " index records its similarity, and this"
+                        + " graph does not know its own: set it with withSimilarity");
+            }
+            boolean byteVectors = features.containsKey(FeatureId.INLINE_BYTE_VECTORS)
+                    || features.containsKey(FeatureId.SEPARATED_BYTE_VECTORS);
+            if (byteVectors != (recorded.byteSimilarityFunction() != null)) {
+                throw new IllegalArgumentException("An index over " + (byteVectors ? "int8" : "float")
+                        + " vectors cannot record similarity " + recorded);
+            }
+            // The index's similarity governs everything in it; a model that records its own must agree.
+            var fusedASH = (FusedASH) features.get(FeatureId.FUSED_ASH);
+            if (fusedASH != null && fusedASH.getASH().similarityFunction() != recorded.similarityFunction()) {
+                throw new IllegalArgumentException("The index's similarity is " + recorded + ", but its fused ASH"
+                        + " model was trained for " + fusedASH.getASH().similarityFunction());
+            }
+            return recorded;
         }
 
         /**

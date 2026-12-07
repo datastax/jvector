@@ -10,10 +10,22 @@
   at the end of each serialized PQ model, and of the inline-vector and separated-vector feature headers.
   The inline int8 header stores it too, as the largest length of the stored byte vectors; nothing reads it
   yet, and int8 adaptive stopping, when added, must map it through int8 scores rather than the float rule.
-  Otherwise a version 7 file has the version 6 layout. ASH models (`AsymmetricHashing`, `ASHVectors`) also
+  Every version 7 index also records its similarity in its header (`FeatureId.SIMILARITY`, a float or
+  int8 similarity; node records hold nothing), which the index exposes as `similarityFunction()` (or
+  `byteSimilarityFunction()`), not among its features. Otherwise a version 7 file has the version 6 layout. ASH models (`AsymmetricHashing`, `ASHVectors`) also
   require version 7 or later when they are written or loaded. A model stores its similarity and, for
   `EUCLIDEAN`, a scale unit (8 bytes in all); ASH models written before these fields existed cannot be
   loaded.
+- The similarity is a property of the index. A graph knows the one it was built with (from its build score
+  provider; `bqBuildScoreProvider(similarity, codes)` says it for BQ). A version 7 writer records it, or the
+  one given with `withSimilarity` for a graph that does not know its own (a caller's own
+  `BuildScoreProvider` that does not override `similarityFunction()`), and rejects a version 7 index without
+  one, a different one, or a fused ASH model trained for another. Loading reads it; a version 7 file without
+  it is rejected. An index written before version 7 records none: open it with
+  `OnDiskGraphIndex.load(readers, similarity)` to give it one, or with `load(readers)` to keep choosing it per
+  call as before. Rerankers, approximate score functions and `GraphSearcher.search` reject a similarity
+  other than the index's, and have overloads without one that use it. The compactor checks that sources
+  which record a similarity record its own, and a version 7 output records it.
 - Dot-product searches over indexes and PQ models written before version 7 stop by the standard rule,
   since their largest vector length is unknown; rewriting them at version 7 does not change that for codes
   encoded before, so a PQ model loaded from an older format keeps it unknown.
@@ -57,7 +69,9 @@
 ## Behavior changes
 - `StreamingASHIndex` (experimental, new in the 4.1 release candidates) now trains its model once, at
   `Options.trainingCount` vectors (10 times the dimension by default), and keeps it for the life of the
-  index; to use a newer model, start the next index with `withModel`. Removed with in-index retraining:
+  index; to use a newer model, start the next index with `withModel`, which takes the model's similarity as
+  the index's own. `StreamingPQIndex.model()` returns a `StreamingPQIndex.Model` of the codebooks and the
+  similarity, and `withModel` takes one in place of the codebooks and a similarity. Removed with in-index retraining:
   `Options.coldStartSize`, `reservoirSize`, `train`, `trainAfter`, `retrainGrowth`, `reencodePerInsert` and
   `insertsWhileTraining`, and the methods `retrain`, `trainNextModel`, `finishModelChange`,
   `isChangingModel`, `vectorsAtLastTraining` and `reservoir`; `firstModelPauseNanos` is now

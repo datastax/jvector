@@ -245,8 +245,8 @@ final class StreamingBuild implements IndexBuildStrategy {
             options.finishModelAtFlush = true;
             StreamingPQIndex index = coldStartSize > 0
                     ? StreamingPQIndex.coldStart(vectors, similarity, pq.m(), pq.k(), builders, options)
-                    : StreamingPQIndex.withModel(vectors, (ProductQuantization) model.get(), similarity, builders,
-                            options);
+                    : StreamingPQIndex.withModel(vectors,
+                            new StreamingPQIndex.Model((ProductQuantization) model.get(), similarity), builders, options);
             return new PQIndex(index, coldStartSize);
         }
         if (params != CompressorParameters.NONE) {

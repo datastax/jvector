@@ -262,7 +262,8 @@ public class TestRetainedMemoryAccounting {
                         int count = Math.max(1, input.length >>> level);
                         layers.add(new CommonHeader.LayerInfo(count, Math.min(8, count - 1)));
                     }
-                    var graph = new TestUtil.RandomlyConnectedGraphIndex(layers, new Random(7381));
+                    var graph = new TestUtil.RandomlyConnectedGraphIndex(layers, new Random(7381))
+                            .withSimilarity(dot);
                     var path = Files.createTempFile("ash-owned-graph-", ".index");
                     String description = "FusedASH bits=" + bits + " levels=" + levels + " aligned=" + aligned;
                     try {

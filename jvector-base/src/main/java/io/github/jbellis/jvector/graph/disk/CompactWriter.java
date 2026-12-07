@@ -32,8 +32,10 @@ import io.github.jbellis.jvector.disk.ByteBufferIndexWriter;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedFeature;
+import io.github.jbellis.jvector.graph.disk.feature.IndexSimilarity;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedVectors;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -88,6 +90,7 @@ final class CompactWriter implements AutoCloseable {
      *                that supports multi-layer graphs (4 and above).
      * @param separatedVectors whether the vectors are written in one block after the graph
      *                ({@link FeatureId#SEPARATED_VECTORS}) instead of in each node record.
+     * @param similarity the similarity the output records, at versions that record one.
      */
     CompactWriter(Path outputPath,
                   int version,
@@ -99,7 +102,8 @@ final class CompactWriter implements AutoCloseable {
                   int dimension,
                   List<Integer> layerDegrees,
                   FusedFeature fusedFeature,
-                  boolean separatedVectors)
+                  boolean separatedVectors,
+                  VectorSimilarityFunction similarity)
             throws IOException {
         this.fusedFeature = fusedFeature;
         this.fusedPQEnabled = fusedFeature != null;
@@ -145,6 +149,9 @@ final class CompactWriter implements AutoCloseable {
         }
         if (fusedFeature != null) {
             featureMap.put(fusedFeature.id(), fusedFeature);
+        }
+        if (format.supportsFeature(FeatureId.SIMILARITY)) {
+            featureMap.put(FeatureId.SIMILARITY, new IndexSimilarity(similarity));
         }
 
         int rsize = Integer.BYTES + (separatedVectors ? 0 : inlineVectorFeature.featureSize()) + Integer.BYTES + baseDegree * Integer.BYTES;

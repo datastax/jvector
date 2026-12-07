@@ -908,7 +908,8 @@ public class TestOnDiskGraphIndex extends RandomizedTest {
         int n = 20, dim = 8;
         var vectors = randomByteVectors(n, dim);
         var rabvv   = new ListRandomAccessByteVectorValues(vectors, dim);
-        var graph   = new TestUtil.RandomlyConnectedGraphIndex(n, 4, getRandom());
+        var graph   = new TestUtil.RandomlyConnectedGraphIndex(n, 4, getRandom())
+                .withByteSimilarity(ByteVectorSimilarityFunction.EUCLIDEAN);
 
         var outputPath = testDirectory.resolve("byte_vectors_float_reranker");
         try (var writer = new OnDiskGraphIndexWriter.Builder(graph, outputPath)

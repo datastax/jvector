@@ -219,6 +219,7 @@ public class GraphSearcher implements Closeable {
      * is the unique owner of the vectors instance passed in here.
      */
     public static SearchResult search(VectorFloat<?> queryVector, int topK, RandomAccessVectorValues vectors, VectorSimilarityFunction similarityFunction, ImmutableGraphIndex graph, Bits acceptOrds) {
+        checkSimilarity(graph, similarityFunction);
         try (var searcher = new GraphSearcher(graph)) {
             var ssp = DefaultSearchScoreProvider.exact(queryVector, similarityFunction, vectors);
             return searcher.search(ssp, topK, acceptOrds);
@@ -232,12 +233,49 @@ public class GraphSearcher implements Closeable {
      * is the unique owner of the vectors instance passed in here.
      */
     public static SearchResult search(VectorFloat<?> queryVector, int topK, int rerankK, RandomAccessVectorValues vectors, VectorSimilarityFunction similarityFunction, ImmutableGraphIndex graph, Bits acceptOrds) {
+        checkSimilarity(graph, similarityFunction);
         try (var searcher = new GraphSearcher(graph)) {
             var ssp = DefaultSearchScoreProvider.exact(queryVector, similarityFunction, vectors);
             // NEGATIVE_INFINITY, not 0.0f: DOT_PRODUCT scores of non-unit vectors can be negative
             return searcher.search(ssp, topK, rerankK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, acceptOrds);
         } catch (Exception e) {
             throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * As {@link #search(VectorFloat, int, RandomAccessVectorValues, VectorSimilarityFunction, ImmutableGraphIndex,
+     * Bits)}, scoring by the index's own similarity.
+     *
+     * @throws IllegalStateException when the index's similarity is unknown
+     */
+    public static SearchResult search(VectorFloat<?> queryVector, int topK, RandomAccessVectorValues vectors, ImmutableGraphIndex graph, Bits acceptOrds) {
+        return search(queryVector, topK, vectors, knownSimilarity(graph), graph, acceptOrds);
+    }
+
+    /**
+     * As {@link #search(VectorFloat, int, int, RandomAccessVectorValues, VectorSimilarityFunction,
+     * ImmutableGraphIndex, Bits)}, scoring by the index's own similarity.
+     *
+     * @throws IllegalStateException when the index's similarity is unknown
+     */
+    public static SearchResult search(VectorFloat<?> queryVector, int topK, int rerankK, RandomAccessVectorValues vectors, ImmutableGraphIndex graph, Bits acceptOrds) {
+        return search(queryVector, topK, rerankK, vectors, knownSimilarity(graph), graph, acceptOrds);
+    }
+
+    private static VectorSimilarityFunction knownSimilarity(ImmutableGraphIndex graph) {
+        if (graph.similarityFunction() == null) {
+            throw new IllegalStateException("The index's similarity is unknown: an index written before version 7"
+                    + " takes it when it is opened");
+        }
+        return graph.similarityFunction();
+    }
+
+    /** The index's similarity governs every score of it; an index that does not know it is scored by the one given. */
+    private static void checkSimilarity(ImmutableGraphIndex graph, VectorSimilarityFunction similarityFunction) {
+        var own = graph.similarityFunction();
+        if (own != null && own != similarityFunction) {
+            throw new IllegalArgumentException("The index's similarity is " + own + "; requested " + similarityFunction);
         }
     }
 

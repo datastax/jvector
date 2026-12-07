@@ -163,12 +163,15 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
      * returns the chosen provider's own score functions, so per-node scoring is unchanged by the switch.
      */
     private static final class Scores<C> implements BuildScoreProvider {
+        /** The index's similarity, which exact scores and the codes' scores both estimate. */
+        final VectorSimilarityFunction similarity;
         /** Exact scores from the caller's vectors; null for an index created with its model. */
         final BuildScoreProvider exact;
         /** Null until the codes are published; written once. */
         volatile Live<C> live;
 
-        Scores(BuildScoreProvider exact, Live<C> live) {
+        Scores(VectorSimilarityFunction similarity, BuildScoreProvider exact, Live<C> live) {
+            this.similarity = similarity;
             this.exact = exact;
             this.live = live;
         }
@@ -181,6 +184,11 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         @Override
         public boolean isExact() {
             return live == null;
+        }
+
+        @Override
+        public VectorSimilarityFunction similarityFunction() {
+            return similarity;
         }
 
         @Override
@@ -234,8 +242,8 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
                                             Function<BuildScoreProvider, GraphIndexBuilder> builders, Live<C> model,
                                             long trainingCount, boolean finishModelAtFlush) {
         this(vectors, similarity, Objects.requireNonNull(builders, "builders"),
-                model != null ? new Scores<>(null, model)
-                        : new Scores<>(BuildScoreProvider.randomAccessScoreProvider(
+                model != null ? new Scores<>(similarity, null, model)
+                        : new Scores<>(similarity, BuildScoreProvider.randomAccessScoreProvider(
                                 Objects.requireNonNull(vectors, "vectors"),
                                 Objects.requireNonNull(similarity, "similarity")), null),
                 trainingCount, finishModelAtFlush);

@@ -24,7 +24,8 @@ import java.util.Set;
 /**
  * Version 7 adds ASH feature payloads while retaining the V6 graph record layout.
  * Feature headers describe the quantizer and the fused source representation.
- * It also adds int8 vectors, one byte per dimension, inline in each node record or separated.
+ * It also adds int8 vectors, one byte per dimension, inline in each node record or separated, and records the index's
+ * similarity in the header.
  */
 final class GraphIndexFormatV7 extends GraphIndexFormatV6 {
     GraphIndexFormatV7() {
@@ -38,6 +39,7 @@ final class GraphIndexFormatV7 extends GraphIndexFormatV6 {
         features.add(FeatureId.PAGE_ALIGNMENT);
         features.add(FeatureId.INLINE_BYTE_VECTORS);
         features.add(FeatureId.SEPARATED_BYTE_VECTORS);
+        features.add(FeatureId.SIMILARITY);
         return features;
     }
 }

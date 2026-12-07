@@ -312,7 +312,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             List<FixedBitSet> liveNodes,
             VectorSimilarityFunction similarityFunction,
             ForkJoinPool executor) {
-        checkBeforeCompact(sources, sourceCompressed, liveNodes);
+        checkBeforeCompact(sources, sourceCompressed, liveNodes, similarityFunction);
 
         if (executor != null) {
             this.executor = executor;
@@ -457,11 +457,12 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     private void checkBeforeCompact(
             List<OnDiskGraphIndex> sources,
             List<CompressedVectors> sourceCompressed,
-            List<FixedBitSet> liveNodes) {
+            List<FixedBitSet> liveNodes,
+            VectorSimilarityFunction similarityFunction) {
         validateInputSizes(sources, liveNodes);
         validateLiveNodesBounds(sources, liveNodes);
         validateGraphConfiguration(sources);
-        validateFeatures(sources);
+        validateFeatures(sources, similarityFunction);
         validateCompressed(sources, sourceCompressed);
     }
 
@@ -559,7 +560,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     /**
      * Validates that all sources have compatible features for compaction.
      */
-    private void validateFeatures(List<OnDiskGraphIndex> sources) {
+    private void validateFeatures(List<OnDiskGraphIndex> sources, VectorSimilarityFunction similarityFunction) {
         Set<FeatureId> refKeys = sources.get(0).getFeatures().keySet();
         boolean sameFeatures = sources.stream()
                 .skip(1)
@@ -568,6 +569,13 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
         if (!sameFeatures) {
             throw new IllegalArgumentException("Each source must have the same features");
+        }
+        // A source that records its similarity must record the compaction's.
+        for (var source : sources) {
+            if (source.similarityFunction() != null && source.similarityFunction() != similarityFunction) {
+                throw new IllegalArgumentException("A source records similarity " + source.similarityFunction()
+                        + ", not the compaction's " + similarityFunction);
+            }
         }
         if (refKeys.contains(FeatureId.INLINE_BYTE_VECTORS) || refKeys.contains(FeatureId.SEPARATED_BYTE_VECTORS)) {
             // The merge scores and selects neighbors with float similarities; int8 graphs are built with
@@ -962,7 +970,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 numTotalNodes, maxOrdinal, dimension, maxDegrees.get(0));
         // The output stores the vectors as the sources do; inline when they have both, as the view reads them.
         boolean separatedVectors = !sources.get(0).getFeatures().containsKey(FeatureId.INLINE_VECTORS);
-        try (CompactWriter writer = new CompactWriter(outputPath, version, maxOrdinal, numTotalNodes, 0, layerInfo, entryNode, dimension, maxDegrees, outputFusedFeature, separatedVectors)) {
+        try (CompactWriter writer = new CompactWriter(outputPath, version, maxOrdinal, numTotalNodes, 0, layerInfo, entryNode, dimension, maxDegrees, outputFusedFeature, separatedVectors, similarityFunction)) {
             // Header has to be written first so the writer's position is past the header
             // before any strategy that mmaps past the projected end of the output runs.
             writer.writeHeader();

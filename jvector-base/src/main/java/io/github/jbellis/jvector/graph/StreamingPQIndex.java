@@ -80,6 +80,34 @@ public final class StreamingPQIndex extends AbstractTrainedStreamingIndex<Mutabl
         public boolean finishModelAtFlush = false;
     }
 
+    /**
+     * The model an index hands to the next index over the same data: its codebooks and the similarity they were
+     * trained and scored for, which the next index takes as its own.
+     */
+    public static final class Model {
+        private final ProductQuantization codebooks;
+        private final VectorSimilarityFunction similarity;
+
+        /**
+         * @param codebooks  the codebooks
+         * @param similarity the similarity the codebooks were trained for, which an index made with them takes
+         */
+        public Model(ProductQuantization codebooks, VectorSimilarityFunction similarity) {
+            this.codebooks = Objects.requireNonNull(codebooks, "codebooks");
+            this.similarity = Objects.requireNonNull(similarity, "similarity");
+        }
+
+        /** The codebooks. */
+        public ProductQuantization codebooks() {
+            return codebooks;
+        }
+
+        /** The similarity of an index made with this model. */
+        public VectorSimilarityFunction similarityFunction() {
+            return similarity;
+        }
+    }
+
     private final int subspaces;
     private final int clusterCount;
     private final Options options;
@@ -97,23 +125,23 @@ public final class StreamingPQIndex extends AbstractTrainedStreamingIndex<Mutabl
     }
 
     /**
-     * An index that encodes vectors with {@code model} from the start.
+     * An index that encodes vectors with {@code model}'s codebooks from the start, taking the model's similarity as
+     * its own.
      *
-     * @param vectors    the caller's vectors, read by ordinal; see the class comment
-     * @param similarity the index's similarity, which every scorer of the codes uses
-     * @param builders   creates the graph builder from the index's score provider, with the caller's graph settings
-     *                   (degree, beam width, hierarchy, executors)
+     * @param vectors  the caller's vectors, read by ordinal; see the class comment
+     * @param builders creates the graph builder from the index's score provider, with the caller's graph settings
+     *                 (degree, beam width, hierarchy, executors)
      */
-    public static StreamingPQIndex withModel(RandomAccessVectorValues vectors, ProductQuantization model,
-                                             VectorSimilarityFunction similarity,
+    public static StreamingPQIndex withModel(RandomAccessVectorValues vectors, Model model,
                                              Function<BuildScoreProvider, GraphIndexBuilder> builders,
                                              Options options) {
         Objects.requireNonNull(model, "model");
         Objects.requireNonNull(options, "options");
-        if (model.getOriginalDimension() != vectors.dimension())
+        var codebooks = model.codebooks;
+        if (codebooks.getOriginalDimension() != vectors.dimension())
             throw new IllegalArgumentException("Model dimension does not match the vectors");
-        return new StreamingPQIndex(vectors, similarity, builders, model, model.getSubspaceCount(),
-                model.getClusterCount(), options);
+        return new StreamingPQIndex(vectors, model.similarity, builders, codebooks, codebooks.getSubspaceCount(),
+                codebooks.getClusterCount(), options);
     }
 
     /**
@@ -170,10 +198,10 @@ public final class StreamingPQIndex extends AbstractTrainedStreamingIndex<Mutabl
     // ---------------------------------------------------------------------------------------------
     // Accessors
 
-    /** The codebooks, or null while the index scores exactly; hand them to the next index over the same data. */
-    public ProductQuantization model() {
+    /** The model to hand to the next index over the same data, or null while the index scores exactly. */
+    public Model model() {
         var codes = liveCodes();
-        return codes == null ? null : codes.getCompressor();
+        return codes == null ? null : new Model(codes.getCompressor(), similarity);
     }
 
     /** The index's codes, or null while it scores exactly. */

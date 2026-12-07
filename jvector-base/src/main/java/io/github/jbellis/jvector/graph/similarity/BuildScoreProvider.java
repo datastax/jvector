@@ -35,6 +35,7 @@ import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import java.nio.ByteOrder;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
@@ -58,6 +59,19 @@ public interface BuildScoreProvider {
      * objects in some hot construction loops.
      */
     boolean isExact();
+
+    /**
+     * The similarity these scores estimate, which a graph built with this provider records as its own; null when the
+     * provider does not say, or scores int8 vectors (see {@link #byteSimilarityFunction}).
+     */
+    default VectorSimilarityFunction similarityFunction() {
+        return null;
+    }
+
+    /** The similarity of int8 vectors these scores compute, or null when the provider scores float vectors. */
+    default ByteVectorSimilarityFunction byteSimilarityFunction() {
+        return null;
+    }
 
     /**
      * @return the approximate centroid of the known nodes.  We use the closest node
@@ -155,6 +169,11 @@ public interface BuildScoreProvider {
         Supplier<RandomAccessVectorValues> vectorsCopy = ravv.threadLocalSupplier();
 
         return new BuildScoreProvider() {
+            @Override
+            public VectorSimilarityFunction similarityFunction() {
+                return similarityFunction;
+            }
+
             /// Exact scores against `node1`.
             ///
             /// For a value-shared source the anchor is read on the first comparison and kept as
@@ -236,6 +255,11 @@ public interface BuildScoreProvider {
 
         return new BuildScoreProvider() {
             @Override
+            public VectorSimilarityFunction similarityFunction() {
+                return vsf;
+            }
+
+            @Override
             public boolean isExact() {
                 return false;
             }
@@ -294,6 +318,11 @@ public interface BuildScoreProvider {
         var vectorsCopy = ravv.threadLocalSupplier();
 
         return new BuildScoreProvider() {
+            @Override
+            public ByteVectorSimilarityFunction byteSimilarityFunction() {
+                return bvsf;
+            }
+
             /// Exact scores against `node1`.
             ///
             /// For a value-shared source the anchor is read on the first comparison and kept as
@@ -373,7 +402,24 @@ public interface BuildScoreProvider {
     }
 
     static BuildScoreProvider bqBuildScoreProvider(BQVectors bqv) {
+        return bqBuildScoreProvider(bqv, null);
+    }
+
+    /**
+     * As {@link #bqBuildScoreProvider(BQVectors)}, for a graph searched with {@code similarity}, which the binary
+     * codes approximate and the graph records as its own.
+     */
+    static BuildScoreProvider bqBuildScoreProvider(VectorSimilarityFunction similarity, BQVectors bqv) {
+        return bqBuildScoreProvider(bqv, Objects.requireNonNull(similarity, "similarity"));
+    }
+
+    private static BuildScoreProvider bqBuildScoreProvider(BQVectors bqv, VectorSimilarityFunction similarity) {
         return new BuildScoreProvider() {
+            @Override
+            public VectorSimilarityFunction similarityFunction() {
+                return similarity;
+            }
+
             @Override
             public boolean isExact() {
                 return false;
@@ -443,6 +489,11 @@ public interface BuildScoreProvider {
 
         return new BuildScoreProvider() {
             @Override
+            public VectorSimilarityFunction similarityFunction() {
+                return vsf;
+            }
+
+            @Override
             public boolean isExact() {
                 return false;
             }
@@ -488,6 +539,11 @@ public interface BuildScoreProvider {
         ByteOrder order = ravv.storedByteOrder();
 
         return new BuildScoreProvider() {
+            @Override
+            public VectorSimilarityFunction similarityFunction() {
+                return similarityFunction;
+            }
+
             /// Exact scores against `node1`.
             ///
             /// For a value-shared source the anchor is read on the first comparison and kept as

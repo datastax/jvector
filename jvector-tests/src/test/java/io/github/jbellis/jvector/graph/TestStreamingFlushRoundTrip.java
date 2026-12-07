@@ -101,7 +101,7 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
                     roundTrip("PQ " + where, pq.graph(), version, Layout.INLINE, vectors, null, null, null, queries, truth);
                     if (version >= 6) {
                         roundTrip("PQ " + where, pq.graph(), version, Layout.FUSED_PQ, vectors,
-                                new FusedPQ(pq.graph().maxDegree(), pq.model()),
+                                new FusedPQ(pq.graph().maxDegree(), pq.model().codebooks()),
                                 n -> new FusedPQ.State(pq.graph().getView(), pq.codes(), n), pq, queries, truth);
                     }
                     roundTrip("ASH " + where, ash.graph(), version, Layout.NVQ, vectors, null, null, null, queries, truth);
@@ -116,7 +116,7 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
                 var pqCodes = pq.codes();
                 var ashCodes = ash.codes();
                 for (int n = 0; n < SIZE; n += 97) {
-                    assertTrue(pqCodes.get(n).equalTo(pq.model().encode(data.get(n))));
+                    assertTrue(pqCodes.get(n).equalTo(pq.model().codebooks().encode(data.get(n))));
                     assertEquals(ash.model().encode(data.get(n)), ashCodes.get(n));
                 }
             }

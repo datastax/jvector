@@ -143,8 +143,8 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
         @Override
         public AbstractTrainedStreamingIndex<?> warm(RandomAccessVectorValues vectors,
                                                      AbstractTrainedStreamingIndex<?> trained, boolean hierarchy) {
-            return StreamingPQIndex.withModel(vectors, ((StreamingPQIndex) trained).model(), trained.similarityFunction(),
-                    builders(hierarchy), new StreamingPQIndex.Options());
+            return StreamingPQIndex.withModel(vectors, ((StreamingPQIndex) trained).model(), builders(hierarchy),
+                    new StreamingPQIndex.Options());
         }
 
         @Override
@@ -156,7 +156,7 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
         @Override
         public double batchRecall(AbstractTrainedStreamingIndex<?> index, List<VectorFloat<?>> data,
                                   List<VectorFloat<?>> queries, VectorSimilarityFunction vsf) {
-            ProductQuantization pq = ((StreamingPQIndex) index).model();
+            ProductQuantization pq = ((StreamingPQIndex) index).model().codebooks();
             PQVectors codes = (PQVectors) pq.encodeAll(new ListRandomAccessVectorValues(data, DIM));
             return batch(BuildScoreProvider.pqBuildScoreProvider(vsf, codes), q -> codes.precomputedScoreFunctionFor(q, vsf),
                     data, queries, vsf);

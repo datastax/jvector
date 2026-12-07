@@ -167,7 +167,7 @@ class StreamingInPlaceTest {
         BuildScoreProvider scores;
         Function<VectorFloat<?>, ScoreFunction.ApproximateScoreFunction> query;
         if (index instanceof StreamingPQIndex) {
-            var codes = (PQVectors) ((StreamingPQIndex) index).model().encodeAll(heap);
+            var codes = (PQVectors) ((StreamingPQIndex) index).model().codebooks().encodeAll(heap);
             scores = BuildScoreProvider.pqBuildScoreProvider(vsf, codes);
             query = q -> codes.precomputedScoreFunctionFor(q, vsf);
         } else {
