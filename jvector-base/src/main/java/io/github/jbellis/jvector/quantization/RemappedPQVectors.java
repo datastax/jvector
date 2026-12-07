@@ -17,16 +17,15 @@
 package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.disk.IndexWriter;
+import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
-import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
-import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
-import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.concurrent.ForkJoinPool;
 
 /**
  * A lazy remapped view over an existing {@link PQVectors} instance.
@@ -36,9 +35,10 @@ import java.util.Objects;
  * <p>
  * Holes in the new ordinal space (positions where {@link OrdinalMapper#newToOld}
  * returns {@link OrdinalMapper#OMITTED}) are treated as zero-filled vectors,
- * consistent with how {@link PQVectors#encodeAndBuild} handles missing vectors.
+ * consistent with how {@link PQVectors#encodeAndBuild(ProductQuantization, int, RandomAccessVectorValues, ForkJoinPool)}
+ * handles missing vectors.
  */
-public class RemappedPQVectors extends PQVectors {
+public final class RemappedPQVectors extends PQVectors {
     private static final VectorTypeSupport vectorTypeSupport = VectorizationProvider.getInstance().getVectorTypeSupport();
 
     private final PQVectors source;
@@ -67,16 +67,36 @@ public class RemappedPQVectors extends PQVectors {
 
     @Override
     protected int validChunkCount() {
-        throw new UnsupportedOperationException("RemappedPQVectors is a lazy view and does not manage chunks directly");
+        return source.validChunkCount();
+    }
+
+    @Override
+    ByteSequence<?> getChunk(int ordinal) {
+        checkInputOrdinalInRange(ordinal);
+        int oldOrdinal = mapper.newToOld(ordinal);
+        if (oldOrdinal == OrdinalMapper.OMITTED)
+            return zeroCode;
+        checkMappedOrdinalInRange(ordinal, oldOrdinal);
+        return source.getChunk(oldOrdinal);
+    }
+
+    @Override
+    int getOffsetInChunk(int ordinal) {
+        checkInputOrdinalInRange(ordinal);
+        int oldOrdinal = mapper.newToOld(ordinal);
+        if (oldOrdinal == OrdinalMapper.OMITTED)
+            return 0;
+        checkMappedOrdinalInRange(ordinal, oldOrdinal);
+        return source.getOffsetInChunk(oldOrdinal);
     }
 
     @Override
     public ByteSequence<?> get(int ordinal) {
-        if (ordinal < 0 || ordinal >= count())
-            throw new IndexOutOfBoundsException("Ordinal " + ordinal + " out of bounds for vector count " + count());
+        checkInputOrdinalInRange(ordinal);
         int oldOrdinal = mapper.newToOld(ordinal);
         if (oldOrdinal == OrdinalMapper.OMITTED)
             return zeroCode;
+        checkMappedOrdinalInRange(ordinal, oldOrdinal);
         return source.get(oldOrdinal);
     }
 
@@ -101,63 +121,28 @@ public class RemappedPQVectors extends PQVectors {
             for (int j = 0; j < n; j++) {
                 int oldOrdinal = mapper.newToOld(start + j);
                 boolean omitted = oldOrdinal == OrdinalMapper.OMITTED;
-                ByteSequence<?> src = omitted ? zeroCode : source.getChunk(oldOrdinal);
-                int srcOffset = omitted ? 0 : source.getOffsetInChunk(oldOrdinal);
-                buf.copyFrom(src, srcOffset, j * sc, sc);
+                ByteSequence<?> src = omitted ? zeroCode : source.get(oldOrdinal);
+                buf.copyFrom(src, 0, j * sc, sc);
             }
             vectorTypeSupport.writeByteSequence(out, n == batchSize ? buf : buf.slice(0, n * sc));
         }
     }
 
     @Override
-    public ScoreFunction.ApproximateScoreFunction precomputedScoreFunctionFor(VectorFloat<?> q, VectorSimilarityFunction similarityFunction) {
-        ScoreFunction.ApproximateScoreFunction sourceScoreFunction = source.precomputedScoreFunctionFor(q, similarityFunction);
-        int viewCount = count();
-        return newOrdinal -> {
-            if (newOrdinal < 0 || newOrdinal >= viewCount)
-                throw new IndexOutOfBoundsException("Ordinal " + newOrdinal + " out of bounds for vector count " + viewCount);
-            int oldOrdinal = mapper.newToOld(newOrdinal);
-            if (oldOrdinal == OrdinalMapper.OMITTED)
-                return 0f;
-            return sourceScoreFunction.similarityTo(oldOrdinal);
-        };
-    }
-
-    @Override
-    public ScoreFunction.ApproximateScoreFunction scoreFunctionFor(VectorFloat<?> q, VectorSimilarityFunction similarityFunction) {
-        ScoreFunction.ApproximateScoreFunction sourceScoreFunction = source.scoreFunctionFor(q, similarityFunction);
-        int viewCount = count();
-        return newOrdinal -> {
-            if (newOrdinal < 0 || newOrdinal >= viewCount)
-                throw new IndexOutOfBoundsException("Ordinal " + newOrdinal + " out of bounds for vector count " + viewCount);
-            int oldOrdinal = mapper.newToOld(newOrdinal);
-            if (oldOrdinal == OrdinalMapper.OMITTED)
-                return 0f;
-            return sourceScoreFunction.similarityTo(oldOrdinal);
-        };
-    }
-
-    @Override
-    public ScoreFunction.ApproximateScoreFunction diversityFunctionFor(int node1, VectorSimilarityFunction similarityFunction) {
-        if (node1 < 0 || node1 >= count())
-            throw new IndexOutOfBoundsException("Ordinal " + node1 + " out of bounds for vector count " + count());
-        int oldNode1 = mapper.newToOld(node1);
-        if (oldNode1 == OrdinalMapper.OMITTED)
-            return node2 -> 0f;
-        ScoreFunction.ApproximateScoreFunction sourceDiversityFunction = source.diversityFunctionFor(oldNode1, similarityFunction);
-        int viewCount = count();
-        return node2 -> {
-            if (node2 < 0 || node2 >= viewCount)
-                throw new IndexOutOfBoundsException("Ordinal " + node2 + " out of bounds for vector count " + viewCount);
-            int oldNode2 = mapper.newToOld(node2);
-            if (oldNode2 == OrdinalMapper.OMITTED)
-                return 0f;
-            return sourceDiversityFunction.similarityTo(oldNode2);
-        };
-    }
-
-    @Override
     public long ramBytesUsed() {
         return source.ramBytesUsed();
+    }
+
+
+    private void checkInputOrdinalInRange(int ordinal) {
+        if (ordinal < 0 || ordinal >= count())
+            throw new IndexOutOfBoundsException("Ordinal " + ordinal + " out of bounds for vector count " + count());
+    }
+
+    private void checkMappedOrdinalInRange(int ordinal, int oldOrdinal) {
+        if (oldOrdinal < 0 && oldOrdinal != OrdinalMapper.OMITTED || oldOrdinal > source.count())
+            throw new ArrayIndexOutOfBoundsException(
+                    "Mapped vector " + ordinal + " to " + oldOrdinal +
+                    " which is out of range for source vector count " + source.count());
     }
 }

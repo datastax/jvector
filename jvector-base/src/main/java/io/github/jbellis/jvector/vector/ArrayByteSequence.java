@@ -88,8 +88,17 @@ final public class ArrayByteSequence implements ByteSequence<byte[]>
 
     @Override
     public void copyFrom(ByteSequence<?> src, int srcOffset, int destOffset, int length) {
-        ArrayByteSequence csrc = (ArrayByteSequence) src;
-        System.arraycopy(csrc.data, srcOffset, data, destOffset, length);
+        if (src instanceof ArrayByteSequence) {
+            ArrayByteSequence csrc = (ArrayByteSequence) src;
+            System.arraycopy(csrc.data, srcOffset, data, destOffset, length);
+        }
+        else if (src instanceof ArraySliceByteSequence) {
+            ArraySliceByteSequence csrc = (ArraySliceByteSequence) src;
+            System.arraycopy(csrc.get(), csrc.offset() + srcOffset, data, destOffset, length);
+        }
+        else {
+            throw new UnsupportedOperationException("Unsupported ByteSequence type: " + src.getClass());
+        }
     }
 
     @Override
