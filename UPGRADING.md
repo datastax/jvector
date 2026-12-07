@@ -24,8 +24,10 @@
   it is rejected. An index written before version 7 records none: open it with
   `OnDiskGraphIndex.load(readers, similarity)` to give it one, or with `load(readers)` to keep choosing it per
   call as before. Rerankers, approximate score functions and `GraphSearcher.search` reject a similarity
-  other than the index's, and have overloads without one that use it. The compactor checks that sources
-  which record a similarity record its own, and a version 7 output records it.
+  other than the index's, and have overloads without one that use it; a `GraphSearcher` rejects a score
+  provider or score function that names another, and a search that stops adaptively measures distance by
+  the index's similarity. The compactor checks that sources which record a similarity record its own, and a
+  version 7 output records it.
 - Dot-product searches over indexes and PQ models written before version 7 stop by the standard rule,
   since their largest vector length is unknown; rewriting them at version 7 does not change that for codes
   encoded before, so a PQ model loaded from an older format keeps it unknown.

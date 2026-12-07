@@ -47,6 +47,8 @@ import java.io.IOException;
  */
 public class GraphSearcher implements Closeable {
     private ImmutableGraphIndex.View view;
+    // The searched index's similarity, or null when it is unknown; every score of the index uses it.
+    private final VectorSimilarityFunction similarity;
 
     // Scratch data structures that are used in each {@link #searchInternal} call. These can be expensive
     // to allocate, so they're cleared and reused across calls.
@@ -103,13 +105,19 @@ public class GraphSearcher implements Closeable {
      * Creates a new graph searcher from the given GraphIndex
      */
     public GraphSearcher(ImmutableGraphIndex graph) {
-        this(graph.getView());
+        this(graph.getView(), graph.similarityFunction());
     }
 
     /**
      * Creates a new graph searcher from the given GraphIndex.View
      */
     protected GraphSearcher(ImmutableGraphIndex.View view) {
+        this(view, view instanceof ImmutableGraphIndex.ScoringView
+                ? ((ImmutableGraphIndex.ScoringView) view).similarityFunction() : null);
+    }
+
+    private GraphSearcher(ImmutableGraphIndex.View view, VectorSimilarityFunction similarity) {
+        this.similarity = similarity;
         this.view = view;
         this.candidates = new NodeQueue(new GrowableLongHeap(100), NodeQueue.Order.MAX_HEAP);
         this.evictedResults = new NodesUnsorted(100);
@@ -192,10 +200,11 @@ public class GraphSearcher implements Closeable {
 
     /**
      * Experimental: enable or disable adaptive stopping for top-K searches whose score providers name their similarity
-     * function ({@link SearchScoreProvider#adaptiveSimilarity}) or whose score functions require it. Disabled by
-     * default. A search that stops adaptively expands at least what the standard rule would and at most what a
-     * standard search with twice the beam would. With compressed scores and reranking, raising the overquery has so
-     * far given more recall at the same throughput.
+     * function ({@link SearchScoreProvider#adaptiveSimilarity}) or whose score functions require it; the distance is
+     * the index's similarity when the index knows it. Disabled by default. A
+     * search that stops adaptively expands at least what the standard rule would and at most what a standard search
+     * with twice the beam would. With compressed scores and reranking, raising the overquery has so far given more
+     * recall at the same throughput.
      */
     @Experimental
     public void useAdaptiveTermination(boolean enabled) {
@@ -362,6 +371,7 @@ public class GraphSearcher implements Closeable {
             return new SearchResult(new SearchResult.NodeScore[0], 0, 0, 0, 0, Float.POSITIVE_INFINITY);
         }
 
+        checkScoreProvider(scoreProvider);
         internalSearch(scoreProvider, entry, topK, rerankK, threshold, acceptOrds);
         return reranking(topK, rerankK, rerankFloor);
     }
@@ -751,13 +761,26 @@ public class GraphSearcher implements Closeable {
      */
     private boolean startAdaptiveTermination(SearchScoreProvider scoreProvider, int rerankK) {
         var scoreFunction = scoreProvider.scoreFunction();
-        var similarity = scoreProvider.adaptiveSimilarity();
-        if (similarity == null && scoreFunction.requiresAdaptiveTermination()) {
-            similarity = scoreFunction.similarityFunction();
+        var named = scoreProvider.adaptiveSimilarity();
+        if (named == null && scoreFunction.requiresAdaptiveTermination()) {
+            named = scoreFunction.similarityFunction();
         }
-        if (similarity == null) return false;
-        float bound = similarity == VectorSimilarityFunction.DOT_PRODUCT ? scoreProvider.dotProductBound() : Float.NaN;
-        return adaptiveTermination.reset(rerankK, adaptiveTerminationGamma, similarity, bound);
+        if (named == null) return false;
+        // The distance is the index's similarity when it knows it (which checkScoreProvider made the named one).
+        var metric = similarity != null ? similarity : named;
+        float bound = metric == VectorSimilarityFunction.DOT_PRODUCT ? scoreProvider.dotProductBound() : Float.NaN;
+        return adaptiveTermination.reset(rerankK, adaptiveTerminationGamma, metric, bound);
+    }
+
+    /** A score provider that names a similarity must name the index's, when the index knows it. */
+    private void checkScoreProvider(SearchScoreProvider scoreProvider) {
+        if (similarity == null) return;
+        var named = scoreProvider.adaptiveSimilarity();
+        if (named == null) named = scoreProvider.scoreFunction().similarityFunction();
+        if (named != null && named != similarity) {
+            throw new IllegalArgumentException("The index's similarity is " + similarity + "; the scores are by "
+                    + named);
+        }
     }
 
     /** The rerankK-th best score, or adaptively the lowest score within its cutoff and the cap, whichever is lower. */
