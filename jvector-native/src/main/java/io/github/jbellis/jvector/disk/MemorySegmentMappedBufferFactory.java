@@ -24,7 +24,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Java 22+ {@link SimpleMappedReader.MappedBufferFactory} backed by a shared FFM {@link Arena}.
@@ -64,7 +63,7 @@ class MemorySegmentMappedBufferFactory implements SimpleMappedReader.MappedBuffe
     private static final class ArenaMappedBuffer implements SimpleMappedReader.MappedBuffer {
         private final Arena arena;
         private final ByteBuffer buffer;
-        private final AtomicBoolean closed = new AtomicBoolean(false);
+        private boolean closed;
 
         ArenaMappedBuffer(Arena arena, ByteBuffer buffer) {
             this.arena = arena;
@@ -76,11 +75,18 @@ class MemorySegmentMappedBufferFactory implements SimpleMappedReader.MappedBuffe
             return buffer;
         }
 
+        /**
+         * Closes the arena and unmaps the file. The closed flag is set only after
+         * {@link Arena#close()} succeeds, so if it throws (for example because the
+         * segment is still in use) a later call can retry the release.
+         */
         @Override
-        public void close() {
-            if (closed.compareAndSet(false, true)) {
-                arena.close();
+        public synchronized void close() {
+            if (closed) {
+                return;
             }
+            arena.close();
+            closed = true;
         }
     }
 }
