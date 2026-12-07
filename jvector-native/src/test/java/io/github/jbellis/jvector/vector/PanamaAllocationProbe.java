@@ -85,6 +85,7 @@ public final class PanamaAllocationProbe {
                 for (int dim : new int[]{100, 768}) {
                     names.add("inplace-" + f + "-" + order + "-" + dim);
                     names.add("inplace4-" + f + "-" + order + "-" + dim);
+                    names.add("inplacepair-" + f + "-" + order + "-" + dim);
                 }
             }
         }
@@ -247,8 +248,9 @@ public final class PanamaAllocationProbe {
             case "pqencode": return pqEncodeCase(parts[1].equals("centered"), n, random);
             case "exact": return exactCase(parts[1], n, random);
             case "exact4": return exact4Case(parts[1], n, random);
-            case "inplace": return inPlaceCase(parts[1], parts[2], false, n, random);
-            case "inplace4": return inPlaceCase(parts[1], parts[2], true, n, random);
+            case "inplace": return inPlaceCase(parts[1], parts[2], InPlaceMode.SINGLE, n, random);
+            case "inplace4": return inPlaceCase(parts[1], parts[2], InPlaceMode.BULK, n, random);
+            case "inplacepair": return inPlaceCase(parts[1], parts[2], InPlaceMode.PAIR, n, random);
             case "nvq": return nvqCase(parts[1], n, random);
             case "ash": return ashCase(parts[1], n, random);
             case "int8": return int8Case(parts[1], n, random);
@@ -352,11 +354,15 @@ public final class PanamaAllocationProbe {
         return new Case(op, 8);
     }
 
+    /** How {@link #inPlaceCase} scores: a query against one stored vector, against eight, or two stored vectors. */
+    private enum InPlaceMode { SINGLE, BULK, PAIR }
+
     /**
-     * Vectors stored off-heap, one byte past an aligned address, scored in place one at a time (as a reranker does) or
-     * eight per bulk call (as batch scoring does).
+     * Vectors stored off-heap, one byte past an aligned address, scored in place one at a time (as a reranker does),
+     * eight per bulk call (as batch scoring does), or two stored vectors against each other (as a diversity check of
+     * an in-place build does).
      */
-    private static Case inPlaceCase(String function, String order, boolean bulk, int dim, Random random) {
+    private static Case inPlaceCase(String function, String order, InPlaceMode mode, int dim, Random random) {
         ByteOrder byteOrder = order.equals("be") ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN;
         var layout = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(byteOrder);
         var q = randomVector(random, dim);
@@ -369,8 +375,14 @@ public final class PanamaAllocationProbe {
         float[] results = new float[8];
         VectorSimilarityFunction vsf = function.equals("dot") ? VectorSimilarityFunction.DOT_PRODUCT
                 : function.equals("euclidean") ? VectorSimilarityFunction.EUCLIDEAN : VectorSimilarityFunction.COSINE;
-        Op op = bulk ? i -> { vsf.compare(q, targets, byteOrder, 8, results); return results[i & 7]; }
-                : i -> vsf.compare(q, base + 4L * dim * (i & 15), byteOrder);
+        Op op;
+        switch (mode) {
+            case BULK: op = i -> { vsf.compare(q, targets, byteOrder, 8, results); return results[i & 7]; }; break;
+            case PAIR:
+                op = i -> vsf.compare(base + 4L * dim * (i & 15), base + 4L * dim * ((i >>> 4) & 15), byteOrder, dim);
+                break;
+            default: op = i -> vsf.compare(q, base + 4L * dim * (i & 15), byteOrder);
+        }
         return new Case(op, 8);
     }
 

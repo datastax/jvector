@@ -78,6 +78,9 @@ class PanamaNoBoxingTest {
             "dotProductLE(" + VF + "IJII)F", "dotProductBE(" + VF + "IJII)F",
             "squareDistanceLE(" + VF + "IJII)F", "squareDistanceBE(" + VF + "IJII)F",
             "cosineLE(" + VF + "IJII)F", "cosineBE(" + VF + "IJII)F", "cosineStoredLE(JIJII)F", "cosineStoredBE(JIJII)F",
+            // Both vectors stored: every diversity check of an in-place build scores a pair with these.
+            "dotProductStoredLE", "dotProductStoredBE", "dotProductPreferredStoredLE", "dotProductPreferredStoredBE",
+            "squareDistanceStoredLE", "squareDistanceStoredBE",
             // Not listed: pqDecode4/8/12/6/Narrow and decode4/8/12/6/Narrow decode one code and stay below the limit; they
             // take and return only arrays, segments and primitives, so inlining them cannot box a vector.
             // Not listed: the single-vector utilities stay below the limit by design (see PanamaVectorUtilSupport).
