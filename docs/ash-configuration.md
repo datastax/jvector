@@ -193,9 +193,9 @@ To build a graph while its vectors stream in with a fixed model,
 distinct ordinals. Its `live()` view scores codes while they fill in, so a graph
 can be built over them at the same time; score a code only after its batch is
 encoded. `build(size)` returns the finished, immutable `ASHVectors`. Ordinals
-never encoded keep the all-zero code. For an index whose model changes while it
-grows, `StreamingASHIndex` uses `MutableASHVectors`, which re-encodes its pages
-for a new model one at a time.
+never encoded keep the all-zero code. `StreamingASHIndex` fills a
+`MutableASHVectors` as vectors arrive, with one model for the life of the index;
+`MutableASHVectors` can also re-encode its pages for a newer model one at a time.
 
 ### In-memory code layout
 
