@@ -433,6 +433,34 @@ public class TestGridASHIntegration {
         }
     }
 
+    @Test(timeout = 120_000)
+    public void aint8RerankingStoresRowsInlineWithASHAndPQSearches() throws Exception {
+        var data = schema3Data();
+        String ash = "- type: ASH\n  parameters: {optimizer: RANDOM, encodedBits: 72, bitsPerDimension: 2}";
+        String pq = "- type: PQ\n  parameters: {m: 4, k: 256}";
+        var configs = List.of(schema3Config("onDisk", "parallel", true, "AINT8", ash),
+                schema3Config("onDisk", "sequential", false, "AINT8", ash),
+                schema3Config("onDisk", "parallel", true, "AINT8", pq),
+                schema3Config("streamingWarmOnDisk", "parallel", false, "AINT8", ash, ash));
+        for (var config : configs) {
+            try {
+                var artifacts = RunArtifacts.open(csvRunConfig(), List.of(config));
+                Grid.run(data, GridSpec.fromConfig(config), artifacts);
+                var lines = Files.readAllLines(artifacts.experimentsWriter().path());
+                assertEquals(2, lines.size());
+                assertTrue(lines.get(1), lines.get(1).contains("INLINE_AINT8_VECTORS"));
+                assertFalse(lines.get(1), lines.get(1).contains("INLINE_VECTORS"));
+                assertTrue(lines.get(1), lines.get(1).contains(",AINT8,"));
+            } finally {
+                var params = config.search.getCompressorParameters().get(0).apply(data);
+                Files.deleteIfExists(Path.of("compressor_cache").resolve(params.idStringFor(data)));
+            }
+        }
+        var error = assertThrows(IllegalArgumentException.class,
+                () -> schema3Config("inMemory", null, false, "AINT8", ash));
+        assertTrue(error.getMessage(), error.getMessage().contains("use construction.type onDisk"));
+    }
+
     @Test
     public void streamingExamplesParse() throws Exception {
         assertStreamingExample("streaming-aint8", 0, 1024);

@@ -22,6 +22,7 @@ import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ASHVectors;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.io.FileNotFoundException;
@@ -39,6 +40,7 @@ final class FeatureProviders {
         register(new InlineVectorsProvider());
         register(new InlineByteVectorsProvider());
         register(new NVQProvider());
+        register(new AINT8Provider());
         register(new FusedPQProvider());
         register(new FusedASHProvider());
     }
@@ -119,19 +121,22 @@ final class FeatureProviders {
                                                ConstructionMetrics metrics, String writerMode, int writerThreads)
             throws FileNotFoundException {
         return configureWriter(features, graph, outPath, vectors, buildPQ, buildASH, inputMean, metrics, writerMode,
-                writerThreads, null);
+                writerThreads, null, null);
     }
 
-    /** As above, padding base-layer records to {@code pageAlignment} bytes when it is not null. */
+    /**
+     * As above, padding base-layer records to {@code pageAlignment} bytes when it is not null, for an index searched
+     * with {@code similarity}, or null when no feature needs it.
+     */
     static FeatureWriteContext configureWriter(Set<FeatureId> features, ImmutableGraphIndex graph,
                                                Path outPath, RandomAccessVectorValues vectors,
                                                PQVectors buildPQ, ASHVectors buildASH, VectorFloat<?> inputMean,
                                                ConstructionMetrics metrics, String writerMode, int writerThreads,
-                                               Integer pageAlignment)
+                                               Integer pageAlignment, VectorSimilarityFunction similarity)
             throws FileNotFoundException {
         var writer = GraphBuilderFactory.writerBuilder(graph, outPath, vectors.size(), writerMode, writerThreads);
         if (pageAlignment != null) writer.withPageAlignment(pageAlignment);
-        var ctx = new FeatureWriteContext(writer, graph, vectors, buildPQ, buildASH, inputMean, metrics);
+        var ctx = new FeatureWriteContext(writer, graph, vectors, buildPQ, buildASH, inputMean, metrics, similarity);
         ctx.reportRecordLayout = pageAlignment != null;
         for (var id : features) {
             require(id).configure(ctx);

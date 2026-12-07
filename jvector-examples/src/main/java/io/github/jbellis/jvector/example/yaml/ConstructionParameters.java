@@ -121,7 +121,9 @@ public class ConstructionParameters extends CommonParameters {
         validateSweep("addHierarchy", addHierarchy, value -> true);
         validateSweep("refineFinalGraph", refineFinalGraph, value -> true);
         if (fusedGraph != null) validateSweep("fusedGraph", fusedGraph, value -> true);
-        rerankingType();
+        if ("AINT8".equals(rerankingType()) && !"onDisk".equals(type)) {
+            throw new IllegalArgumentException("AINT8 reranking reads rows stored in the index: use construction.type onDisk");
+        }
         resolvedWorkers();
         validateCompression("construction", false);
     }
@@ -139,8 +141,8 @@ public class ConstructionParameters extends CommonParameters {
         }
         var fields = (Map<?, ?>) reranking;
         if (fields.size() != 1 || !(fields.get("type") instanceof String)
-                || !List.of("None", "FP32", "NVQ").contains(fields.get("type"))) {
-            throw new IllegalArgumentException("construction.reranking.type must be None, FP32, or NVQ");
+                || !List.of("None", "FP32", "NVQ", "AINT8").contains(fields.get("type"))) {
+            throw new IllegalArgumentException("construction.reranking.type must be None, FP32, NVQ, or AINT8");
         }
         return (String) fields.get("type");
     }

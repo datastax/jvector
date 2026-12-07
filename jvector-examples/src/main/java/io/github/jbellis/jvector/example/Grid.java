@@ -52,6 +52,7 @@ import io.github.jbellis.jvector.quantization.ASHVectors;
 import io.github.jbellis.jvector.quantization.MutableASHVectors;
 import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
+import io.github.jbellis.jvector.graph.disk.feature.InlineAffineInt8Vectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.quantization.NVQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
@@ -1218,6 +1219,10 @@ public class Grid {
                     var nvq = (NVQ) ((OnDiskGraphIndex) index).getFeatures().get(FeatureId.NVQ_VECTORS);
                     reranker = nvq.rerankerFor(query, similarity, diskView);
                 }
+            } else if ("AINT8".equals(rerankingType)) {
+                var aint8 = (InlineAffineInt8Vectors) ((OnDiskGraphIndex) index).getFeatures()
+                        .get(FeatureId.INLINE_AINT8_VECTORS);
+                reranker = aint8.rerankerFor(query, similarity, diskView);
             }
             return new DefaultSearchScoreProvider(score, reranker, adaptiveSimilarity());
         }

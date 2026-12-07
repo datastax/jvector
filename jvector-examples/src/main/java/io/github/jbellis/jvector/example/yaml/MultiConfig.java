@@ -283,7 +283,7 @@ public class MultiConfig {
         var reranking = construction.rerankingType();
         boolean fused = construction.fusedGraph != null && construction.fusedGraph.contains(Boolean.TRUE);
         if (fused && "None".equals(reranking)) {
-            throw new IllegalArgumentException("fusedGraph requires construction.reranking.type FP32 or NVQ");
+            throw new IllegalArgumentException("fusedGraph requires construction.reranking.type FP32, NVQ or AINT8");
         }
         for (var entry : search.compression) {
             if (fused && !List.of("ASH", "PQ").contains(entry.type)) {

@@ -238,7 +238,7 @@ final class CompressedOnDiskBuild implements IndexBuildStrategy {
                 System.getProperty("jvector.bench.ashConstruction", "symmetric-all"));
         // Compressed scores only guide construction; searches rerank with a feature's stored vectors.
         if (featureSets.stream().noneMatch(fs -> FeatureProviders.anyMatch(fs, FeatureProvider::providesRerankVectors))) {
-            throw new IllegalStateException("Bench looks for either NVQ_VECTORS or INLINE_VECTORS feature set for scoring compressed builds.");
+            throw new IllegalStateException("Bench looks for an NVQ_VECTORS, INLINE_AINT8_VECTORS or INLINE_VECTORS feature set for scoring compressed builds.");
         }
         long providerStart = System.nanoTime();
         var bsp = GraphBuilderFactory.compressedScores(encoded, ds.getSimilarityFunction(), floatVectors);
@@ -259,7 +259,8 @@ final class CompressedOnDiskBuild implements IndexBuildStrategy {
                     graphPath = outputDir.resolve("graph" + n++);
                 }
                 var ctx = FeatureProviders.configureWriter(features, builder.getGraph(), graphPath, floatVectors, pq, ash,
-                        inputMean, constructionMetrics, null, GraphBuilderFactory.constructionThreads(build), build.pageAlignment);
+                        inputMean, constructionMetrics, null, GraphBuilderFactory.constructionThreads(build), build.pageAlignment,
+                        ds.getSimilarityFunction());
                 writers.put(features, ctx.buildWriter());
                 contexts.put(features, ctx);
                 graphPaths.put(features, graphPath);
@@ -373,7 +374,7 @@ final class CompressedOnDiskBuild implements IndexBuildStrategy {
                         searchCodes instanceof PQVectors ? (PQVectors) searchCodes : null,
                         searchCodes instanceof ASHVectors ? (ASHVectors) searchCodes : null,
                         inputMean, constructionMetrics, build.writerMode, GraphBuilderFactory.constructionThreads(build),
-                        build.pageAlignment);
+                        build.pageAlignment, ds.getSimilarityFunction());
                 start = System.nanoTime();
                 try (var progress = PhaseProgress.timed("Index write " + features);
                      var input = new FinalWriteVectors(vectors);

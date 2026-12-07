@@ -59,7 +59,7 @@ Each `compression` list entry has a `type` and its own settings.
 | `compression[].type` | `None`, `ASH`, `PQ`, `BQ`, `AINT8` | Selects the representation for construction scoring. `None` uses source vectors. |
 | `compression[].parameters` | [Quantizer parameters](#quantizer-parameters) | Supplies training and encoding settings for this entry. |
 | `compression[].scoring` | `symmetric`, `asymmetric`, `mixed` | Optional for ASH construction. `symmetric` scores encoded vectors during insertion and pruning. `asymmetric` scores source queries against codes for both operations. `mixed` uses asymmetric insertion and symmetric pruning. |
-| `reranking.type` | `None`, `FP32`, `NVQ` | `FP32` rescores candidates with source vectors. `NVQ` rescores them with NVQ codes. `None` or omission skips reranking where the scorer and layout allow it. |
+| `reranking.type` | `None`, `FP32`, `NVQ`, `AINT8` | `FP32` rescores candidates with source vectors. `NVQ` rescores them with NVQ codes. `AINT8` (`onDisk` only) rescores them with Affine INT8 (AINT8) rows stored with each node, centered on the mean of 1,024 base vectors. `None` or omission skips reranking where the scorer and layout allow it. |
 
 ### Streaming builds
 
