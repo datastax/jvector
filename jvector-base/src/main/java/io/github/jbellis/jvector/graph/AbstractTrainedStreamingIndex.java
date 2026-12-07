@@ -56,7 +56,8 @@ import java.util.function.Supplier;
  * rebuilt, and an insert or search that began with exact scores finishes with them.</p>
  *
  * <p><b>A failed training</b> is logged and reported by {@link #trainingFailure}. The index keeps scoring exactly and
- * trains again once another training count of vectors has been added, as often as it takes.</p>
+ * trains again once more vectors have been added, as often as it takes: one training count after the first failure,
+ * doubling after each further failure up to {@value #MAX_RETRY_WAIT} training counts.</p>
  *
  * <p><b>The model is fixed</b> for the life of the index. An index created with a model starts with its codes.
  * A caller hands the trained model ({@code model()}) to its next index.</p>
@@ -72,6 +73,8 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     private static final Logger logger = LoggerFactory.getLogger(AbstractTrainedStreamingIndex.class);
     /** Trainings run one at a time across the JVM's indexes, as each uses the whole physical-core pool. */
     private static final ReentrantLock TRAINING = new ReentrantLock();
+    /** The most vectors, in training counts, added between a failed training and the next. */
+    private static final int MAX_RETRY_WAIT = 8;
 
     protected final RandomAccessVectorValues source;
     protected final Supplier<RandomAccessVectorValues> vectors;
@@ -93,10 +96,12 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     private ForkJoinTask<?> task;
     private volatile boolean trainingStarted;
     /**
-     * The vectors added before training starts: the training count, and another training count after a failure.
-     * Written before {@link #trainingStarted} is cleared and read after it, which makes it visible to inserts.
+     * The vectors added before training starts: the training count, then more after each failure (see the class
+     * comment). Written before {@link #trainingStarted} is cleared and read after it, so inserts see it.
      */
     private long trainAt;
+    /** The vectors to add after the next failure before training again; used only by the training task. */
+    private long retryWait;
     private volatile Throwable trainingFailure;
     private volatile boolean training;
     private volatile boolean closed;
@@ -237,6 +242,7 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
             throw new IllegalArgumentException("trainingCount must be positive");
         this.trainingCount = trainingCount;
         this.trainAt = trainingCount;
+        this.retryWait = trainingCount;
         this.finishModelAtFlush = finishModelAtFlush;
         this.reservoir = scores.live == null
                 ? new OrdinalReservoir((int) Math.min(Integer.MAX_VALUE, trainingCount)) : null;
@@ -362,8 +368,9 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
             encoding = null;
             trainingFailure = t;
             synchronized (background) {
-                trainAt = reservoir.offered() + trainingCount;
-                trainingStarted = false; // a cold insert retries once another training count has been added
+                trainAt = reservoir.offered() + retryWait;
+                retryWait = Math.min(2 * retryWait, MAX_RETRY_WAIT * trainingCount);
+                trainingStarted = false; // a cold insert retries once trainAt vectors have been added
             }
             logger.warn("Training the streaming index's model failed; the index scores exactly until it retries", t);
         } finally {
@@ -518,8 +525,8 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
 
     /**
      * Why the last background training failed, or null if none has failed or the index has since switched to codes.
-     * After a failure the index keeps scoring exactly and trains again once another training count of vectors has been
-     * added.
+     * After a failure the index keeps scoring exactly and trains again once more vectors have been added; see the class
+     * comment.
      */
     public Throwable trainingFailure() {
         return trainingFailure;

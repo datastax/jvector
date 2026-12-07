@@ -436,8 +436,8 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
     }
 
     @Test
-    public void aFailedTrainingIsReportedAndRetriedAfterAnotherTrainingCount() {
-        var data = vectors(3000, 10);
+    public void aFailedTrainingIsReportedAndRetriedAfterADoublingWait() {
+        var data = vectors(5000, 10);
         var queries = vectors(10, 11);
         for (Kind kind : KINDS) {
             // Fails the reads the background training and encoding make on the pool while set; inserts read on this
@@ -464,12 +464,22 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
             for (int i = 1000; i < 1999; i++) index.add(i);
             assertFalse(kind.toString(), index.isTraining());
             assertSame(kind.toString(), failure, index.trainingFailure());
-            failing.set(false);
             index.add(1999);
+            awaitTraining(index);
+            assertFalse(kind.toString(), index.hasModel());
+            assertNotSame(kind.toString(), failure, index.trainingFailure());
+            failure = index.trainingFailure();
+
+            // After a second failure the wait doubles to two training counts.
+            for (int i = 2000; i < 3999; i++) index.add(i);
+            assertFalse(kind.toString(), index.isTraining());
+            assertSame(kind.toString(), failure, index.trainingFailure());
+            failing.set(false);
+            index.add(3999);
             awaitTraining(index);
             assertTrue(kind.toString(), index.hasModel());
             assertNull(kind.toString(), index.trainingFailure());
-            for (int i = 2000; i < data.size(); i++) index.add(i);
+            for (int i = 4000; i < data.size(); i++) index.add(i);
             for (int o = 0; o < data.size(); o++)
                 assertTrue(kind + " ordinal " + o, kind.hasCode(index, o, data.get(o)));
             for (var q : queries) assertExactResults(index, data, q, vsf, Set.of(), 10);
