@@ -55,6 +55,9 @@ public class SimpleMappedReader extends ByteBufferReader {
             try {
                 var factoryClass = Class.forName(MEMORY_SEGMENT_FACTORY_CLASSNAME);
                 return (MappedBufferFactory) factoryClass.getDeclaredConstructor().newInstance();
+            } catch (ClassNotFoundException e) {
+                // jvector-base without jvector-native is a valid setup
+                LOG.log(Level.FINE, "MemorySegmentMappedBufferFactory not on the classpath, using MappedByteBuffer");
             } catch (Exception | LinkageError e) {
                 LOG.log(Level.WARNING, "MemorySegmentMappedBufferFactory not available, falling back to MappedByteBuffer. Reason: {0}: {1}",
                         new Object[]{e.getClass().getName(), e.getMessage()});
