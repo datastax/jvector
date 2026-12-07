@@ -59,7 +59,7 @@ class PanamaNoBoxingTest {
     private static final String[] BULK_KERNELS = {
             "transposedDotSums", "transposedSquareSums", "transposedClosestCentroids", "transposedClosestCentroidsWide", "dotProduct4", "squareDistance4", "cosine4", "dotProductPreferred",
             "dotProductMulti", "tryClosestCentroid", "tryUpdateKMeansDistances", "lutScore", "ashMaskedAdd8",
-            "projectRows", "packedBatch", "projectTile", "halfRows", "ashInt8NeighborhoodEstimates", "ashInt8NeighborhoodWords",
+            "projectRows", "packedGroups", "projectTile", "halfRows", "ashInt8NeighborhoodEstimates", "ashInt8NeighborhoodWords",
             "lutNeighborhoodEstimates", "canonicalLutDot", "ashSymmetricTwoBitRows", "ashSymmetricFourBitRows",
             "ashSymmetricOffsetBinary", "ashMaskedAddFlat", "ashMaskedAdd4",
             "pairDot8", "pairDistance8", "pairDot4", "pairDistance4", "pairDot2", "pairDistance2",

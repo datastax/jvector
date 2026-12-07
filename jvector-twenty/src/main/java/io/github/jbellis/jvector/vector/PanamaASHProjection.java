@@ -241,79 +241,101 @@ final class PanamaASHProjection implements VectorUtilSupport.AshProjection {
      * every dimension's weights for those rows load once and multiply-add into one accumulator per query against
      * that query's broadcast value. Each lane is one output, summed dimension by dimension with no lane reduction,
      * so a batch's outputs do not depend on how the JIT compiles a reduction. All arithmetic is FP32.
+     * Groups of four go to packedGroups and any leftover queries to packedTail, tile by tile, so both use a tile while
+     * it is in cache. The leftover branch stays here: in the batch body, its first use would deoptimize that body (a
+     * branch it had never taken), and the next burst would box.
      */
     static void packedBatch(float[] packed, int rows, int columns, float[][] xs, float[][] outs, int count) {
-        final int lanes = F.length();
+        final int lanes = F.length(), groups = count & ~3;
         for (int first = 0; first < rows; first += 32) {
-            final int width = Math.min(32, rows - first), base = first * columns;
+            final int width = Math.min(32, rows - first);
             for (int offset = 0; offset < width; offset += 2 * lanes) {
-                final int n0 = Math.min(lanes, width - offset);
-                final int n1 = width - offset > lanes ? Math.min(lanes, width - offset - lanes) : 0;
-                final var m0 = F.indexInRange(0, n0);
-                final var m1 = F.indexInRange(0, n1);
-                final int row = first + offset;
-                int b = 0;
-                for (; b + 4 <= count; b += 4) {
-                    final float[] x0 = xs[b], x1 = xs[b + 1], x2 = xs[b + 2], x3 = xs[b + 3];
-                    // Accumulators start from the first dimension's products, never from zero(): a vector that
-                    // reaches intoArray through a loop phi with zero() can lose its exact type and box.
-                    final int w0 = base + offset;
-                    var a00 = FloatVector.fromArray(F, packed, w0, m0);
-                    var a10 = FloatVector.fromArray(F, packed, w0 + lanes, m1);
-                    var p0 = FloatVector.broadcast(F, x0[0]);
-                    var p1 = FloatVector.broadcast(F, x1[0]);
-                    var p2 = FloatVector.broadcast(F, x2[0]);
-                    var p3 = FloatVector.broadcast(F, x3[0]);
-                    var s0 = a00.lanewise(VectorOperators.MUL, p0);
-                    var s1 = a00.lanewise(VectorOperators.MUL, p1);
-                    var s2 = a00.lanewise(VectorOperators.MUL, p2);
-                    var s3 = a00.lanewise(VectorOperators.MUL, p3);
-                    var t0 = a10.lanewise(VectorOperators.MUL, p0);
-                    var t1 = a10.lanewise(VectorOperators.MUL, p1);
-                    var t2 = a10.lanewise(VectorOperators.MUL, p2);
-                    var t3 = a10.lanewise(VectorOperators.MUL, p3);
-                    for (int c = 1, w = w0 + width; c < columns; c++, w += width) {
-                        var a0 = FloatVector.fromArray(F, packed, w, m0);
-                        var a1 = FloatVector.fromArray(F, packed, w + lanes, m1);
-                        var q0 = FloatVector.broadcast(F, x0[c]);
-                        var q1 = FloatVector.broadcast(F, x1[c]);
-                        var q2 = FloatVector.broadcast(F, x2[c]);
-                        var q3 = FloatVector.broadcast(F, x3[c]);
-                        s0 = a0.lanewise(VectorOperators.FMA, q0, s0);
-                        s1 = a0.lanewise(VectorOperators.FMA, q1, s1);
-                        s2 = a0.lanewise(VectorOperators.FMA, q2, s2);
-                        s3 = a0.lanewise(VectorOperators.FMA, q3, s3);
-                        t0 = a1.lanewise(VectorOperators.FMA, q0, t0);
-                        t1 = a1.lanewise(VectorOperators.FMA, q1, t1);
-                        t2 = a1.lanewise(VectorOperators.FMA, q2, t2);
-                        t3 = a1.lanewise(VectorOperators.FMA, q3, t3);
-                    }
-                    s0.intoArray(outs[b], row, m0);
-                    s1.intoArray(outs[b + 1], row, m0);
-                    s2.intoArray(outs[b + 2], row, m0);
-                    s3.intoArray(outs[b + 3], row, m0);
-                    if (n1 != 0) {
-                        t0.intoArray(outs[b], row + lanes, m1);
-                        t1.intoArray(outs[b + 1], row + lanes, m1);
-                        t2.intoArray(outs[b + 2], row + lanes, m1);
-                        t3.intoArray(outs[b + 3], row + lanes, m1);
-                    }
-                }
-                for (; b < count; b++) {
-                    final float[] x = xs[b];
-                    final int w0 = base + offset;
-                    var p = FloatVector.broadcast(F, x[0]);
-                    var s0 = FloatVector.fromArray(F, packed, w0, m0).lanewise(VectorOperators.MUL, p);
-                    var t0 = FloatVector.fromArray(F, packed, w0 + lanes, m1).lanewise(VectorOperators.MUL, p);
-                    for (int c = 1, w = w0 + width; c < columns; c++, w += width) {
-                        var q = FloatVector.broadcast(F, x[c]);
-                        s0 = FloatVector.fromArray(F, packed, w, m0).lanewise(VectorOperators.FMA, q, s0);
-                        t0 = FloatVector.fromArray(F, packed, w + lanes, m1).lanewise(VectorOperators.FMA, q, t0);
-                    }
-                    s0.intoArray(outs[b], row, m0);
-                    if (n1 != 0) t0.intoArray(outs[b], row + lanes, m1);
-                }
+                if (groups > 0) packedGroups(packed, columns, xs, outs, groups, first, width, offset);
+                if (groups < count) packedTail(packed, columns, xs, outs, groups, count, first, width, offset);
             }
+        }
+    }
+
+    /** Whole groups of four queries, for one vector pair of a tile's rows (see packedBatch). */
+    static void packedGroups(float[] packed, int columns, float[][] xs, float[][] outs, int count, int first, int width,
+                             int offset) {
+        final int lanes = F.length(), base = first * columns;
+        final int n0 = Math.min(lanes, width - offset);
+        final int n1 = width - offset > lanes ? Math.min(lanes, width - offset - lanes) : 0;
+        final var m0 = F.indexInRange(0, n0);
+        final var m1 = F.indexInRange(0, n1);
+        final int row = first + offset;
+        int b = 0;
+        for (; b + 4 <= count; b += 4) {
+            final float[] x0 = xs[b], x1 = xs[b + 1], x2 = xs[b + 2], x3 = xs[b + 3];
+            // Accumulators start from the first dimension's products, never from zero(): a vector that
+            // reaches intoArray through a loop phi with zero() can lose its exact type and box.
+            final int w0 = base + offset;
+            var a00 = FloatVector.fromArray(F, packed, w0, m0);
+            var a10 = FloatVector.fromArray(F, packed, w0 + lanes, m1);
+            var p0 = FloatVector.broadcast(F, x0[0]);
+            var p1 = FloatVector.broadcast(F, x1[0]);
+            var p2 = FloatVector.broadcast(F, x2[0]);
+            var p3 = FloatVector.broadcast(F, x3[0]);
+            var s0 = a00.lanewise(VectorOperators.MUL, p0);
+            var s1 = a00.lanewise(VectorOperators.MUL, p1);
+            var s2 = a00.lanewise(VectorOperators.MUL, p2);
+            var s3 = a00.lanewise(VectorOperators.MUL, p3);
+            var t0 = a10.lanewise(VectorOperators.MUL, p0);
+            var t1 = a10.lanewise(VectorOperators.MUL, p1);
+            var t2 = a10.lanewise(VectorOperators.MUL, p2);
+            var t3 = a10.lanewise(VectorOperators.MUL, p3);
+            for (int c = 1, w = w0 + width; c < columns; c++, w += width) {
+                var a0 = FloatVector.fromArray(F, packed, w, m0);
+                var a1 = FloatVector.fromArray(F, packed, w + lanes, m1);
+                var q0 = FloatVector.broadcast(F, x0[c]);
+                var q1 = FloatVector.broadcast(F, x1[c]);
+                var q2 = FloatVector.broadcast(F, x2[c]);
+                var q3 = FloatVector.broadcast(F, x3[c]);
+                s0 = a0.lanewise(VectorOperators.FMA, q0, s0);
+                s1 = a0.lanewise(VectorOperators.FMA, q1, s1);
+                s2 = a0.lanewise(VectorOperators.FMA, q2, s2);
+                s3 = a0.lanewise(VectorOperators.FMA, q3, s3);
+                t0 = a1.lanewise(VectorOperators.FMA, q0, t0);
+                t1 = a1.lanewise(VectorOperators.FMA, q1, t1);
+                t2 = a1.lanewise(VectorOperators.FMA, q2, t2);
+                t3 = a1.lanewise(VectorOperators.FMA, q3, t3);
+            }
+            s0.intoArray(outs[b], row, m0);
+            s1.intoArray(outs[b + 1], row, m0);
+            s2.intoArray(outs[b + 2], row, m0);
+            s3.intoArray(outs[b + 3], row, m0);
+            if (n1 != 0) {
+                t0.intoArray(outs[b], row + lanes, m1);
+                t1.intoArray(outs[b + 1], row + lanes, m1);
+                t2.intoArray(outs[b + 2], row + lanes, m1);
+                t3.intoArray(outs[b + 3], row + lanes, m1);
+            }
+        }
+    }
+
+    /** The queries from {@code from} to {@code count}, one at a time, with packedGroups' arithmetic (see packedBatch). */
+    static void packedTail(float[] packed, int columns, float[][] xs, float[][] outs, int from, int count, int first, int width,
+                           int offset) {
+        final int lanes = F.length(), base = first * columns;
+        final int n0 = Math.min(lanes, width - offset);
+        final int n1 = width - offset > lanes ? Math.min(lanes, width - offset - lanes) : 0;
+        final var m0 = F.indexInRange(0, n0);
+        final var m1 = F.indexInRange(0, n1);
+        final int row = first + offset;
+        for (int b = from; b < count; b++) {
+            final float[] x = xs[b];
+            final int w0 = base + offset;
+            var p = FloatVector.broadcast(F, x[0]);
+            var s0 = FloatVector.fromArray(F, packed, w0, m0).lanewise(VectorOperators.MUL, p);
+            var t0 = FloatVector.fromArray(F, packed, w0 + lanes, m1).lanewise(VectorOperators.MUL, p);
+            for (int c = 1, w = w0 + width; c < columns; c++, w += width) {
+                var q = FloatVector.broadcast(F, x[c]);
+                s0 = FloatVector.fromArray(F, packed, w, m0).lanewise(VectorOperators.FMA, q, s0);
+                t0 = FloatVector.fromArray(F, packed, w + lanes, m1).lanewise(VectorOperators.FMA, q, t0);
+            }
+            s0.intoArray(outs[b], row, m0);
+            if (n1 != 0) t0.intoArray(outs[b], row + lanes, m1);
         }
     }
 
