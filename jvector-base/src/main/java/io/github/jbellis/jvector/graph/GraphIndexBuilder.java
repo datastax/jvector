@@ -738,6 +738,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                     }
                     newBuilder.graph.connectNode(lvl, i, newNeighbors);
                 }
+                sf.release();
 
                 // connectNode alone leaves the node's completion time at its CompletionTracker
                 // default (Integer.MAX_VALUE), which makes ConcurrentGraphIndexView.getNeighborsIterator
@@ -1565,6 +1566,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                     gs.searchOneLayer(ssp, 1, Float.NEGATIVE_INFINITY, lvl, acceptedBits);
                 }
                 gs.setEntryPointsFromPreviousLayer();
+                ssp.release(); // the searcher ends only the provider it was initialized with
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -1648,7 +1650,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      *
      * @param node the node ID to add
      * @param searchScoreProvider a SearchScoreProvider corresponding to the vector to add.
-     *                            It needs to be compatible with the BuildScoreProvider provided to the constructor
+     *                            It needs to be compatible with the BuildScoreProvider provided to the constructor.
+     *                            The insertion's search owns it: its score functions must not be used afterwards
      * @return an estimate of the number of extra bytes used by the graph after adding the given node
      */
     public long addGraphNode(int node, SearchScoreProvider searchScoreProvider) {
@@ -1810,6 +1813,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                         }
                     }
 
+                    sf.release();
                     // remove edges to deleted nodes and add the new connections, maintaining diversity
                     graph.replaceDeletedNeighbors(level, node, toDelete, candidates);
                 });
@@ -1993,6 +1997,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                     float score = in.readFloat();
                     ca.addInOrder(neighbor, sf.similarityTo(neighbor));
                 }
+                searchProvider.release();
                 graph.connectNode(level, nodeId, ca);
                 nodeLevelMap.put(nodeId, level);
             }
@@ -2035,6 +2040,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 int neighbor = in.readInt();
                 ca.addInOrder(neighbor, sf.similarityTo(neighbor));
             }
+            searchProvider.release();
             graph.connectNode(0, nodeId, ca);
             graph.markComplete(new NodeAtLevel(0, nodeId));
         }

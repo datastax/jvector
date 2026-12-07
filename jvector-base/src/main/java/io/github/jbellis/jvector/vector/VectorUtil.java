@@ -301,11 +301,17 @@ public final class VectorUtil {
   }
 
   /**
-   * The calling thread's gather scratch for the overloads that take one: get it once per scorer, on the thread that
-   * scores, as {@code reusablePartialSums}. May be null when the provider needs none.
+   * The calling thread's gather scratch for the overloads that take one: get it once per scorer that stays on this
+   * thread. May be null when the provider needs none. A scorer that may move to another thread borrows its own
+   * ({@link #gatherScratchLength}).
    */
   public static int[] gatherScratch() {
     return impl.gatherScratch();
+  }
+
+  /** The length of a gather scratch for the overloads that take one, or 0 when the provider needs none. */
+  public static int gatherScratchLength() {
+    return impl.gatherScratchLength();
   }
 
   /**

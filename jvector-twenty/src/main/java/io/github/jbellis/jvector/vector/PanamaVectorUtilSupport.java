@@ -2389,6 +2389,11 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     }
 
     @Override
+    public int gatherScratchLength() {
+        return PREFERRED_BIT_SIZE == 512 ? IntVector.SPECIES_512.length() : IntVector.SPECIES_256.length();
+    }
+
+    @Override
     public float assembleAndSum(VectorFloat<?> data, int dataBase, ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength) {
         return assembleAndSum(data, dataBase, baseOffsets, baseOffsetsOffset, baseOffsetsLength, gatherScratch());
     }
