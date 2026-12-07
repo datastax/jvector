@@ -555,6 +555,71 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
         holder.close();
     }
 
+    /**
+     * An insert that saw no encoding but links its node after the background encoding walked the graph gets its code
+     * from the pass that publishing makes while it holds inserts off.
+     */
+    @Test
+    public void publishEncodesANodeTheBackgroundEncodingMissed() throws Exception {
+        int trainingCount = 500, late = trainingCount - 1;
+        var data = vectors(trainingCount + 1, 14);
+        var lateThread = new AtomicReference<Thread>();
+        var lateReads = new AtomicInteger();
+        var paused = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        Set<Integer> readOnPool = ConcurrentHashMap.newKeySet();
+        var source = new ListRandomAccessVectorValues(data, DIM) {
+            @Override
+            public VectorFloat<?> getVector(int node) {
+                var t = Thread.currentThread();
+                if (t instanceof ForkJoinWorkerThread
+                        && ((ForkJoinWorkerThread) t).getPool() == PhysicalCoreExecutor.pool())
+                    readOnPool.add(node);
+                // The late insert's second read builds its exact scores: it has seen no encoding, and its node is not
+                // in the graph yet.
+                if (node == late && t == lateThread.get() && lateReads.incrementAndGet() == 2) {
+                    paused.countDown();
+                    try {
+                        resume.await();
+                    } catch (InterruptedException e) {
+                        throw new IllegalStateException(e);
+                    }
+                }
+                return super.getVector(node);
+            }
+        };
+        var index = PQ.cold(source, VectorSimilarityFunction.DOT_PRODUCT, trainingCount, false, false);
+        for (int i = 0; i < late; i++) index.add(i);
+        var failure = new AtomicReference<Throwable>();
+        var inserter = new Thread(() -> {
+            try {
+                index.add(late);
+            } catch (Throwable e) {
+                failure.set(e);
+            }
+        });
+        lateThread.set(inserter);
+        inserter.start();
+        try {
+            assertTrue("the late insert paused", paused.await(30, TimeUnit.SECONDS));
+            // This insert reaches the training count; the background encoding then reads every node in the graph,
+            // which the late node is not in yet.
+            index.add(trainingCount);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (readOnPool.size() < trainingCount && System.nanoTime() < deadline) LockSupport.parkNanos(1_000_000);
+            assertEquals(trainingCount, readOnPool.size());
+            assertFalse(readOnPool.contains(late));
+        } finally {
+            resume.countDown();
+        }
+        inserter.join(30_000);
+        assertNull(failure.get());
+        awaitTraining(index);
+        assertTrue(index.hasModel());
+        assertTrue("the late node's code", PQ.hasCode(index, late, data.get(late)));
+        index.close();
+    }
+
     @Test
     public void closeStopsBackgroundWorkThatReadsTheVectors() {
         var data = vectors(20_000, 9);
