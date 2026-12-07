@@ -38,6 +38,15 @@ import jdk.incubator.vector.VectorShape;
 import java.util.Arrays;
 import java.util.List;
 
+/**
+ * Panama implementation of {@link VectorUtilSupport}.
+ * <p>
+ * Exception to keeping vector bodies above C2's 325-bytecode inline limit: the single-vector utilities ({@code sum},
+ * {@code scale}, {@code min}, {@code max}, {@code addInPlace}, {@code subInPlace}, {@code minInPlace}, {@code sub},
+ * {@code hammingDistance}, {@code ashDotRow}, {@code ashSymmetricDot}) have no bulk work to grow into and stay small.
+ * On JDK 22-24 they box if inlined more than about 15 calls deep; the library calls them from shallow training,
+ * setup and per-query code, where they compile to vector instructions.
+ */
 class PanamaVectorUtilSupport implements VectorUtilSupport {
     // JDK 20's C2 miscompiles the masked AVX-512 loads and stores in the ASH kernels,
     // which crashes or corrupts the heap. JDK 20 is past end of life, so ASH uses the

@@ -74,6 +74,7 @@ class PanamaNoBoxingTest {
             "rowDot", "rowSquareDistance",
             // Not listed: pqDecode4/8/12/6/Narrow and decode4/8/12/6/Narrow decode one code and stay below the limit; they
             // take and return only arrays, segments and primitives, so inlining them cannot box a vector.
+            // Not listed: the single-vector utilities stay below the limit by design (see PanamaVectorUtilSupport).
     };
 
     /** Kernels that must stay small enough to inline, because a caller relies on it: a name, as above. */
