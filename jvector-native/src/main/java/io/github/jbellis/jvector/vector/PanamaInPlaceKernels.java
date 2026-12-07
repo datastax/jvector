@@ -44,6 +44,8 @@ final class PanamaInPlaceKernels {
     private static final ByteOrder BE = ByteOrder.BIG_ENDIAN;
     private static final ValueLayout.OfFloat LE_FLOAT = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(LE);
     private static final ValueLayout.OfFloat BE_FLOAT = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(BE);
+    /** The exact class of a preferred-width float vector, which the cosine kernels cast every vector to. */
+    private static final Class<?> PREFERRED_FLOAT_CLASS = FloatVector.SPECIES_PREFERRED.vectorType();
     // As in PanamaVectorUtilSupport: whether a short dot product's leftover can fill a 128-bit vector.
     private static final boolean NARROW_TAILS =
             FloatVector.SPECIES_PREFERRED.length() > FloatVector.SPECIES_128.length();
@@ -227,21 +229,22 @@ final class PanamaInPlaceKernels {
 
     /** A copy of PanamaVectorUtilSupport.cosine(VectorFloat, int, VectorFloat, int, int), {@code v2} stored. */
     static float cosineLE(VectorFloat<?> v1, int v1offset, long v2, int v2offset, int length) {
-        var vsum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vbMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        // Every vector is cast to its class where held and used, as in PanamaVectorUtilSupport.cosine.
+        var vsum = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
+        var vaMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
+        var vbMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
         int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset + i);
-            var b = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), LE);
-            vsum = a.lanewise(VectorOperators.FMA, b, vsum);
-            vaMagnitude = a.lanewise(VectorOperators.FMA, a, vaMagnitude);
-            vbMagnitude = b.lanewise(VectorOperators.FMA, b, vbMagnitude);
+            var a = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset + i));
+            var b = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), LE));
+            vsum = (FloatVector) PREFERRED_FLOAT_CLASS.cast(a.lanewise(VectorOperators.FMA, b, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vsum)));
+            vaMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(a.lanewise(VectorOperators.FMA, a, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vaMagnitude)));
+            vbMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(b.lanewise(VectorOperators.FMA, b, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vbMagnitude)));
         }
 
-        float sum = vsum.reduceLanes(VectorOperators.ADD);
-        float aMagnitude = vaMagnitude.reduceLanes(VectorOperators.ADD);
-        float bMagnitude = vbMagnitude.reduceLanes(VectorOperators.ADD);
+        float sum = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vsum)).reduceLanes(VectorOperators.ADD);
+        float aMagnitude = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vaMagnitude)).reduceLanes(VectorOperators.ADD);
+        float bMagnitude = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vbMagnitude)).reduceLanes(VectorOperators.ADD);
 
         for (int i = vectorizedLength; i < length; i++) {
             float b = ALL.get(LE_FLOAT, v2 + 4L * (v2offset + i));
@@ -711,21 +714,22 @@ final class PanamaInPlaceKernels {
 
     /** A copy of PanamaVectorUtilSupport.cosine(VectorFloat, int, VectorFloat, int, int), {@code v2} stored. */
     static float cosineBE(VectorFloat<?> v1, int v1offset, long v2, int v2offset, int length) {
-        var vsum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vbMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        // Every vector is cast to its class where held and used, as in PanamaVectorUtilSupport.cosine.
+        var vsum = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
+        var vaMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
+        var vbMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
         int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset + i);
-            var b = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), BE);
-            vsum = a.lanewise(VectorOperators.FMA, b, vsum);
-            vaMagnitude = a.lanewise(VectorOperators.FMA, a, vaMagnitude);
-            vbMagnitude = b.lanewise(VectorOperators.FMA, b, vbMagnitude);
+            var a = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, arr(v1), v1offset + i));
+            var b = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), BE));
+            vsum = (FloatVector) PREFERRED_FLOAT_CLASS.cast(a.lanewise(VectorOperators.FMA, b, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vsum)));
+            vaMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(a.lanewise(VectorOperators.FMA, a, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vaMagnitude)));
+            vbMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(b.lanewise(VectorOperators.FMA, b, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vbMagnitude)));
         }
 
-        float sum = vsum.reduceLanes(VectorOperators.ADD);
-        float aMagnitude = vaMagnitude.reduceLanes(VectorOperators.ADD);
-        float bMagnitude = vbMagnitude.reduceLanes(VectorOperators.ADD);
+        float sum = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vsum)).reduceLanes(VectorOperators.ADD);
+        float aMagnitude = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vaMagnitude)).reduceLanes(VectorOperators.ADD);
+        float bMagnitude = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vbMagnitude)).reduceLanes(VectorOperators.ADD);
 
         for (int i = vectorizedLength; i < length; i++) {
             float b = ALL.get(BE_FLOAT, v2 + 4L * (v2offset + i));
@@ -1196,21 +1200,22 @@ final class PanamaInPlaceKernels {
 
     /** A copy of PanamaVectorUtilSupport.cosine(VectorFloat, int, VectorFloat, int, int), {@code v1} and {@code v2} stored. */
     static float cosineStoredLE(long v1, int v1offset, long v2, int v2offset, int length) {
-        var vsum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vbMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        // Every vector is cast to its class where held and used, as in PanamaVectorUtilSupport.cosine.
+        var vsum = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
+        var vaMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
+        var vbMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
         int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset + i), LE);
-            var b = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), LE);
-            vsum = a.lanewise(VectorOperators.FMA, b, vsum);
-            vaMagnitude = a.lanewise(VectorOperators.FMA, a, vaMagnitude);
-            vbMagnitude = b.lanewise(VectorOperators.FMA, b, vbMagnitude);
+            var a = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset + i), LE));
+            var b = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), LE));
+            vsum = (FloatVector) PREFERRED_FLOAT_CLASS.cast(a.lanewise(VectorOperators.FMA, b, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vsum)));
+            vaMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(a.lanewise(VectorOperators.FMA, a, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vaMagnitude)));
+            vbMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(b.lanewise(VectorOperators.FMA, b, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vbMagnitude)));
         }
 
-        float sum = vsum.reduceLanes(VectorOperators.ADD);
-        float aMagnitude = vaMagnitude.reduceLanes(VectorOperators.ADD);
-        float bMagnitude = vbMagnitude.reduceLanes(VectorOperators.ADD);
+        float sum = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vsum)).reduceLanes(VectorOperators.ADD);
+        float aMagnitude = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vaMagnitude)).reduceLanes(VectorOperators.ADD);
+        float bMagnitude = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vbMagnitude)).reduceLanes(VectorOperators.ADD);
 
         for (int i = vectorizedLength; i < length; i++) {
             float b = ALL.get(LE_FLOAT, v2 + 4L * (v2offset + i));
@@ -1520,21 +1525,22 @@ final class PanamaInPlaceKernels {
 
     /** A copy of PanamaVectorUtilSupport.cosine(VectorFloat, int, VectorFloat, int, int), {@code v1} and {@code v2} stored. */
     static float cosineStoredBE(long v1, int v1offset, long v2, int v2offset, int length) {
-        var vsum = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vaMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
-        var vbMagnitude = FloatVector.zero(FloatVector.SPECIES_PREFERRED);
+        // Every vector is cast to its class where held and used, as in PanamaVectorUtilSupport.cosine.
+        var vsum = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
+        var vaMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
+        var vbMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(FloatVector.SPECIES_PREFERRED));
         int vectorizedLength = FloatVector.SPECIES_PREFERRED.loopBound(length);
         for (int i = 0; i < vectorizedLength; i += FloatVector.SPECIES_PREFERRED.length()) {
-            var a = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset + i), BE);
-            var b = FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), BE);
-            vsum = a.lanewise(VectorOperators.FMA, b, vsum);
-            vaMagnitude = a.lanewise(VectorOperators.FMA, a, vaMagnitude);
-            vbMagnitude = b.lanewise(VectorOperators.FMA, b, vbMagnitude);
+            var a = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v1 + 4L * (v1offset + i), BE));
+            var b = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.fromMemorySegment(FloatVector.SPECIES_PREFERRED, ALL, v2 + 4L * (v2offset + i), BE));
+            vsum = (FloatVector) PREFERRED_FLOAT_CLASS.cast(a.lanewise(VectorOperators.FMA, b, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vsum)));
+            vaMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(a.lanewise(VectorOperators.FMA, a, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vaMagnitude)));
+            vbMagnitude = (FloatVector) PREFERRED_FLOAT_CLASS.cast(b.lanewise(VectorOperators.FMA, b, (FloatVector) PREFERRED_FLOAT_CLASS.cast(vbMagnitude)));
         }
 
-        float sum = vsum.reduceLanes(VectorOperators.ADD);
-        float aMagnitude = vaMagnitude.reduceLanes(VectorOperators.ADD);
-        float bMagnitude = vbMagnitude.reduceLanes(VectorOperators.ADD);
+        float sum = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vsum)).reduceLanes(VectorOperators.ADD);
+        float aMagnitude = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vaMagnitude)).reduceLanes(VectorOperators.ADD);
+        float bMagnitude = ((FloatVector) PREFERRED_FLOAT_CLASS.cast(vbMagnitude)).reduceLanes(VectorOperators.ADD);
 
         for (int i = vectorizedLength; i < length; i++) {
             float b = ALL.get(BE_FLOAT, v2 + 4L * (v2offset + i));
