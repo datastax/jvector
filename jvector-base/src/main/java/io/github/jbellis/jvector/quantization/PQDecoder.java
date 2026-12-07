@@ -29,7 +29,9 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
 
     protected final PQVectors cv;
     protected VectorFloat<?> partialSums; // the query table, borrowed for this search; null once released
-    private final Thread owner = Thread.currentThread(); // the thread that borrowed it
+    // gather scratch for the decode kernels, borrowed with the table: a search may resume on another thread
+    protected int[] gatherScratch = ScratchBuffers.borrowInts(VectorUtil.gatherScratchLength());
+    private final Thread owner = Thread.currentThread(); // the thread that borrowed them
 
     protected PQDecoder(PQVectors cv) {
         this.cv = cv;
@@ -40,8 +42,12 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
         VectorFloat<?> table = partialSums;
         if (table == null) return;
         partialSums = null;
+        int[] scratch = gatherScratch;
+        gatherScratch = null;
         // only to the borrower's free buffers: a thread that closes others' searches would keep their tables for good
-        if (Thread.currentThread() == owner) ScratchBuffers.giveBack(table);
+        if (Thread.currentThread() != owner) return;
+        ScratchBuffers.giveBack(table);
+        ScratchBuffers.giveBack(scratch);
     }
 
     @Override
@@ -50,8 +56,6 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
     }
 
     protected static abstract class CachingDecoder extends PQDecoder {
-        // this thread's gather scratch, taken once like partialSums (see VectorUtil.gatherScratch)
-        protected final int[] gatherScratch = VectorUtil.gatherScratch();
 
         protected CachingDecoder(PQVectors cv, VectorFloat<?> query, VectorSimilarityFunction vsf) {
             super(cv);
@@ -105,8 +109,6 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
     static class CosineDecoder extends PQDecoder {
         protected final VectorFloat<?> aMagnitude;
         protected final float bMagnitude;
-        // this thread's gather scratch, taken once like partialSums (see VectorUtil.gatherScratch)
-        protected final int[] gatherScratch = VectorUtil.gatherScratch();
 
         public CosineDecoder(PQVectors cv, VectorFloat<?> query) {
             super(cv);

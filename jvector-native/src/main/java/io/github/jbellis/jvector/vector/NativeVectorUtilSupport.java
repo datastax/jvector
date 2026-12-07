@@ -451,6 +451,11 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
     }
 
     @Override
+    public int gatherScratchLength() {
+        return 0;
+    }
+
+    @Override
     public float assembleAndSum(VectorFloat<?> data, int dataBase, ByteSequence<?> baseOffsets, int baseOffsetsOffset,
                                 int baseOffsetsLength, int[] scratch) {
         // the native kernel needs no scratch

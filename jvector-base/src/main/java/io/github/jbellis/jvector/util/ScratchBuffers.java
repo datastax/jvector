@@ -40,16 +40,18 @@ public final class ScratchBuffers {
     // buffers (see TestProductQuantization.testPartialSumsSurvivePoolTasks)
     private static final ThreadScratch<ScratchBuffers> PER_THREAD = new ThreadScratch<>(ScratchBuffers::new);
 
+    private static final int FLOATS = 0, BYTES = 1, INTS = 2;
+
     /** Free buffers of one kind and length, used as a stack. */
     private static final class Free {
         final int length;
-        final boolean bytes;
+        final int kind;
         Object[] items = new Object[4];
         int size;
 
-        Free(int length, boolean bytes) {
+        Free(int length, int kind) {
             this.length = length;
-            this.bytes = bytes;
+            this.kind = kind;
         }
     }
 
@@ -60,36 +62,47 @@ public final class ScratchBuffers {
 
     /** A float buffer of {@code length}; its contents are undefined. */
     public static VectorFloat<?> borrowFloats(int length) {
-        Object buffer = PER_THREAD.get().pop(length, false);
+        Object buffer = PER_THREAD.get().pop(length, FLOATS);
         return buffer != null ? (VectorFloat<?>) buffer : vectorTypeSupport.createFloatVector(length);
     }
 
     /** A byte buffer of {@code length}; its contents are undefined. */
     public static ByteSequence<?> borrowBytes(int length) {
-        Object buffer = PER_THREAD.get().pop(length, true);
+        Object buffer = PER_THREAD.get().pop(length, BYTES);
         return buffer != null ? (ByteSequence<?>) buffer : vectorTypeSupport.createByteSequence(length);
+    }
+
+    /** An int buffer of {@code length}; its contents are undefined. */
+    public static int[] borrowInts(int length) {
+        Object buffer = PER_THREAD.get().pop(length, INTS);
+        return buffer != null ? (int[]) buffer : new int[length];
     }
 
     /** Gives back a buffer from {@link #borrowFloats}; the caller must not use it afterwards. */
     public static void giveBack(VectorFloat<?> buffer) {
-        PER_THREAD.get().push(buffer, buffer.length(), false);
+        PER_THREAD.get().push(buffer, buffer.length(), FLOATS);
     }
 
     /** Gives back a buffer from {@link #borrowBytes}; the caller must not use it afterwards. */
     public static void giveBack(ByteSequence<?> buffer) {
-        PER_THREAD.get().push(buffer, buffer.length(), true);
+        PER_THREAD.get().push(buffer, buffer.length(), BYTES);
     }
 
-    private Object pop(int length, boolean bytes) {
-        Free f = find(length, bytes);
+    /** Gives back a buffer from {@link #borrowInts}; the caller must not use it afterwards. */
+    public static void giveBack(int[] buffer) {
+        PER_THREAD.get().push(buffer, buffer.length, INTS);
+    }
+
+    private Object pop(int length, int kind) {
+        Free f = find(length, kind);
         if (f.size == 0) return null;
         Object buffer = f.items[--f.size];
         f.items[f.size] = null;
         return buffer;
     }
 
-    private void push(Object buffer, int length, boolean bytes) {
-        Free f = find(length, bytes);
+    private void push(Object buffer, int length, int kind) {
+        Free f = find(length, kind);
         if (f.size == f.items.length) {
             Object[] grown = new Object[f.items.length * 2];
             System.arraycopy(f.items, 0, grown, 0, f.size);
@@ -99,12 +112,12 @@ public final class ScratchBuffers {
     }
 
     // A thread sees few lengths (one per index shape it searches), so a linear scan is the cheapest lookup.
-    private Free find(int length, boolean bytes) {
+    private Free find(int length, int kind) {
         Free[] all = free;
         for (Free f : all) {
-            if (f.length == length && f.bytes == bytes) return f;
+            if (f.length == length && f.kind == kind) return f;
         }
-        Free f = new Free(length, bytes);
+        Free f = new Free(length, kind);
         Free[] grown = new Free[all.length + 1];
         System.arraycopy(all, 0, grown, 0, all.length);
         grown[all.length] = f;

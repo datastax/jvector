@@ -490,6 +490,11 @@ public interface VectorUtilSupport {
     return null;
   }
 
+  /** The length of a gather scratch for the overloads that take one, or 0 when this provider needs none. */
+  default int gatherScratchLength() {
+    return 0;
+  }
+
   /**
    * As {@link #assembleAndSum(VectorFloat, int, ByteSequence, int, int)}, gathering through {@code scratch}
    * ({@link #gatherScratch}, used on the thread it came from).

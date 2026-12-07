@@ -220,7 +220,22 @@ public class TestPQScratchRelease extends RandomizedTest {
         var bytes = ScratchBuffers.borrowBytes(64);
         ScratchBuffers.giveBack(bytes);
         assertSame(bytes, ScratchBuffers.borrowBytes(64));
+        var ints = ScratchBuffers.borrowInts(16);
+        ScratchBuffers.giveBack(ints);
+        assertSame(ints, ScratchBuffers.borrowInts(16));
         ScratchBuffers.giveBack(b);
+    }
+
+    /** Open searches never share gather scratch, so a search resumed on another thread cannot race a new one here. */
+    @Test
+    public void testOpenSearchesHaveTheirOwnGatherScratch() throws Exception {
+        var index = new Index();
+        var query = TestUtil.randomVector(getRandom(), DIMENSION);
+        var a = (PQDecoder.CachingDecoder) index.pqv.precomputedScoreFunctionFor(query, VectorSimilarityFunction.EUCLIDEAN);
+        var b = (PQDecoder.CachingDecoder) index.pqv.precomputedScoreFunctionFor(query, VectorSimilarityFunction.EUCLIDEAN);
+        assertNotSame(a.gatherScratch, b.gatherScratch);
+        a.release();
+        b.release();
     }
 
     /** Several threads searching several indexes get the same results as one thread. */
