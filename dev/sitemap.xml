@@ -97,6 +97,10 @@
          <lastmod>2026-12-07</lastmod>
     </url>
     <url>
+         <loc>https://datastax.github.io/jvector/dev/search-lifetime/</loc>
+         <lastmod>2026-12-07</lastmod>
+    </url>
+    <url>
          <loc>https://datastax.github.io/jvector/dev/sizing/</loc>
          <lastmod>2026-12-07</lastmod>
     </url>
@@ -522,6 +526,10 @@
     </url>
     <url>
          <loc>https://datastax.github.io/jvector/dev/release%20notes/4.1.0-rc.2/869.performance/</loc>
+         <lastmod>2026-12-07</lastmod>
+    </url>
+    <url>
+         <loc>https://datastax.github.io/jvector/dev/release%20notes/4.1.0-rc.2/870.performance/</loc>
          <lastmod>2026-12-07</lastmod>
     </url>
     <url>
