@@ -23,6 +23,11 @@ import io.github.jbellis.jvector.disk.SimpleMappedReader;
 import io.github.jbellis.jvector.graph.GraphIndexBuilder;
 import io.github.jbellis.jvector.graph.GraphSearcher;
 import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
+import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
+import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexWriter;
+import io.github.jbellis.jvector.graph.disk.feature.Feature;
+import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
+import io.github.jbellis.jvector.graph.disk.feature.InlineAffineInt8Vectors;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.util.Bits;
@@ -246,6 +251,65 @@ public class TestAffineInt8Vectors extends RandomizedTest {
         var codes = new AffineInt8Vectors(new AffineInt8Quantization(8, VectorSimilarityFunction.COSINE, vts.createFloatVector(8)));
         codes.encodeAndSet(0, TestUtil.randomVector(getRandom(), 8));
         assertThrows(IllegalArgumentException.class, () -> codes.scoreFunctionFor(TestUtil.randomVector(getRandom(), 8), VectorSimilarityFunction.DOT_PRODUCT));
+    }
+
+    /** Values whose range overflows a float are rejected, as non-finite values are, rather than stored as zeros. */
+    @Test
+    public void testOverflowingRangeIsRejected() {
+        var quantization = new AffineInt8Quantization(4, VectorSimilarityFunction.DOT_PRODUCT, vts.createFloatVector(4));
+        var spread = vts.createFloatVector(4);
+        spread.set(0, 3e38f);
+        spread.set(1, -3e38f);
+        assertThrows(IllegalArgumentException.class, () -> quantization.encode(spread));
+        var high = vts.createFloatVector(4);
+        for (int d = 0; d < 4; d++) high.set(d, 3e38f);
+        assertThrows(IllegalArgumentException.class, () -> quantization.encode(high));
+        var nan = vts.createFloatVector(4);
+        nan.set(2, Float.NaN);
+        assertThrows(IllegalArgumentException.class, () -> quantization.encode(nan));
+    }
+
+    /**
+     * Rows stored inline with each node score a query as the quantization scores it, by the similarity they were
+     * quantized for, which is the index's; any other is rejected, and so are rows quantized for another similarity.
+     */
+    @Test
+    public void testInlineRowsRerankByTheirSimilarity() throws Exception {
+        int dimension = 32, n = 200;
+        var data = vectors(n, dimension, 3);
+        var dir = Files.createTempDirectory("aint8-inline");
+        try {
+            for (var vsf : VectorSimilarityFunction.values()) {
+                var other = vsf == VectorSimilarityFunction.EUCLIDEAN ? VectorSimilarityFunction.DOT_PRODUCT
+                        : VectorSimilarityFunction.EUCLIDEAN;
+                var quantization = quantization(data, dimension, vsf);
+                var graph = new TestUtil.RandomlyConnectedGraphIndex(n, 8, getRandom()).withSimilarity(vsf);
+                var path = dir.resolve("inline-" + vsf);
+                try (var writer = new OnDiskGraphIndexWriter.Builder(graph, path)
+                        .with(new InlineAffineInt8Vectors(quantization)).build()) {
+                    writer.write(Feature.singleStateFactory(FeatureId.INLINE_AINT8_VECTORS,
+                            node -> new InlineAffineInt8Vectors.State(quantization.encode(data.get(node)))));
+                }
+                try (var readers = new SimpleMappedReader.Supplier(path); var index = OnDiskGraphIndex.load(readers);
+                     var view = index.getView()) {
+                    var inline = (InlineAffineInt8Vectors) index.getFeatures().get(FeatureId.INLINE_AINT8_VECTORS);
+                    var query = data.get(0);
+                    var reranker = inline.rerankerFor(query, vsf, view);
+                    byte[] queryRow = quantization.encode(query).row;
+                    for (int node = 0; node < n; node += 17) {
+                        assertEquals(vsf + " node " + node,
+                                quantization.similarity(queryRow, 0, quantization.encode(data.get(node)).row, 0),
+                                reranker.similarityTo(node), 0f);
+                    }
+                    assertThrows(IllegalArgumentException.class, () -> inline.rerankerFor(query, other, view));
+                }
+                var mismatched = new OnDiskGraphIndexWriter.Builder(graph, dir.resolve("mismatched-" + vsf))
+                        .with(new InlineAffineInt8Vectors(quantization(data, dimension, other)));
+                assertThrows(IllegalArgumentException.class, mismatched::build);
+            }
+        } finally {
+            TestUtil.deleteQuietly(dir);
+        }
     }
 
     @Test

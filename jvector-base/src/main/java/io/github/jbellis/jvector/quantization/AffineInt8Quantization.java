@@ -169,7 +169,8 @@ public final class AffineInt8Quantization implements VectorCompressor<AffineInt8
     /**
      * Quantizes {@code v} into the row at {@code row[offset, offset + rowBytes())}.
      *
-     * @throws IllegalArgumentException for a vector of the wrong dimension, with a non-finite value, or (COSINE) zero
+     * @throws IllegalArgumentException for a vector of the wrong dimension, with a non-finite value or values whose range
+     *                                  overflows a float, or (COSINE) zero
      */
     void quantize(VectorFloat<?> v, byte[] row, int offset) {
         if (v.length() != dimension) {
@@ -194,6 +195,10 @@ public final class AffineInt8Quantization implements VectorCompressor<AffineInt8
         if (!Float.isFinite(min) || !Float.isFinite(max)) throw new IllegalArgumentException("vector has a non-finite value");
         float o = (min + max) / 2;
         float t = (max - min) / 254;
+        // Finite values can still overflow here, when they are near the float limit.
+        if (!Float.isFinite(o) || !Float.isFinite(t)) {
+            throw new IllegalArgumentException("vector values span more than a float can hold");
+        }
         long sum = 0, squares = 0;
         double meanDot = 0;
         if (t > 0) {
