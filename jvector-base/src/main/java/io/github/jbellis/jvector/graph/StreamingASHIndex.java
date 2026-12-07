@@ -133,6 +133,9 @@ public final class StreamingASHIndex extends AbstractTrainedStreamingIndex<Mutab
                                               Function<BuildScoreProvider, GraphIndexBuilder> builders,
                                               Options options) {
         Objects.requireNonNull(options, "options");
+        AsymmetricHashing.projectedDimensions(vectors.dimension(), encodedBits, bitsPerDimension);
+        if (options.optimizer != AsymmetricHashing.ITQ && options.optimizer != AsymmetricHashing.RANDOM)
+            throw new IllegalArgumentException("Unknown optimizer " + options.optimizer);
         return new StreamingASHIndex(vectors, similarity, builders, null, encodedBits, bitsPerDimension, options);
     }
 

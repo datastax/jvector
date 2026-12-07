@@ -131,6 +131,24 @@ public class TestStreamingASHIndex extends RandomizedTest {
     }
 
     @Test
+    public void coldStartRejectsSettingsTrainingWouldReject() {
+        var source = new ListRandomAccessVectorValues(vectors(10, 1), DIM);
+        var options = new StreamingASHIndex.Options();
+        int header = AsymmetricHashing.HEADER_BITS;
+        assertThrows(IllegalArgumentException.class,
+                () -> StreamingASHIndex.coldStart(source, DOT, header + 24, 0, builders(), options));
+        assertThrows(IllegalArgumentException.class,
+                () -> StreamingASHIndex.coldStart(source, DOT, header + 30, 10, builders(), options));
+        assertThrows(IllegalArgumentException.class, // payload not a multiple of the bits per dimension
+                () -> StreamingASHIndex.coldStart(source, DOT, header + 25, 2, builders(), options));
+        assertThrows(IllegalArgumentException.class, // more projected dimensions than the vectors have
+                () -> StreamingASHIndex.coldStart(source, DOT, header + 2 * (DIM + 1), 2, builders(), options));
+        options.optimizer = 0;
+        assertThrows(IllegalArgumentException.class,
+                () -> StreamingASHIndex.coldStart(source, DOT, encodedBits(2), 2, builders(), options));
+    }
+
+    @Test
     public void aColdIndexSwitchesToITQCodesAtItsTrainingCount() {
         var data = vectors(3000, 1);
         var queries = vectors(30, 2);
