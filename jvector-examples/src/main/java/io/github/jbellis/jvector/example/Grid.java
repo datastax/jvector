@@ -46,6 +46,7 @@ import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
+import io.github.jbellis.jvector.quantization.AffineInt8Quantization;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.ASHVectors;
 import io.github.jbellis.jvector.quantization.MutableASHVectors;
@@ -950,7 +951,8 @@ public class Grid {
                                                     ConstructionMetrics metrics, java.util.concurrent.ForkJoinPool pool) {
         if (compressor == null) return null;
         String quantType = compressor instanceof AsymmetricHashing ? "ASH"
-                : compressor instanceof ProductQuantization ? "PQ" : "BQ";
+                : compressor instanceof ProductQuantization ? "PQ"
+                : compressor instanceof AffineInt8Quantization ? "AINT8" : "BQ";
         return metrics.index(quantType).timeEncode(() -> compressor.encodeAll(vectors, pool));
     }
 
@@ -1256,6 +1258,7 @@ public class Grid {
         if (cp instanceof CompressorParameters.BQParameters) return "BQ";
         if (cp instanceof CompressorParameters.ASHParameters) return "ASH";
         if (cp instanceof CompressorParameters.NVQParameters) return "NVQ";
+        if (cp instanceof CompressorParameters.AINT8Parameters) return "AINT8";
         // Unknown/unsupported type for quant timing purposes
         return null;
     }

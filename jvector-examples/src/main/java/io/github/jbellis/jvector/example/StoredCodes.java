@@ -20,6 +20,7 @@ import io.github.jbellis.jvector.disk.BufferedRandomAccessWriter;
 import io.github.jbellis.jvector.disk.ReaderSupplierFactory;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.quantization.ASHVectors;
+import io.github.jbellis.jvector.quantization.AffineInt8Vectors;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
 import io.github.jbellis.jvector.quantization.PQVectors;
 
@@ -39,6 +40,8 @@ final class StoredCodes {
     private static final int FORMAT = 1;
     /** PQ codes, stored only by a streaming index, which searches with the codes it built. */
     private static final int PQ_FORMAT = 2;
+    /** AINT8 rows, stored only by a streaming index, which searches with the rows it built. */
+    private static final int AINT8_FORMAT = 3;
 
     private StoredCodes() {}
 
@@ -76,11 +79,12 @@ final class StoredCodes {
     }
 
     /**
-     * Whether codes of this type can be stored: ASH codes, and also PQ codes when the index built them itself, as a
-     * streaming index does.
+     * Whether codes of this type can be stored: ASH codes, and also PQ codes and AINT8 rows when the index built them
+     * itself, as a streaming index does.
      */
     static boolean supports(CompressedVectors codes, boolean builtByIndex) {
-        return codes instanceof ASHVectors || builtByIndex && codes instanceof PQVectors;
+        return codes instanceof ASHVectors
+                || builtByIndex && (codes instanceof PQVectors || codes instanceof AffineInt8Vectors);
     }
 
     /** Writes {@code codes} beside {@code index} and returns the seconds it took. */
@@ -89,7 +93,8 @@ final class StoredCodes {
         Path path = pathFor(index);
         try (var out = new BufferedRandomAccessWriter(path)) {
             out.writeInt(MAGIC);
-            out.writeInt(codes instanceof PQVectors ? PQ_FORMAT : FORMAT);
+            out.writeInt(codes instanceof PQVectors ? PQ_FORMAT
+                    : codes instanceof AffineInt8Vectors ? AINT8_FORMAT : FORMAT);
             codes.write(out, OnDiskGraphIndex.CURRENT_VERSION);
         }
         double seconds = (System.nanoTime() - start) / 1e9;
@@ -121,11 +126,12 @@ final class StoredCodes {
         long start = System.nanoTime();
         try (var supplier = ReaderSupplierFactory.open(path); var in = supplier.get()) {
             int format = in.readInt() == MAGIC ? in.readInt() : -1;
-            if (format != FORMAT && format != PQ_FORMAT) {
+            if (format != FORMAT && format != PQ_FORMAT && format != AINT8_FORMAT) {
                 System.out.printf("Ignoring %s: not a codes file this version reads%n", path.getFileName());
                 return null;
             }
-            CompressedVectors codes = format == FORMAT ? ASHVectors.load(in) : PQVectors.load(in);
+            CompressedVectors codes = format == FORMAT ? ASHVectors.load(in)
+                    : format == PQ_FORMAT ? PQVectors.load(in) : AffineInt8Vectors.load(in);
             if (codes.count() != nodes) {
                 System.out.printf("Ignoring %s: %d codes for an index of %d nodes%n", path.getFileName(), codes.count(), nodes);
                 return null;

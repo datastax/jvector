@@ -20,6 +20,7 @@ import io.github.jbellis.jvector.disk.RandomAccessReader;
 import io.github.jbellis.jvector.example.benchmarks.datasets.DataSet;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.RemappedRandomAccessVectorValues;
+import io.github.jbellis.jvector.quantization.AffineInt8Quantization;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.BinaryQuantization;
 import io.github.jbellis.jvector.quantization.NVQuantization;
@@ -132,6 +133,58 @@ public abstract class CompressorParameters {
         @Override
         public boolean supportsCaching() {
             return true;
+        }
+    }
+
+    /** Affine INT8 (AINT8) rows, centered on the mean of an evenly spaced sample of the base vectors. */
+    public static class AINT8Parameters extends CompressorParameters {
+        private final int meanSample;
+
+        public AINT8Parameters(int meanSample) {
+            this.meanSample = meanSample;
+        }
+
+        /** Vectors whose mean centers the rows. */
+        public int meanSample() {
+            return meanSample;
+        }
+
+        @Override
+        public VectorCompressor<?> computeCompressor(DataSet ds) {
+            return quantization(ds.getBaseRavv(), ds.getSimilarityFunction(), meanSample);
+        }
+
+        /** Rows for {@code vectors}, centered on the mean of up to {@code meanSample} of them, evenly spaced. */
+        public static AffineInt8Quantization quantization(RandomAccessVectorValues vectors,
+                                                          VectorSimilarityFunction similarity, int meanSample) {
+            int n = Math.min(meanSample, vectors.size());
+            int[] ordinals = new int[n];
+            for (int i = 0; i < n; i++) ordinals[i] = (int) ((long) i * vectors.size() / n);
+            return new AffineInt8Quantization(vectors.dimension(), similarity,
+                    AffineInt8Quantization.meanOf(vectors, ordinals, similarity));
+        }
+
+        @Override
+        public String idStringFor(DataSet ds) {
+            return String.format("AINT8_%s_%d", ds.getName(), meanSample);
+        }
+
+        @Override
+        public VectorCompressor<?> loadCompressor(RandomAccessReader in) throws IOException {
+            return AffineInt8Quantization.load(in);
+        }
+
+        @Override
+        public boolean supportsCaching() {
+            return true;
+        }
+
+        @Override
+        public void validateFor(DataSet ds, boolean fused, String ashConstructionMode) {
+            if (meanSample < 1) throw new IllegalArgumentException("AINT8 meanSample must be positive");
+            if (fused) {
+                throw new IllegalArgumentException("AINT8 rows are never fused into the index; use fusedGraph No");
+            }
         }
     }
 

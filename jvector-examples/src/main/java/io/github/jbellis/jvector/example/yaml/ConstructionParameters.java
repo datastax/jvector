@@ -53,9 +53,9 @@ public class ConstructionParameters extends CommonParameters {
      */
     public Boolean streaming;
     /**
-     * ASH and PQ streaming only: vectors a cold index scores exactly before it trains its model on a sample of them,
-     * or 0 to start with the construction compressor's model. For PQ, 0 or at least the PQ {@code k}. None streaming
-     * builds omit it or use 0.
+     * ASH, PQ and AINT8 streaming only: vectors a cold index scores exactly before it trains its model on a sample of
+     * them, or 0 to start with the construction compressor's model. For PQ, 0 or at least the PQ {@code k}. None
+     * streaming builds omit it or use 0.
      */
     public List<Integer> coldStartSize;
 
@@ -76,10 +76,11 @@ public class ConstructionParameters extends CommonParameters {
         }
         if (Boolean.TRUE.equals(streaming)) {
             if (compression == null || compression.size() != 1 || compression.get(0) == null
-                    || !List.of("ASH", "PQ", "None").contains(compression.get(0).type)) {
-                throw new IllegalArgumentException("construction.streaming requires a single ASH, PQ or None construction.compression");
+                    || !List.of("ASH", "PQ", "AINT8", "None").contains(compression.get(0).type)) {
+                throw new IllegalArgumentException(
+                        "construction.streaming requires a single ASH, PQ, AINT8 or None construction.compression");
             }
-            if ("ASH".equals(compression.get(0).type)) {
+            if (List.of("ASH", "AINT8").contains(compression.get(0).type)) {
                 if (coldStartSize != null) validateSweep("coldStartSize", coldStartSize, value -> value >= 0);
             } else if ("PQ".equals(compression.get(0).type)) {
                 var pq = compression.get(0).parameters;
@@ -92,8 +93,8 @@ public class ConstructionParameters extends CommonParameters {
                     }
                 }
             } else if (coldStartSize != null && coldStartSize.stream().anyMatch(value -> value == null || value != 0)) {
-                throw new IllegalArgumentException("Only ASH and PQ streaming builds start cold: use coldStartSize [0],"
-                        + " or omit it");
+                throw new IllegalArgumentException("Only ASH, PQ and AINT8 streaming builds start cold: use"
+                        + " coldStartSize [0], or omit it");
             }
             if ("inMemory".equals(type) && "NVQ".equals(rerankingType())) {
                 throw new IllegalArgumentException("An inMemory streaming index reranks with the source vectors: use reranking FP32 or None");
