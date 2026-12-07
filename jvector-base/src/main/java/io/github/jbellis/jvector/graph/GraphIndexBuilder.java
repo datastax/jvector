@@ -99,10 +99,20 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     private static final int REPAIR_BATCH = 256;
     /** Batches of fewer orphans are prepared on the calling thread: handing them to the pool costs more than it saves. */
     private static final int MIN_PARALLEL_BATCH = 16;
+    /** Link choices per task when an orphan that searched again has its choices made in parallel. */
+    private static final int CHOICE_CHUNK = 4;
+    /** In a link choice's upper half: the node taking the edge has a free slot, so nothing is evicted. */
+    private static final int FREE_SLOT = -2;
     /** Nodes per task when a walk frontier is expanded in parallel; smaller frontiers are expanded on the calling thread. */
     private static final int WALK_CHUNK = 256;
 
     private final Random rng;
+
+    /**
+     * Whether the orphan repair uses the link choices made alongside its parallel searches; tests turn this off to
+     * check that the graph is the same when every choice is made as its edge is added.
+     */
+    boolean reuseLinkChoices = true;
 
     private static BuildScoreProvider getBuildScoreProvider(RandomAccessVectorValues vectorValues, VectorSimilarityFunction similarityFunction) {
         CompressionType type = resolveJmxBuildCompressionType();
@@ -728,6 +738,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                     }
                     newBuilder.graph.connectNode(lvl, i, newNeighbors);
                 }
+                sf.release();
 
                 // connectNode alone leaves the node's completion time at its CompletionTracker
                 // default (Integer.MAX_VALUE), which makes ConcurrentGraphIndexView.getNeighborsIterator
@@ -998,15 +1009,17 @@ public class GraphIndexBuilder implements Closeable, Accountable {
             return;
         }
 
-        // The searches and diversity selections only read the graph, so each batch runs them in parallel against the
-        // nodes marked before it; the edges are then added one orphan at a time, as tree safety requires. A candidate
-        // stays marked and keeps its tree edges, and each edge is checked against the candidate's list when added.
-        // Only a node that took an edge in the batch can lead a search to nodes marked since, or lose an edge: an
-        // orphan whose results include one searches again, so nearby orphans find each other (and do not all bridge
-        // from the same nodes) as they would one at a time.
+        // The searches, diversity selections and eviction choices only read the graph, so each batch runs them in
+        // parallel against the nodes marked before it; the edges are then added one orphan at a time, as tree safety
+        // requires. A candidate stays marked and keeps its tree edges, and each edge is checked against the
+        // candidate's list when added. Only a node that took an edge in the batch can lead a search to nodes marked
+        // since, or lose an edge: an orphan whose results include one searches again, so nearby orphans find each
+        // other (and do not all bridge from the same nodes) as they would one at a time, and a choice made for a node
+        // that took an edge is made again when used.
         int reinserted = 0, unrepaired = 0, searchedAgain = 0;
         var candidates = new NodeArray[REPAIR_BATCH];
         var selected = new FixedBitSet[REPAIR_BATCH];
+        var choices = new LinkChoices[REPAIR_BATCH];
         for (int start = 0; start < count; start += REPAIR_BATCH) {
             int[] batch = orphans;
             int from = start, n = Math.min(REPAIR_BATCH, count - start);
@@ -1017,6 +1030,10 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 } else {
                     candidates[i] = searchMarked(level, node, visited, saturated);
                     selected[i] = selectDiverse(level, candidates[i], diversity);
+                    if (choices[i] == null) {
+                        choices[i] = new LinkChoices(graph.maxDegree());
+                    }
+                    chooseEvictions(level, node, candidates[i], selected[i], visited, parent, choices[i], false, null);
                 }
             };
             if (n < MIN_PARALLEL_BATCH) {
@@ -1037,9 +1054,11 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 if (anyMember(found, linked)) {
                     found = searchMarked(level, node, visited, saturated);
                     diverse = selectDiverse(level, found, diversity);
+                    chooseEvictions(level, node, found, diverse, visited, parent, choices[i], true, farther);
                     searchedAgain++;
                 }
-                if (reinsertTreeSafe(level, node, found, diverse, visited, saturated, linked, parent, diversity, farther)) {
+                if (reinsertTreeSafe(level, node, found, diverse, visited, saturated, linked, parent, diversity,
+                                     choices[i], farther)) {
                     reinserted++;
                     walk(level, node, visited, parent);
                 } else {
@@ -1119,7 +1138,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      */
     private boolean reinsertTreeSafe(int level, int node, NodeArray candidates, FixedBitSet selected,
                                      AtomicFixedBitSet visited, FixedBitSet saturated, FixedBitSet linked, int[] parent,
-                                     VamanaDiversityProvider diversity, Farther farther) {
+                                     VamanaDiversityProvider diversity, LinkChoices choices, Farther farther) {
         // The orphan's own out-neighbors were found with the vector it was inserted with, so they suit it even when a
         // search for its stored (possibly compressed) vector lands elsewhere. Until one takes an edge, each may evict.
         // A marked out-neighbor is also already a way back out of the orphan's group.
@@ -1131,8 +1150,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 continue;
             }
             hasExit = true;
-            float score = scoreProvider.diversityScoreFunctionFor(node).similarityTo(neighbor);
-            if (linkTreeSafe(level, neighbor, node, score, visited, parent, first < 0, farther)) {
+            float score = neighborScore(node, neighbor, choices);
+            if (linkTreeSafe(level, neighbor, node, score, visited, parent, first < 0, linked, choices, farther)) {
                 linked.set(neighbor);
                 if (first < 0) {
                     first = neighbor;
@@ -1142,7 +1161,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         // The search's neighborhood gets its own forced link, so the orphan is also reachable from the region a search
         // for it reaches, independent of its own neighbors.
         var takers = new NodeArray(4); // grows: every node that takes an edge here gets an exit back
-        int fromSearch = linkCandidates(level, node, candidates, selected, visited, parent, linked, takers, farther);
+        int fromSearch = linkCandidates(level, node, candidates, selected, visited, parent, linked, takers, choices,
+                                        farther);
         if (first < 0) {
             first = fromSearch;
         }
@@ -1156,7 +1176,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
             }
             candidates = searchMarked(level, node, visited, saturated);
             first = linkCandidates(level, node, candidates, selectDiverse(level, candidates, diversity), visited,
-                                   parent, linked, takers, farther);
+                                   parent, linked, takers, choices, farther);
         }
         if (first < 0) {
             return false;
@@ -1202,11 +1222,11 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      */
     private int linkCandidates(int level, int node, NodeArray candidates, FixedBitSet selected,
                                AtomicFixedBitSet visited, int[] parent, FixedBitSet linked, NodeArray takers,
-                               Farther farther) {
+                               LinkChoices choices, Farther farther) {
         int first = -1;
         for (int i = 0; i < candidates.size(); i++) {
             if (selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), visited,
-                                                parent, first < 0, farther)) {
+                                                parent, first < 0, linked, choices, farther)) {
                 linked.set(candidates.getNode(i));
                 takers.insertSorted(candidates.getNode(i), candidates.getScore(i));
                 if (first < 0) {
@@ -1217,7 +1237,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         // no diverse candidate could take an edge (small or fragmented graphs): any other search result
         for (int i = 0; first < 0 && i < candidates.size(); i++) {
             if (!selected.get(i) && linkTreeSafe(level, candidates.getNode(i), node, candidates.getScore(i), visited,
-                                                 parent, true, farther)) {
+                                                 parent, true, linked, choices, farther)) {
                 linked.set(candidates.getNode(i));
                 takers.insertSorted(candidates.getNode(i), candidates.getScore(i));
                 first = candidates.getNode(i);
@@ -1256,17 +1276,77 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      * Adds {@code from -> node} in {@code level} without removing a walk-tree edge: into a free slot, else in place
      * of the farthest non-tree neighbor that {@code node} makes redundant under the alpha rule, as diversity pruning
      * would. Only when {@code mustLink} (the node has no link yet) does it fall back to the farthest non-tree neighbor.
+     * The choice comes from {@code choices} when it was made for {@code from} in this batch and {@code from} has
+     * taken no edge since (it is not {@code linked}); otherwise it is made here. A stored choice is still the one made
+     * here because, within a batch, a marked node's list changes only when it takes an edge in this method (an
+     * orphan's exits change only the orphan's list), and a node's walk parent is written once, when the node is first
+     * reached: so a marked node that has taken no edge keeps the list and tree children its choice was made from.
+     * An assert checks the part that is cheap to check: a stored choice's edge is added.
+     */
+    private boolean linkTreeSafe(int level, int from, int node, float score, AtomicFixedBitSet visited, int[] parent,
+                                 boolean mustLink, FixedBitSet linked, LinkChoices choices, Farther farther) {
+        int c = !reuseLinkChoices || linked.get(from) ? -1 : choices.indexOf(from);
+        long choice;
+        if (c >= 0) {
+            choice = choices.choices[c];
+        } else if (linked.get(from) && links(level, from, node)) {
+            return false; // took this node earlier in the same reinsertion: nothing to choose
+        } else {
+            choice = linkChoice(level, from, node, visited, parent, farther);
+        }
+        int evict = (int) (choice >> 32);
+        if (evict == FREE_SLOT) {
+            boolean added = graph.replaceEdge(level, from, -1, node, score);
+            assert added || c < 0 : "a stored link choice is stale";
+            return added;
+        }
+        if (evict < 0 && mustLink) {
+            evict = (int) choice; // the fallback
+        }
+        if (evict < 0) {
+            return false;
+        }
+        boolean added = graph.replaceEdge(level, from, evict, node, score);
+        assert added || c < 0 : "a stored link choice is stale";
+        return added;
+    }
+
+    /**
+     * {@code node}'s diversity score to its marked out-neighbor: the score stored when its choices were made, if the
+     * neighbor was marked then, else scored here (an entry made for a search result stores no score).
+     */
+    private float neighborScore(int node, int neighbor, LinkChoices choices) {
+        int c = choices.indexOf(neighbor);
+        if (c >= 0 && !Float.isNaN(choices.scores[c])) {
+            return choices.scores[c];
+        }
+        return scoreProvider.diversityScoreFunctionFor(node).similarityTo(neighbor);
+    }
+
+    /** Whether {@code from} already has the edge {@code from -> node} in {@code level}. */
+    private boolean links(int level, int from, int node) {
+        for (var it = graph.getNeighborsIterator(level, from); it.hasNext(); ) {
+            if (it.nextInt() == node) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * How {@link #linkTreeSafe} would add {@code from -> node} in {@code level} given {@code from}'s list now: the
+     * neighbor to evict for being redundant (or -1, or {@link #FREE_SLOT}) in the upper half, and the farthest
+     * non-tree neighbor (or -1), the fallback when the node must link, in the lower half. Only reads the graph.
      * <p>
      * <b>Never hold two diversity score functions at once:</b> a build score provider may give each thread one function
      * and repoint it on the thread's next {@code diversityScoreFunctionFor} call (PQ build scores do), so a function
      * taken earlier would then score from the wrong node. {@code from}'s scores are therefore all taken first, and
      * {@code node}'s function only afterwards, in {@link #redundantFarthest}.
      */
-    private boolean linkTreeSafe(int level, int from, int node, float score, AtomicFixedBitSet visited,
-                                 int[] parent, boolean mustLink, Farther farther) {
+    private long linkChoice(int level, int from, int node, AtomicFixedBitSet visited, int[] parent, Farther farther) {
         var it = graph.getNeighborsIterator(level, from);
         if (it.size() < graph.getDegree(level)) {
-            return graph.replaceEdge(level, from, -1, node, score);
+            return (long) FREE_SLOT << 32;
         }
         // compare in one score space: the diversity scores from "from", as pruning does
         var fromSf = scoreProvider.diversityScoreFunctionFor(from);
@@ -1288,11 +1368,91 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 farther.add(neighbor, s);
             }
         }
-        int evict = redundantFarthest(node, farther);
-        if (evict < 0 && mustLink) {
-            evict = fallback;
+        return ((long) redundantFarthest(node, farther) << 32) | (fallback & 0xFFFFFFFFL);
+    }
+
+    /**
+     * Makes, for the unmarked {@code node}, the link choices of its marked out-neighbors (with its scores to them) and
+     * of its {@code selected} candidates. Choosing scores each full list against the node, most of a repair's work,
+     * while adding the edges must run one orphan at a time, so the choices are made beforehand: alongside other
+     * orphans' searches, or, for an orphan that searched {@code again}, for its new candidates only, split across the
+     * pool when there are many. Its earlier choices stay: one for a node that has not taken an edge since is still
+     * the choice linkTreeSafe would make, and one for a node that has is not used. {@code farther} is the calling
+     * thread's scratch when searching {@code again} (the thread adding edges), and null on a pool thread.
+     */
+    private void chooseEvictions(int level, int node, NodeArray candidates, FixedBitSet selected,
+                                 AtomicFixedBitSet visited, int[] parent, LinkChoices choices, boolean again,
+                                 Farther farther) {
+        if (!again) {
+            choices.count = 0;
+            // the node's scores first, then the other functions (see linkChoice: never hold two at once)
+            var nodeSf = scoreProvider.diversityScoreFunctionFor(node);
+            for (var it = graph.getNeighborsIterator(level, node); it.hasNext(); ) {
+                int neighbor = it.nextInt();
+                if (visited.get(neighbor)) {
+                    choices.add(neighbor, nodeSf.similarityTo(neighbor));
+                }
+            }
         }
-        return evict >= 0 && graph.replaceEdge(level, from, evict, node, score);
+        int first = again ? choices.count : 0;
+        for (int i = 0; i < candidates.size(); i++) {
+            int candidate = candidates.getNode(i);
+            if (selected.get(i) && choices.indexOf(candidate) < 0) {
+                choices.add(candidate, Float.NaN);
+            }
+        }
+        int count = choices.count;
+        if (again && count - first >= MIN_PARALLEL_BATCH) {
+            // a few targets per task, so each task allocates one scratch rather than one per target
+            int chunks = (count - first + CHOICE_CHUNK - 1) / CHOICE_CHUNK;
+            parallelExecutor.submit(() -> IntStream.range(0, chunks).parallel().forEach(k -> {
+                var scratch = new Farther(graph.maxDegree());
+                for (int c = first + k * CHOICE_CHUNK, end = Math.min(count, c + CHOICE_CHUNK); c < end; c++) {
+                    choices.choices[c] = linkChoice(level, choices.targets[c], node, visited, parent, scratch);
+                }
+            })).join();
+        } else if (first < count) {
+            var scratch = farther != null ? farther : new Farther(graph.maxDegree());
+            for (int c = first; c < count; c++) {
+                choices.choices[c] = linkChoice(level, choices.targets[c], node, visited, parent, scratch);
+            }
+        }
+    }
+
+    /**
+     * One orphan's link choices (see {@link #linkChoice}), made before its edges are added, with its scores to its
+     * marked out-neighbors. Reused for the orphan in the same batch slot of each later batch in the layer.
+     */
+    private static final class LinkChoices {
+        int[] targets;
+        long[] choices;
+        float[] scores;
+        int count;
+
+        LinkChoices(int capacity) {
+            targets = new int[2 * capacity];
+            choices = new long[2 * capacity];
+            scores = new float[2 * capacity];
+        }
+
+        void add(int target, float score) {
+            if (count == targets.length) {
+                targets = Arrays.copyOf(targets, 2 * count);
+                choices = Arrays.copyOf(choices, 2 * count);
+                scores = Arrays.copyOf(scores, 2 * count);
+            }
+            targets[count] = target;
+            scores[count++] = score;
+        }
+
+        int indexOf(int target) {
+            for (int i = 0; i < count; i++) {
+                if (targets[i] == target) {
+                    return i;
+                }
+            }
+            return -1;
+        }
     }
 
     /**
@@ -1406,6 +1566,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                     gs.searchOneLayer(ssp, 1, Float.NEGATIVE_INFINITY, lvl, acceptedBits);
                 }
                 gs.setEntryPointsFromPreviousLayer();
+                ssp.release(); // the searcher ends only the provider it was initialized with
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -1489,7 +1650,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      *
      * @param node the node ID to add
      * @param searchScoreProvider a SearchScoreProvider corresponding to the vector to add.
-     *                            It needs to be compatible with the BuildScoreProvider provided to the constructor
+     *                            It needs to be compatible with the BuildScoreProvider provided to the constructor.
+     *                            The insertion's search owns it: its score functions must not be used afterwards
      * @return an estimate of the number of extra bytes used by the graph after adding the given node
      */
     public long addGraphNode(int node, SearchScoreProvider searchScoreProvider) {
@@ -1654,6 +1816,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                         }
                     }
 
+                    sf.release();
                     // remove edges to deleted nodes and add the new connections, maintaining diversity
                     graph.replaceDeletedNeighbors(level, node, toDelete, candidates);
                 });
@@ -1837,6 +2000,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                     float score = in.readFloat();
                     ca.addInOrder(neighbor, sf.similarityTo(neighbor));
                 }
+                searchProvider.release();
                 graph.connectNode(level, nodeId, ca);
                 nodeLevelMap.put(nodeId, level);
             }
@@ -1879,6 +2043,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 int neighbor = in.readInt();
                 ca.addInOrder(neighbor, sf.similarityTo(neighbor));
             }
+            searchProvider.release();
             graph.connectNode(0, nodeId, ca);
             graph.markComplete(new NodeAtLevel(0, nodeId));
         }

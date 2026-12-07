@@ -120,11 +120,30 @@ final class PQDiversityDecoder {
         return function;
     }
 
-    /** This thread's scratch, created again once no build holds it. */
-    private static Scratch scratch() {
+    /** This thread's scratch: see {@link #missingScratch} when its thread-local entry is gone. */
+    private Scratch scratch() {
         var ref = SCRATCH.get();
         Scratch scratch = ref == null ? null : ref.get();
-        if (scratch == null) SCRATCH.set(new WeakReference<>(scratch = new Scratch()));
+        return scratch != null ? scratch : missingScratch();
+    }
+
+    /**
+     * The thread's scratch when its thread-local entry is gone. A pool may erase its threads' locals between tasks (the
+     * JDK 25 common pool does), so this decoder's own scratch for the thread is taken back first: otherwise every erase
+     * would make a new one, which this decoder would also keep until the thread exits. Once no build holds the
+     * scratch, it is made again.
+     */
+    private Scratch missingScratch() {
+        var thread = Thread.currentThread();
+        Scratch scratch = null;
+        for (var s : scratches) {
+            if (s.thread == thread) {
+                scratch = s;
+                break;
+            }
+        }
+        if (scratch == null) scratch = new Scratch();
+        SCRATCH.set(new WeakReference<>(scratch));
         return scratch;
     }
 

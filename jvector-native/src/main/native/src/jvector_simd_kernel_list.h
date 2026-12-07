@@ -103,6 +103,8 @@
     KERNEL_ENTRY(void, calculate_partial_sums_self_magnitude_f32, (const float *codebook, int codebookIndex, size_t size, int clusterCount, float *partialSums), (codebook, codebookIndex, size, clusterCount, partialSums)) \
     /* The whole PQ query table from transposed codebooks (dot != 0: dot product, else squared distance). */ \
     KERNEL_ENTRY(void, calculate_partial_sums_transposed_f32, (const float *transposed, const int *subspaceSizes, const int *subspaceOffsets, int subspaceCount, int clusterCount, const float *query, const float *center, int dot, float *partialSums), (transposed, subspaceSizes, subspaceOffsets, subspaceCount, clusterCount, query, center, dot, partialSums)) \
+    /* PQ codes for one point from transposed codebooks; returns the sum of the chosen squared distances. */ \
+    KERNEL_ENTRY(float, closest_centroids_transposed_f32, (const float *transposed, const int *subspaceSizes, const int *subspaceOffsets, int subspaceCount, int clusterCount, const float *point, const float *center, unsigned char *codes), (transposed, subspaceSizes, subspaceOffsets, subspaceCount, clusterCount, point, center, codes)) \
     /* ASH preparation and exact packed construction scoring; synchronous leaf calls. */ \
     KERNEL_ENTRY(void, ash_project_f32, (const float *matrix, const float *query, int rows, int cols, float *out), (matrix, query, rows, cols, out)) \
     KERNEL_ENTRY(void, ash_project_batch_f32, (const float *matrix, const float *inputs, int rows, int cols, int count, float *out), (matrix, inputs, rows, cols, count, out)) \

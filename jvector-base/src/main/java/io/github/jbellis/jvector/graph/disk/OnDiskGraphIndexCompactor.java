@@ -2342,6 +2342,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         pq.calculatePartialSums(q, f, partialSums);
         final ByteSequence<?> code = vectorTypeSupport.createByteSequence(cache.codeSize());
         final byte[] codeBytes = code.get() instanceof byte[] ? (byte[]) code.get() : new byte[cache.codeSize()];
+        final int[] gatherScratch = VectorUtil.gatherScratch(); // this thread's, as the search using it
         final float constant = dotConstant;
         return node -> {
             // Dead nodes have no merged ordinal (and no cached code); the search may still
@@ -2354,7 +2355,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             if (codeBytes != code.get()) {
                 for (int m = 0; m < msub; m++) code.set(m, codeBytes[m]);
             }
-            float sum = VectorUtil.assembleAndSum(partialSums, clusters, code, 0, msub);
+            float sum = VectorUtil.assembleAndSum(partialSums, clusters, code, 0, msub, gatherScratch);
             return dot ? (1 + sum + constant) / 2 : 1 / (1 + sum);
         };
     }

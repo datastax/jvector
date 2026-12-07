@@ -422,6 +422,29 @@ public final class VectorUtil {
     return impl.assembleAndSum(data, dataBase, dataOffsets, dataOffsetsOffset, dataOffsetsLength);
   }
 
+  /**
+   * The calling thread's gather scratch for the overloads that take one: get it once per scorer that stays on this
+   * thread. May be null when the provider needs none. A scorer that may move to another thread borrows its own
+   * ({@link #gatherScratchLength}).
+   */
+  public static int[] gatherScratch() {
+    return impl.gatherScratch();
+  }
+
+  /** The length of a gather scratch for the overloads that take one, or 0 when the provider needs none. */
+  public static int gatherScratchLength() {
+    return impl.gatherScratchLength();
+  }
+
+  /**
+   * As {@link #assembleAndSum(VectorFloat, int, ByteSequence, int, int)}, gathering through {@code scratch} (from
+   * {@link #gatherScratch}). Hot callers pass it in: a per-thread lookup inside the kernel deoptimizes it when a new
+   * thread first calls it.
+   */
+  public static float assembleAndSum(VectorFloat<?> data, int dataBase, ByteSequence<?> dataOffsets, int dataOffsetsOffset, int dataOffsetsLength, int[] scratch) {
+    return impl.assembleAndSum(data, dataBase, dataOffsets, dataOffsetsOffset, dataOffsetsLength, scratch);
+  }
+
   public static int pqCodePairStride(int minWidth, int maxWidth) {
     return impl.pqCodePairStride(minWidth, maxWidth);
   }
@@ -525,15 +548,25 @@ public final class VectorUtil {
     impl.calculatePartialSums(codebook, codebookIndex, size, clusterCount, query, offset, vsf, partialSums);
   }
 
-  public static boolean supportsTransposedPartialSums() {
-    return impl.supportsTransposedPartialSums();
-  }
-
   public static void calculatePartialSumsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
                                                     int clusterCount, VectorFloat<?> query, VectorFloat<?> center,
                                                     VectorSimilarityFunction vsf, VectorFloat<?> partialSums) {
     impl.calculatePartialSumsTransposed(transposed, subspaceSizes, subspaceOffsets, clusterCount, query, center, vsf,
                                         partialSums);
+  }
+
+  /**
+   * PQ-encodes one point from transposed codebooks: see {@link VectorUtilSupport#closestCentroidsTransposed}. Callers
+   * must supply finite centroids; with assertions enabled, the chosen distances are checked, which also catches a
+   * non-finite point (a free check on the returned sum). Returns the sum of the chosen squared distances.
+   */
+  public static float closestCentroidsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
+                                                int clusterCount, VectorFloat<?> point, VectorFloat<?> center,
+                                                ByteSequence<?> codes) {
+    float distance = impl.closestCentroidsTransposed(transposed, subspaceSizes, subspaceOffsets, clusterCount, point,
+                                                     center, codes);
+    assert Float.isFinite(distance);
+    return distance;
   }
 
   public static void calculatePartialSelfMagnitudes(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> partialMagnitudes) {
@@ -564,6 +597,11 @@ public final class VectorUtil {
 
   public static float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude) {
     return impl.pqDecodedCosineSimilarity(encoded, encodedOffset, encodedLength, clusterCount, partialSums, aMagnitude, bMagnitude);
+  }
+
+  /** As the overload without {@code scratch}, gathering through it (see {@link #gatherScratch}). */
+  public static float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude, int[] scratch) {
+    return impl.pqDecodedCosineSimilarity(encoded, encodedOffset, encodedLength, clusterCount, partialSums, aMagnitude, bMagnitude, scratch);
   }
 
   /**

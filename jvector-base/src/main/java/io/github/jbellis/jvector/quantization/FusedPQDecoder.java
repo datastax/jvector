@@ -19,12 +19,11 @@ package io.github.jbellis.jvector.quantization;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.disk.feature.FusedFeature;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.util.ScratchBuffers;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
-import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
-import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.agrona.collections.Int2ObjectHashMap;
 
 /**
@@ -32,17 +31,20 @@ import org.agrona.collections.Int2ObjectHashMap;
  * These decoders use vectors fused into a graph.
  */
 public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFunction {
-    private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
     protected final ProductQuantization pq;
     Int2ObjectHashMap<FusedFeature.InlineSource> hierarchyCachedFeatures;
     protected final VectorFloat<?> query;
     protected final ExactScoreFunction esf;
     // connected to the Graph View by caller
     protected final FusedPQ.PackedNeighbors packedNeighbors;
-    // caller passes this to us for re-use across calls
-    protected final ByteSequence<?> neighborCodes;
-    // decoder state
-    protected final VectorFloat<?> partialSums;
+    // the caller's buffer, or one borrowed for this search when the caller passes none; null once released
+    protected ByteSequence<?> neighborCodes;
+    private final boolean borrowedNeighborCodes;
+    // decoder state; borrowed for this search, null once released
+    protected VectorFloat<?> partialSums;
+    // gather scratch for the decode kernels, borrowed with the table: a search may resume on another thread
+    protected int[] gatherScratch = ScratchBuffers.borrowInts(VectorUtil.gatherScratchLength());
+    private final Thread owner = Thread.currentThread(); // the thread that borrowed them
     protected final VectorSimilarityFunction vsf;
     protected int origin;
 
@@ -56,17 +58,41 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
         this.query = query;
         this.esf = esf;
         this.packedNeighbors = packedNeighbors;
-        this.neighborCodes = neighborCodes;
+        this.borrowedNeighborCodes = neighborCodes == null;
+        this.neighborCodes = neighborCodes != null ? neighborCodes
+                             : ScratchBuffers.borrowBytes(pq.compressedVectorSize() * packedNeighbors.maxDegree());
         this.vsf = vsf;
         this.origin = -1;
 
         // compute partialSums
         // cosine similarity is a special case where we need to compute the squared magnitude of the query
         // in the same loop, so we skip this and compute it in the cosine constructor
-        partialSums = pq.reusablePartialSums();
+        partialSums = pq.borrowPartialSums();
         if (vsf != VectorSimilarityFunction.COSINE) {
             pq.calculateCenteredPartialSums(query, vsf, partialSums);
         }
+    }
+
+    @Override
+    public void release() {
+        VectorFloat<?> table = partialSums;
+        if (table == null) return;
+        partialSums = null;
+        ByteSequence<?> codes = neighborCodes;
+        neighborCodes = null;
+        int[] scratch = gatherScratch;
+        gatherScratch = null;
+        origin = -1;
+        // only to the borrower's free buffers: a thread that closes others' searches would keep their buffers for good
+        if (Thread.currentThread() != owner) return;
+        ScratchBuffers.giveBack(table);
+        ScratchBuffers.giveBack(scratch);
+        if (borrowedNeighborCodes) ScratchBuffers.giveBack(codes);
+    }
+
+    @Override
+    public boolean isReleased() {
+        return partialSums == null;
     }
 
     @Override
@@ -89,7 +115,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
         }
 
         var code2 = (FusedPQ.FusedPQInlineSource) hierarchyCachedFeatures.get(node2);
-        float sim = VectorUtil.assembleAndSum(partialSums, pq.getClusterCount(), code2.getCode());
+        float sim = VectorUtil.assembleAndSum(partialSums, pq.getClusterCount(), code2.getCode(), 0, code2.getCode().length(), gatherScratch);
         return distanceToScore(sim);
     }
 
@@ -99,7 +125,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
             throw new IllegalArgumentException("origin must be the same as the origin used to enable similarityToNeighbor");
         }
         int position = neighborIndex * pq.getSubspaceCount();
-        float sim = VectorUtil.assembleAndSum(partialSums, pq.getClusterCount(), neighborCodes, position, pq.getSubspaceCount());
+        float sim = VectorUtil.assembleAndSum(partialSums, pq.getClusterCount(), neighborCodes, position, pq.getSubspaceCount(), gatherScratch);
         return distanceToScore(sim);
     }
 
@@ -157,27 +183,8 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
                                 ExactScoreFunction esf) {
             super(pq, hierarchyCachedFeatures, query, neighbors, neighborCodes, results, esf, VectorSimilarityFunction.COSINE);
 
-            // this part is not query-dependent, so we can cache it
-            partialSquaredMagnitudes = pq.partialSquaredMagnitudes().updateAndGet(current -> {
-                if (current != null) {
-                    return current;
-                }
-
-                var partialSquaredMagnitudes = vts.createFloatVector(pq.getSubspaceCount() * pq.getClusterCount());
-                for (int m = 0; m < pq.getSubspaceCount(); ++m) {
-                    int size = pq.subvectorSizesAndOffsets[m][0];
-                    var codebook = pq.codebooks[m];
-                    float minPartialMagnitude = Float.POSITIVE_INFINITY;
-                    float maxPartialMagnitude = 0;
-                    for (int j = 0; j < pq.getClusterCount(); ++j) {
-                        var partialMagnitude = VectorUtil.dotProduct(codebook, j * size, codebook, j * size, size);
-                        minPartialMagnitude = Math.min(minPartialMagnitude, partialMagnitude);
-                        maxPartialMagnitude = Math.max(maxPartialMagnitude, partialMagnitude);
-                        partialSquaredMagnitudes.set((m * pq.getClusterCount()) + j, partialMagnitude);
-                    }
-                }
-                return partialSquaredMagnitudes;
-            });
+            // this part is not query-dependent: the model keeps it
+            partialSquaredMagnitudes = pq.partialSquaredMagnitudes();
 
             // compute partialSums
             // As the other decoders: the table and the magnitude of query - globalCentroid, without a centered copy
@@ -195,7 +202,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
             }
 
             var code2 = (FusedPQ.FusedPQInlineSource) hierarchyCachedFeatures.get(node2);
-            float cos = VectorUtil.pqDecodedCosineSimilarity(code2.getCode(), 0, pq.getSubspaceCount(), pq.getClusterCount(), partialSums, partialSquaredMagnitudes, queryMagnitudeSquared);
+            float cos = VectorUtil.pqDecodedCosineSimilarity(code2.getCode(), 0, pq.getSubspaceCount(), pq.getClusterCount(), partialSums, partialSquaredMagnitudes, queryMagnitudeSquared, gatherScratch);
             return distanceToScore(cos);
         }
 
@@ -205,7 +212,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
                 throw new IllegalArgumentException("origin must be the same as the origin used to enable similarityToNeighbor");
             }
             int position = neighborIndex * pq.getSubspaceCount();
-            float cos = VectorUtil.pqDecodedCosineSimilarity(neighborCodes, position, pq.getSubspaceCount(), pq.getClusterCount(), partialSums, partialSquaredMagnitudes, queryMagnitudeSquared);
+            float cos = VectorUtil.pqDecodedCosineSimilarity(neighborCodes, position, pq.getSubspaceCount(), pq.getClusterCount(), partialSums, partialSquaredMagnitudes, queryMagnitudeSquared, gatherScratch);
             return distanceToScore(cos);
         }
 

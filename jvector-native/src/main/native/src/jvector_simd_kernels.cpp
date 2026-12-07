@@ -2565,4 +2565,110 @@ HWY_FLATTEN void calculate_partial_sums_transposed_f32(const float *transposed,
     }
 }
 
+// The nearest centroid of each PQ subspace from transposed codebooks, with the squared distances of
+// calculate_partial_sums_transposed kept in registers instead of a table: four vectors of centroids are in flight,
+// and each lane keeps its smallest distance and that centroid's index (a float, exact up to 2^24), updated only on a
+// strictly smaller distance so it holds the lane's first nearest centroid. The subspace's nearest is the smallest
+// index among the lanes holding the minimum, so equal distances keep the first centroid. Writes one code per
+// subspace and returns the sum of the chosen squared distances (not finite when the point is not).
+template <size_t kLanes>
+HWY_INLINE float closest_centroids_transposed_lanes(const float *transposed,
+                                                    const int *subspaceSizes,
+                                                    const int *subspaceOffsets,
+                                                    int subspaceCount,
+                                                    int clusterCount,
+                                                    const float *point,
+                                                    const float *center,
+                                                    unsigned char *codes)
+{
+    // 128 or 256 bits, never 512: an encode runs between other work on the same core, as in a graph insert, and
+    // dense 512-bit multiply-adds there lower the core's clock for the code that follows.
+    const hn::CappedTag<float, kLanes> df;
+    const size_t N = hn::Lanes(df);
+    const size_t k = static_cast<size_t>(clusterCount);
+    const auto step = hn::Set(df, static_cast<float>(N));
+    float total = 0;
+    for (int m = 0; m < subspaceCount; ++m) {
+        const size_t size = static_cast<size_t>(subspaceSizes[m]);
+        const size_t offset = static_cast<size_t>(subspaceOffsets[m]);
+        const float *t = transposed + k * offset;
+        const float *q = point + offset;
+        const float *mu = center + offset;
+        auto best = hn::Set(df, HUGE_VALF);
+        auto bestIndex = hn::Zero(df);
+        auto index = hn::Iota(df, 0.0f);
+        size_t c = 0;
+        for (; c + 4 * N <= k; c += 4 * N) {
+            auto a0 = hn::Zero(df), a1 = hn::Zero(df), a2 = hn::Zero(df), a3 = hn::Zero(df);
+            const float *row = t + c;
+            for (size_t d = 0; d < size; ++d, row += k) {
+                const auto x = hn::Set(df, q[d] - mu[d]);
+                const auto d0 = hn::Sub(hn::LoadU(df, row), x);
+                const auto d1 = hn::Sub(hn::LoadU(df, row + N), x);
+                const auto d2 = hn::Sub(hn::LoadU(df, row + 2 * N), x);
+                const auto d3 = hn::Sub(hn::LoadU(df, row + 3 * N), x);
+                a0 = hn::MulAdd(d0, d0, a0);
+                a1 = hn::MulAdd(d1, d1, a1);
+                a2 = hn::MulAdd(d2, d2, a2);
+                a3 = hn::MulAdd(d3, d3, a3);
+            }
+            auto lt = hn::Lt(a0, best);
+            best = hn::IfThenElse(lt, a0, best);
+            bestIndex = hn::IfThenElse(lt, index, bestIndex);
+            index = hn::Add(index, step);
+            lt = hn::Lt(a1, best);
+            best = hn::IfThenElse(lt, a1, best);
+            bestIndex = hn::IfThenElse(lt, index, bestIndex);
+            index = hn::Add(index, step);
+            lt = hn::Lt(a2, best);
+            best = hn::IfThenElse(lt, a2, best);
+            bestIndex = hn::IfThenElse(lt, index, bestIndex);
+            index = hn::Add(index, step);
+            lt = hn::Lt(a3, best);
+            best = hn::IfThenElse(lt, a3, best);
+            bestIndex = hn::IfThenElse(lt, index, bestIndex);
+            index = hn::Add(index, step);
+        }
+        for (; c < k; c += N) {
+            const size_t n = std::min(N, k - c);
+            auto a = hn::Zero(df);
+            const float *row = t + c;
+            for (size_t d = 0; d < size; ++d, row += k) {
+                const auto diff = hn::Sub(hn::LoadN(df, row, n), hn::Set(df, q[d] - mu[d]));
+                a = hn::MulAdd(diff, diff, a);
+            }
+            const auto lt = hn::And(hn::Lt(a, best), hn::FirstN(df, n));
+            best = hn::IfThenElse(lt, a, best);
+            bestIndex = hn::IfThenElse(lt, index, bestIndex);
+            index = hn::Add(index, step);
+        }
+        const float min = hn::ReduceMin(df, best);
+        const auto ties = hn::Eq(best, hn::Set(df, min));
+        const float nearest = hn::ReduceMin(df, hn::IfThenElse(ties, bestIndex, hn::Set(df, HUGE_VALF)));
+        codes[m] = static_cast<unsigned char>(static_cast<int>(nearest));
+        total += min;
+    }
+    return total;
+}
+
+// The width Panama uses: 256 bits when the widest subspace has 8 to 15 dimensions, else 128. Each lane sums one
+// centroid's distance in dimension order at either width, so the codes and the sum do not depend on it.
+HWY_FLATTEN float closest_centroids_transposed_f32(const float *transposed,
+                                                   const int *subspaceSizes,
+                                                   const int *subspaceOffsets,
+                                                   int subspaceCount,
+                                                   int clusterCount,
+                                                   const float *point,
+                                                   const float *center,
+                                                   unsigned char *codes)
+{
+    int widest = 0;
+    for (int m = 0; m < subspaceCount; ++m) widest = std::max(widest, subspaceSizes[m]);
+    if (widest >= 8 && widest < 16)
+        return closest_centroids_transposed_lanes<8>(transposed, subspaceSizes, subspaceOffsets, subspaceCount,
+                                                     clusterCount, point, center, codes);
+    return closest_centroids_transposed_lanes<4>(transposed, subspaceSizes, subspaceOffsets, subspaceCount,
+                                                 clusterCount, point, center, codes);
+}
+
 }  // namespace JV_ISA

@@ -58,6 +58,64 @@ public class TestPQClosestCentroid extends RandomizedTest {
         }
     }
 
+    /**
+     * Every provider picks a nearest centroid at each subspace width around the SIMD widths (the Panama encode width
+     * follows the widest subspace), with mixed widths in one model and centroid counts that leave a partial vector.
+     * The encode kernels deliberately do not use the preferred width. Native runs at 128 bits, and Panama at 128 bits
+     * or at 256 bits for 8-15 dimension subspaces: 512-bit multiply-adds between other per-insert work lowered Ice Lake
+     * clocks and slowed graph inserts, and a Panama encode width other than the one the distance kernels use for those
+     * subspaces made the JIT box vectors (32x builds took 30-50% longer).
+     */
+    @Test
+    public void testTransposedEncodingAcrossSubspaceWidths() throws Exception {
+        var providers = new java.util.ArrayList<VectorizationProvider>();
+        providers.add(VectorizationProvider.getInstance());
+        if (ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent()) {
+            providers.add((VectorizationProvider) Class.forName("io.github.jbellis.jvector.vector.PanamaVectorizationProvider")
+                                                       .getConstructor().newInstance());
+        }
+        Random random = new Random(1703);
+        for (var provider : providers) {
+            var vts = provider.getVectorTypeSupport();
+            var support = provider.getVectorUtilSupport();
+            for (int widest = 1; widest <= 17; widest++) {
+                for (int k : new int[]{1, 100, 256}) {
+                    int[] sizes = {widest, Math.max(1, widest - 1), 3};
+                    int[] offsets = {0, sizes[0], sizes[0] + sizes[1]};
+                    int dimension = offsets[2] + sizes[2];
+                    var transposed = vts.createFloatVector(k * dimension);
+                    for (int i = 0; i < transposed.length(); i++) transposed.set(i, random.nextFloat() * 4 - 2);
+                    var center = vts.createFloatVector(dimension);
+                    for (int i = 0; i < dimension; i++) center.set(i, random.nextFloat());
+                    var point = vts.createFloatVector(dimension);
+                    for (int i = 0; i < dimension; i++) point.set(i, random.nextFloat() * 4 - 2);
+                    var codes = vts.createByteSequence(sizes.length);
+                    float total = support.closestCentroidsTransposed(transposed, sizes, offsets, k, point, center, codes);
+                    double expectedTotal = 0;
+                    for (int m = 0; m < sizes.length; m++) {
+                        double best = Double.MAX_VALUE;
+                        for (int c = 0; c < k; c++) best = Math.min(best, distance(transposed, sizes[m], offsets[m], k, c, point, center));
+                        double chosen = distance(transposed, sizes[m], offsets[m], k, Byte.toUnsignedInt(codes.get(m)), point, center);
+                        String where = provider.getClass().getSimpleName() + " widest=" + widest + " k=" + k + " m=" + m;
+                        assertEquals(where, best, chosen, 1e-5 * (1 + best));
+                        expectedTotal += best;
+                    }
+                    assertEquals(expectedTotal, total, 1e-4 * (1 + expectedTotal));
+                }
+            }
+        }
+    }
+
+    private static double distance(VectorFloat<?> transposed, int size, int offset, int k, int c, VectorFloat<?> point,
+                                   VectorFloat<?> center) {
+        double sum = 0;
+        for (int t = 0; t < size; t++) {
+            double d = transposed.get(k * offset + t * k + c) - (point.get(offset + t) - center.get(offset + t));
+            sum += d * d;
+        }
+        return sum;
+    }
+
     @Test
     public void testUnsignedCentroidCodesAndFirstTie() {
         var vts = VectorizationProvider.getInstance().getVectorTypeSupport();

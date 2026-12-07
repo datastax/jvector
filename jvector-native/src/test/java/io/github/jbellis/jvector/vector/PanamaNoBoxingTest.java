@@ -39,8 +39,8 @@ import static org.junit.jupiter.api.Assertions.*;
  * Guards the Panama provider against vectors boxed on the heap. A Vector API value passed to or returned from a
  * method that C2 does not inline becomes a heap object, and in some JVMs a large or deep caller left such calls in
  * place, slowing PQ builds about 2x. The rules checked here: no method takes or returns vectors, and the kernels
- * listed stay above C2's inline limit so they are compiled on their own. The allocation test then measures realistic
- * callers at several depths.
+ * listed stay above C2's inline limit so they are compiled on their own, or within it where a caller relies on
+ * inlining them. The allocation test then measures realistic callers at several depths.
  */
 class PanamaNoBoxingTest {
     private static final int FREQ_INLINE_SIZE = 325;    // C2 FreqInlineSize: never inlined above this
@@ -57,17 +57,17 @@ class PanamaNoBoxingTest {
      * and descriptor (that overload).
      */
     private static final String[] BULK_KERNELS = {
-            "transposedDotSums", "transposedSquareSums", "dotProduct4", "squareDistance4", "cosine4", "dotProductPreferred",
+            "transposedDotSums", "transposedSquareSums", "transposedClosestCentroids", "transposedClosestCentroidsWide", "dotProduct4", "squareDistance4", "cosine4", "dotProductPreferred",
             "dotProductMulti", "tryClosestCentroid", "tryUpdateKMeansDistances", "lutScore", "ashMaskedAdd8",
-            "projectRows", "packedBatch", "projectTile", "halfRows", "ashInt8NeighborhoodEstimates", "ashInt8NeighborhoodWords",
+            "projectRows", "packedGroups", "projectTile", "halfRows", "ashInt8NeighborhoodEstimates", "ashInt8NeighborhoodWords",
             "lutNeighborhoodEstimates", "canonicalLutDot", "ashSymmetricTwoBitRows", "ashSymmetricFourBitRows",
             "ashSymmetricOffsetBinary", "ashMaskedAddFlat", "ashMaskedAdd4",
             "pairDot8", "pairDistance8", "pairDot4", "pairDistance4", "pairDot2", "pairDistance2",
             "pairPadded512", "pairPadded256", "pairPadded128", "pairPadded64", "pairTable512", "pairTable256",
             "closestCentroidsGroup", "closestCentroidsAnisotropicGroup", "updateMinima",
             "ashOffsetBinaryInt8Dot", "ashOffsetBinaryDot1", "ashOffsetBinaryDot1Wide", "ashPreparedDot4", "ashSignMagnitudeDot1",
-            "nvqDotProduct8bit", "nvqSquareL2Distance8bit", "nvqQuantize8bit",
-            "dotProduct(" + VF + "I" + VF + "II)F", "squareDistance(" + VF + "I" + VF + "II)F",
+            "nvqDotProduct8bit", "nvqSquareL2Distance8bit", "nvqQuantize8bit", "nvqUniformLoss",
+            "dotProduct(" + VF + "I" + VF + "II)F", "squareDistance(" + VF + "I" + VF + "II)F", "cosine(" + VF + "I" + VF + "II)F",
             "dotProduct(" + BS + BS + ")F", "squareDistance(" + BS + BS + ")F", "cosine(" + BS + BS + ")F",
             "pqDecodeCompare4", "pqDecodeCompare8", "pqDecodeCompare12", "pqDecodeCompare6", "pqDecodeCompareNarrow",
             "decodeDot4", "decodeDot8", "decodeDot12", "decodeDot6", "decodeDotNarrow",
@@ -80,6 +80,12 @@ class PanamaNoBoxingTest {
             "squareDistanceLE(" + VF + "IJII)F", "squareDistanceBE(" + VF + "IJII)F",
             // Not listed: pqDecode4/8/12/6/Narrow and decode4/8/12/6/Narrow decode one code and stay below the limit; they
             // take and return only arrays, segments and primitives, so inlining them cannot box a vector.
+            // Not listed: the single-vector utilities stay below the limit by design (see PanamaVectorUtilSupport).
+    };
+
+    /** Kernels that must stay small enough to inline, because a caller relies on it: a name, as above. */
+    private static final String[] INLINED_KERNELS = {
+            "pairGatherOneFloat", // diversity scoring calls it for every pair
     };
 
     @Test
@@ -99,13 +105,7 @@ class PanamaNoBoxingTest {
 
     @Test
     void bulkKernelsAreCompiledOnTheirOwn() throws IOException {
-        Map<String, Integer> sizes = new HashMap<>();
-        for (Class<?> c : PANAMA_CLASSES) {
-            for (Method m : methods(c)) {
-                sizes.merge(m.name, m.codeLength, Math::max);
-                sizes.merge(m.name + m.descriptor, m.codeLength, Math::max);
-            }
-        }
+        Map<String, Integer> sizes = kernelSizes();
         List<String> violations = new ArrayList<>();
         for (String name : BULK_KERNELS) {
             Integer size = sizes.get(name);
@@ -115,6 +115,31 @@ class PanamaNoBoxingTest {
         assertTrue(violations.isEmpty(), "Bulk kernels must stay above C2's FreqInlineSize (" + FREQ_INLINE_SIZE
                 + " bytecodes), so they are never inlined into a deep caller where their vector operations can be "
                 + "left as heap-allocating calls: " + violations);
+    }
+
+    @Test
+    void inlinedKernelsStayInlinable() throws IOException {
+        Map<String, Integer> sizes = kernelSizes();
+        List<String> violations = new ArrayList<>();
+        for (String name : INLINED_KERNELS) {
+            Integer size = sizes.get(name);
+            assertNotNull(size, name + " not found");
+            if (size > FREQ_INLINE_SIZE) violations.add(name + ": " + size + " bytecodes");
+        }
+        assertTrue(violations.isEmpty(), "These kernels must stay within C2's FreqInlineSize (" + FREQ_INLINE_SIZE
+                + " bytecodes), because their callers rely on inlining them: " + violations);
+    }
+
+    /** Each method's bytecode length by name (for overloads, the largest) and by name and descriptor. */
+    private static Map<String, Integer> kernelSizes() throws IOException {
+        Map<String, Integer> sizes = new HashMap<>();
+        for (Class<?> c : PANAMA_CLASSES) {
+            for (Method m : methods(c)) {
+                sizes.merge(m.name, m.codeLength, Math::max);
+                sizes.merge(m.name + m.descriptor, m.codeLength, Math::max);
+            }
+        }
+        return sizes;
     }
 
     @Test

@@ -78,6 +78,20 @@
   overflow, more when many nodes are stranded. To turn it off, set `-Djvector.reconnectOrphans=false`, or call
   `GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)` before creating a builder. This setting is
   experimental.
+- `ProductQuantization` keeps its codebooks only in the transposed layout its query tables read, so a model holds one
+  copy instead of two ([#869](https://github.com/datastax/jvector/pull/869)). `getCodebookVector(m)` now returns a
+  new copy of that subspace's codebook on each call.
+- PQ and fused-PQ score functions now borrow their query table (and fused neighbor codes) for one search instead
+  of keeping one per model per thread, so these buffers follow the open searches rather than the indexes each thread
+  has searched ([#870](https://github.com/datastax/jvector/pull/870)). A `SearchScoreProvider` passed to
+  `GraphSearcher.search` or `GraphIndexBuilder.addGraphNode` belongs to that search until it ends:
+  `GraphSearcher.endSearch()`, the searcher's next search with another provider, or `close()`. Its score functions
+  must not be used afterwards: a search or resume started with one throws `IllegalStateException`. The search and its
+  resumes must run on the thread that started it; ending it on another thread is safe but leaves its buffers to the
+  garbage collector.
+  Callers that keep a search open for `resume` should call `endSearch()` when done; code that uses a PQ score function
+  outside a `GraphSearcher` should call `ScoreFunction.release()` when done, or each call allocates a new table. See
+  [Query tables and search lifetime](docs/search-lifetime.md) for before-and-after examples.
 
 # Upgrading from 3.0.x to 4.0.x
 
