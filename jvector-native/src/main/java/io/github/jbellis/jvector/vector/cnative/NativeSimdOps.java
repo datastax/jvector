@@ -2797,6 +2797,71 @@ public class NativeSimdOps {
         }
     }
 
+    private static class closest_centroids_transposed_f32 {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.of(
+            NativeSimdOps.C_FLOAT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_INT,
+            NativeSimdOps.C_INT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("closest_centroids_transposed_f32");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * float closest_centroids_transposed_f32(const float *transposed, const int *subspaceSizes, const int *subspaceOffsets, int subspaceCount, int clusterCount, const float *point, const float *center, unsigned char *codes)
+     * }
+     */
+    public static FunctionDescriptor closest_centroids_transposed_f32$descriptor() {
+        return closest_centroids_transposed_f32.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * float closest_centroids_transposed_f32(const float *transposed, const int *subspaceSizes, const int *subspaceOffsets, int subspaceCount, int clusterCount, const float *point, const float *center, unsigned char *codes)
+     * }
+     */
+    public static MethodHandle closest_centroids_transposed_f32$handle() {
+        return closest_centroids_transposed_f32.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * float closest_centroids_transposed_f32(const float *transposed, const int *subspaceSizes, const int *subspaceOffsets, int subspaceCount, int clusterCount, const float *point, const float *center, unsigned char *codes)
+     * }
+     */
+    public static MemorySegment closest_centroids_transposed_f32$address() {
+        return closest_centroids_transposed_f32.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * float closest_centroids_transposed_f32(const float *transposed, const int *subspaceSizes, const int *subspaceOffsets, int subspaceCount, int clusterCount, const float *point, const float *center, unsigned char *codes)
+     * }
+     */
+    public static float closest_centroids_transposed_f32(MemorySegment transposed, MemorySegment subspaceSizes, MemorySegment subspaceOffsets, int subspaceCount, int clusterCount, MemorySegment point, MemorySegment center, MemorySegment codes) {
+        var mh$ = closest_centroids_transposed_f32.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("closest_centroids_transposed_f32", transposed, subspaceSizes, subspaceOffsets, subspaceCount, clusterCount, point, center, codes);
+            }
+            return (float)mh$.invokeExact(transposed, subspaceSizes, subspaceOffsets, subspaceCount, clusterCount, point, center, codes);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
     private static class calculate_partial_sums_euclidean_f32 {
         public static final FunctionDescriptor DESC = FunctionDescriptor.ofVoid(
             NativeSimdOps.C_POINTER,

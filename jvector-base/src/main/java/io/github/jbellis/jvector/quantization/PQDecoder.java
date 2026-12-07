@@ -18,16 +18,13 @@ package io.github.jbellis.jvector.quantization;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
-import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
-import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 /**
  * Performs similarity comparisons with compressed vectors without decoding them
  */
 abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
-    private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
 
     protected final PQVectors cv;
 
@@ -37,6 +34,8 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
 
     protected static abstract class CachingDecoder extends PQDecoder {
         protected final VectorFloat<?> partialSums;
+        // this thread's gather scratch, taken once like partialSums (see VectorUtil.gatherScratch)
+        protected final int[] gatherScratch = VectorUtil.gatherScratch();
 
         protected CachingDecoder(PQVectors cv, VectorFloat<?> query, VectorSimilarityFunction vsf) {
             super(cv);
@@ -47,7 +46,7 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
         }
 
         protected float decodedSimilarity(ByteSequence<?> encoded, int offset, int length) {
-            return VectorUtil.assembleAndSum(partialSums, cv.pq.getClusterCount(), encoded, offset, length);
+            return VectorUtil.assembleAndSum(partialSums, cv.pq.getClusterCount(), encoded, offset, length, gatherScratch);
         }
     }
 
@@ -91,25 +90,15 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
         protected final VectorFloat<?> partialSums;
         protected final VectorFloat<?> aMagnitude;
         protected final float bMagnitude;
+        // this thread's gather scratch, taken once like partialSums (see VectorUtil.gatherScratch)
+        protected final int[] gatherScratch = VectorUtil.gatherScratch();
 
         public CosineDecoder(PQVectors cv, VectorFloat<?> query) {
             super(cv);
             var pq = this.cv.pq;
 
-            // this part is not query-dependent, so we can cache it
-            aMagnitude = cv.partialSquaredMagnitudes().updateAndGet(current -> {
-                if (current != null) {
-                    return current;
-                }
-
-                var partialMagnitudes = vts.createFloatVector(pq.getSubspaceCount() * pq.getClusterCount());
-                for (int m = 0; m < pq.getSubspaceCount(); ++m) {
-                    int size = pq.subvectorSizesAndOffsets[m][0];
-                    var codebook = pq.codebooks[m];
-                    VectorUtil.calculatePartialSelfMagnitudes(codebook, m, size, pq.getClusterCount(), partialMagnitudes);
-                }
-                return partialMagnitudes;
-            });
+            // this part is not query-dependent: the model keeps it
+            aMagnitude = cv.partialSquaredMagnitudes();
 
 
             // Compute and cache partial sums and magnitudes for query vector
@@ -132,7 +121,7 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
             ByteSequence<?> encoded = cv.getChunk(node2);
             int offset = cv.getOffsetInChunk(node2);
 
-            return VectorUtil.pqDecodedCosineSimilarity(encoded, offset, cv.pq.getSubspaceCount(), cv.pq.getClusterCount(), partialSums, aMagnitude, bMagnitude);
+            return VectorUtil.pqDecodedCosineSimilarity(encoded, offset, cv.pq.getSubspaceCount(), cv.pq.getClusterCount(), partialSums, aMagnitude, bMagnitude, gatherScratch);
         }
     }
 }
