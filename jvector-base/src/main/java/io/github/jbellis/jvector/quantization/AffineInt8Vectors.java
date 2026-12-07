@@ -19,6 +19,7 @@ package io.github.jbellis.jvector.quantization;
 import io.github.jbellis.jvector.annotations.Experimental;
 import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
+import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
@@ -268,6 +269,31 @@ public final class AffineInt8Vectors implements MutableCompressedVectors<VectorF
         byte[][] c = chunks;
         for (int node = 0; node < n; node++) {
             out.write(c[node >>> CHUNK_SHIFT], (node & CHUNK_MASK) * rowBytes, rowBytes);
+        }
+    }
+
+    /**
+     * Writes as {@link #write(IndexWriter, int)} does, with the row at ordinal {@code newToOld[i]} at position
+     * {@code i}, for an index whose ordinals were renumbered as it was written. An entry of
+     * {@link OrdinalMapper#OMITTED} marks a hole and gets the zero vector's row, as {@link #setZero} stores.
+     */
+    public void write(IndexWriter out, int version, int[] newToOld) throws IOException {
+        quantization.write(out, version);
+        out.writeInt(newToOld.length);
+        byte[] zero = null;
+        byte[][] c = chunks;
+        int n = count();
+        for (int old : newToOld) {
+            if (old == OrdinalMapper.OMITTED) {
+                if (zero == null) {
+                    zero = new byte[rowBytes];
+                    quantization.quantizeZero(zero, 0);
+                }
+                out.write(zero, 0, rowBytes);
+            } else {
+                Objects.checkIndex(old, n);
+                out.write(c[old >>> CHUNK_SHIFT], (old & CHUNK_MASK) * rowBytes, rowBytes);
+            }
         }
     }
 

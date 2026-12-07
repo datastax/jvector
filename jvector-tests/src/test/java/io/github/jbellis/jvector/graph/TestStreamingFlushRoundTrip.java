@@ -20,9 +20,12 @@ import com.carrotsearch.randomizedtesting.RandomizedTest;
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakScope;
 import io.github.jbellis.jvector.TestUtil;
 import io.github.jbellis.jvector.disk.BufferedRandomAccessWriter;
+import io.github.jbellis.jvector.disk.IndexWriter;
+import io.github.jbellis.jvector.disk.RandomAccessReader;
 import io.github.jbellis.jvector.disk.SimpleMappedReader;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexWriter;
+import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
@@ -33,10 +36,12 @@ import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
+import io.github.jbellis.jvector.quantization.ASHVectors;
 import io.github.jbellis.jvector.quantization.AffineInt8Quantization;
 import io.github.jbellis.jvector.quantization.AffineInt8Vectors;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.NVQuantization;
+import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
@@ -45,10 +50,12 @@ import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import org.junit.Test;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
@@ -57,6 +64,7 @@ import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -67,7 +75,8 @@ import static org.junit.Assert.assertTrue;
  * write inline FP or NVQ vectors from the caller's vectors at every version; PQ also writes its live codes fused (6 and
  * later), ASH its live codes fused (7); INT8 writes its vectors inline (7), and older versions reject them. AINT8
  * also writes its live rows beside the graph, which search the graph read back and rerank from its inline vectors;
- * and inline AINT8 rows (7) rerank fused PQ and ASH codes, while older versions reject them.
+ * and inline AINT8 rows (7) rerank fused PQ and ASH codes, while older versions reject them. After deletes, the live
+ * PQ, ASH and AINT8 codes are written in the renumbered graph's order.
  */
 @ThreadLeakScope(ThreadLeakScope.Scope.NONE)
 public class TestStreamingFlushRoundTrip extends RandomizedTest {
@@ -287,26 +296,109 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
     }
 
     /**
-     * Writes the graph of {@code index} at {@code version} with inline vectors and its live AINT8 rows to a file of
-     * their own, loads both, and checks that a search of the graph read back, scored with the rows loaded and reranked
-     * from the inline vectors, finds what the live index finds.
+     * After deletes and cleanup the writer renumbers the remaining nodes. Each index's live codes, written in the new
+     * order without encoding again, are the codes of the nodes read back at each position; and a search of the AINT8
+     * graph read back, scored with its rows, finds what the live index finds.
+     */
+    @Test
+    public void codesBesideTheGraphFollowTheRenumberingAfterDeletes() throws Exception {
+        var data = TestStreamingTrainedIndexes.vectors(SIZE, 11);
+        var queries = TestStreamingTrainedIndexes.vectors(QUERIES, 12);
+        var vectors = new ListRandomAccessVectorValues(data, DIM);
+        Set<Integer> deleted = new HashSet<>();
+        for (int n = 0; n < SIZE; n += 7) deleted.add(n);
+        var truth = queries.stream()
+                .map(q -> TestStreamingTrainedIndexes.exactTop(data, q, TOP_K, VSF, n -> !deleted.contains(n)))
+                .collect(Collectors.toList());
+        var builders = TestStreamingTrainedIndexes.builders(false);
+        int version = OnDiskGraphIndex.CURRENT_VERSION;
+        try (var pq = StreamingPQIndex.coldStart(vectors, VSF, 8, 256, builders, pqOptions());
+             var ash = StreamingASHIndex.coldStart(vectors, VSF, AsymmetricHashing.HEADER_BITS + 24 * 4, 4,
+                     builders, ashOptions());
+             var aint8 = StreamingAffineInt8Index.coldStart(vectors, VSF, builders, aint8Options())) {
+            for (StreamingIndex<?> index : List.<StreamingIndex<?>>of(pq, ash, aint8)) {
+                IntStream.range(0, SIZE).parallel().forEach(index::add);
+                deleted.forEach(index::markDeleted);
+                index.prepareForFlush();
+                index.builder().cleanup();
+            }
+            int[] pqOrder = newToOld(pq.graph());
+            assertEquals(SIZE - deleted.size(), pqOrder.length);
+            writeAndLoad(out -> pq.codes().write(out, version, pqOrder), in -> {
+                var loaded = PQVectors.load(in);
+                for (int i = 0; i < pqOrder.length; i++) {
+                    assertTrue("code " + i, pq.codes().get(pqOrder[i]).equalTo(loaded.get(i)));
+                }
+            });
+            int[] ashOrder = newToOld(ash.graph());
+            writeAndLoad(out -> ash.codes().write(out, version, ashOrder), in -> {
+                var loaded = ASHVectors.load(in);
+                for (int i = 0; i < ashOrder.length; i++) assertEquals(ash.codes().get(ashOrder[i]), loaded.get(i));
+            });
+            int[] aint8Order = newToOld(aint8.graph());
+            writeAndLoad(out -> aint8.codes().write(out, version, aint8Order), in -> {
+                var loaded = AffineInt8Vectors.load(in);
+                byte[] expected = new byte[loaded.getCompressedSize()], actual = new byte[expected.length];
+                for (int i = 0; i < aint8Order.length; i++) {
+                    aint8.codes().getRow(aint8Order[i], expected, 0);
+                    loaded.getRow(i, actual, 0);
+                    assertArrayEquals("row " + i, expected, actual);
+                }
+            });
+            rowsBesideTheGraph("AINT8 after deletes", aint8, version, vectors, queries, truth);
+        }
+    }
+
+    /** For each new ordinal the writer gives {@code graph}'s nodes by default, the node's ordinal in {@code graph}. */
+    private static int[] newToOld(ImmutableGraphIndex graph) {
+        var oldToNew = OnDiskGraphIndexWriter.sequentialRenumbering(graph);
+        int[] newToOld = new int[oldToNew.size()];
+        oldToNew.forEach((oldOrdinal, newOrdinal) -> newToOld[newOrdinal] = oldOrdinal);
+        return newToOld;
+    }
+
+    private interface CodesWriter { void write(IndexWriter out) throws IOException; }
+
+    private interface CodesReader { void read(RandomAccessReader in) throws IOException; }
+
+    /** Writes codes with {@code writer} to a temporary file and reads them back with {@code reader}. */
+    private static void writeAndLoad(CodesWriter writer, CodesReader reader) throws Exception {
+        Path path = Files.createTempFile("streaming-codes", ".codes");
+        try {
+            try (var out = TestUtil.openBufferedWriter(path)) {
+                writer.write(out);
+            }
+            try (var readers = new SimpleMappedReader.Supplier(path); var in = readers.get()) {
+                reader.read(in);
+            }
+        } finally {
+            Files.deleteIfExists(path);
+        }
+    }
+
+    /**
+     * Writes the graph of {@code index} at {@code version} with inline vectors, renumbered as the writer numbers it,
+     * and its live AINT8 rows in that order to a file of their own, loads both, and checks that a search of the graph
+     * read back, scored with the rows loaded and reranked from the inline vectors, finds what the live index finds.
      */
     private static void rowsBesideTheGraph(String what, StreamingAffineInt8Index index, int version,
                                            RandomAccessVectorValues vectors, List<VectorFloat<?>> queries,
                                            List<Set<Integer>> truth) throws Exception {
         what += " rows beside the graph";
         var graph = index.graph();
+        var oldToNew = OnDiskGraphIndexWriter.sequentialRenumbering(graph);
+        int[] newToOld = newToOld(graph);
         Path graphPath = Files.createTempFile("streaming-aint8-v" + version, ".graph");
         Path rowsPath = Files.createTempFile("streaming-aint8-v" + version, ".rows");
         try {
             try (var writer = new OnDiskGraphIndexWriter.Builder(graph, graphPath).withVersion(version)
-                    .with(new InlineVectors(DIM)).build()) {
+                    .withMapper(new OrdinalMapper.MapMapper(oldToNew)).with(new InlineVectors(DIM)).build()) {
                 var states = new EnumMap<FeatureId, IntFunction<Feature.State>>(FeatureId.class);
                 states.put(FeatureId.INLINE_VECTORS, n -> new InlineVectors.State(vectors.getVector(n)));
                 writer.write(states);
             }
             try (var out = TestUtil.openBufferedWriter(rowsPath)) {
-                index.codes().write(out, version);
+                index.codes().write(out, version, newToOld);
             }
             try (var graphReaders = new SimpleMappedReader.Supplier(graphPath);
                  var rowsReaders = new SimpleMappedReader.Supplier(rowsPath);
@@ -314,7 +406,8 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
                  var onDisk = OnDiskGraphIndex.load(graphReaders);
                  var view = onDisk.getView();
                  var searcher = new GraphSearcher(onDisk)) {
-                TestUtil.assertGraphEquals(graph, onDisk);
+                if (newToOld.length == graph.getIdUpperBound()) TestUtil.assertGraphEquals(graph, onDisk);
+                else assertEquals(what, newToOld.length, onDisk.size(0));
                 var rows = AffineInt8Vectors.load(rowsReader);
                 int memoryHits = 0, diskHits = 0;
                 for (int i = 0; i < queries.size(); i++) {
@@ -322,8 +415,9 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
                     memoryHits += hits(index.search(q, TOP_K, RERANK_K, Bits.ALL), truth.get(i));
                     var ssp = new DefaultSearchScoreProvider(rows.precomputedScoreFunctionFor(q, VSF),
                             view.rerankerFor(q, VSF));
-                    diskHits += hits(searcher.search(ssp, TOP_K, RERANK_K, Float.NEGATIVE_INFINITY,
-                            Float.NEGATIVE_INFINITY, Bits.ALL), truth.get(i));
+                    var result = searcher.search(ssp, TOP_K, RERANK_K, Float.NEGATIVE_INFINITY,
+                            Float.NEGATIVE_INFINITY, Bits.ALL);
+                    for (var ns : result.getNodes()) if (truth.get(i).contains(newToOld[ns.node])) diskHits++;
                 }
                 double scale = TOP_K * queries.size();
                 assertTrue(what + ": on-disk recall " + diskHits / scale + " vs in-memory " + memoryHits / scale,

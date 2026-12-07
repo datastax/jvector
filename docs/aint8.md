@@ -91,14 +91,18 @@ from the full-precision vectors. AINT8 rows have two on-disk roles, and are neve
 ```java
 index.prepareForFlush();
 index.builder().cleanup();
-var rows = index.codes();
+// Cleanup removed the deleted nodes; the writer numbers the rest 0..n-1, and the rows follow that order.
+var oldToNew = OnDiskGraphIndexWriter.sequentialRenumbering(index.graph());
+int[] newToOld = new int[oldToNew.size()];
+oldToNew.forEach((oldOrdinal, newOrdinal) -> newToOld[newOrdinal] = oldOrdinal);
 try (var writer = new OnDiskGraphIndexWriter.Builder(index.graph(), path)
+        .withMapper(new OrdinalMapper.MapMapper(oldToNew))
         .with(new InlineVectors(dimension)).build()) {
     writer.write(Map.of(FeatureId.INLINE_VECTORS,
             node -> new InlineVectors.State(vectors.getVector(node))));
 }
 try (var out = new BufferedRandomAccessWriter(rowsPath)) {
-    rows.write(out);
+    index.codes().write(out, OnDiskGraphIndex.CURRENT_VERSION, newToOld);
 }
 ```
 
