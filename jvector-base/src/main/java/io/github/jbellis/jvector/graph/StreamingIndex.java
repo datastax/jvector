@@ -34,9 +34,11 @@ import io.github.jbellis.jvector.util.Bits;
  * scores an index uses.</p>
  *
  * <p>{@link #add}, {@link #markDeleted} and {@link #search} may be called from many threads; each ordinal is added
- * once, and its vector must be readable from the caller's vectors, unchanged, from before the call until the index
- * is closed or discarded, also after {@link #markDeleted}: inserts and searches pass through deleted nodes until graph
- * cleanup removes them.</p>
+ * once, and its vector must be readable from the caller's vectors, unchanged, from before the call until
+ * {@link #close} returns, also after {@link #markDeleted}: inserts and searches pass through deleted nodes until graph
+ * cleanup removes them. An index with a model to train that is dropped without {@code close} may still train later,
+ * when a training it queued gets its turn, and read the vectors then; an index without one may be dropped once its
+ * searches end.</p>
  *
  * @param <V> the type of the caller's vectors and queries
  */

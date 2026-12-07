@@ -29,6 +29,9 @@ its encoding and its scoring kernels differ.
    no similarity).
 5. **Flush never trains by default.** `prepareForFlush` waits for a training under way but starts
    none, unless the index was created with `finishModelAtFlush`.
+6. **Close before freeing the vectors.** `close` drops a training still waiting its turn and waits
+   for one under way. An index dropped without `close` may still train later, when its queued
+   training gets its turn, and read the caller's vectors then.
 
 FP and INT8 indexes never switch: the graph over the caller's vectors is their index. An index that
 never reaches its training count stays a graph over the caller's vectors and works normally.
