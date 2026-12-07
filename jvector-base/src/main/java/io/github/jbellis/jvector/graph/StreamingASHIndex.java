@@ -51,9 +51,9 @@ import java.util.function.Function;
  *
  * <p><b>Concurrency.</b> {@link #add}, {@link #markDeleted} and {@link #search} may be called from many threads.
  * Each ordinal is added once, and its vector must be readable, unchanged, from the caller's vectors from before the
- * call until the index is closed or discarded; once a vector is deleted the caller may instead return null for it,
- * and if it has not been encoded yet it then gets the all-zero code. A search sees every vector whose {@code add}
- * returned before the search began, and may see vectors being added concurrently.</p>
+ * call until the index is closed or discarded, also after {@link #markDeleted}: inserts and searches pass through
+ * deleted nodes until graph cleanup removes them. A search sees every vector whose {@code add} returned before the
+ * search began, and may see vectors being added concurrently.</p>
  *
  * <p>Similarity: the index's similarity, DOT_PRODUCT, EUCLIDEAN or COSINE, is fixed when it is created; its model is
  * trained for it, and every scorer uses it. Vectors need not be unit length. A COSINE index rejects zero vectors and

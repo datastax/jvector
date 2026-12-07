@@ -382,12 +382,10 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         }
     }
 
-    /** Encodes {@code node} unless another thread has; a vector the caller no longer has gets the all-zero code. */
+    /** Encodes {@code node} unless another thread has. */
     private void encode(Encoding<C> e, int node) {
         if (closed || e.encoded.getAndSet(node)) return;
-        VectorFloat<?> v = vectors.get().getVector(node);
-        if (v == null) e.codes.setZero(node);
-        else e.codes.encodeAndSet(node, v);
+        e.codes.encodeAndSet(node, vectors.get().getVector(node));
     }
 
     /**
