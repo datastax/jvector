@@ -59,14 +59,15 @@ index.add(ordinal);
 SearchResult result = index.search(query, 10, 100, Bits.ALL);
 
 // once it has its mean, hand it to the next index over the same kind of data
-var next = StreamingAffineInt8Index.withModel(nextVectors, index.model(),
-        VectorSimilarityFunction.DOT_PRODUCT, builders, new StreamingAffineInt8Index.Options());
+var next = StreamingAffineInt8Index.withModel(nextVectors, index.model(), builders,
+        new StreamingAffineInt8Index.Options());
 ```
 
 The mean an index centers on is fixed for its life, so no vector is ever re-encoded. Meanwhile the
 index keeps the running mean of every vector it adds; `model()` combines it with the mean the index
 started from, weighted by their counts, and that is the mean the next index starts with. For
-COSINE the means are of the vectors scaled to unit length. An index that never reaches its training
+COSINE the means are of the vectors scaled to unit length, so the model carries the index's
+similarity, and the next index takes it as its own. An index that never reaches its training
 count stays a full-precision graph; `prepareForFlush()` never fixes a mean unless the index was
 created with `Options.finishModelAtFlush`.
 

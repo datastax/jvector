@@ -186,7 +186,7 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
         public AbstractTrainedStreamingIndex<?> warm(RandomAccessVectorValues vectors,
                                                      AbstractTrainedStreamingIndex<?> trained, boolean hierarchy) {
             return StreamingAffineInt8Index.withModel(vectors, ((StreamingAffineInt8Index) trained).model(),
-                    trained.similarityFunction(), builders(hierarchy), new StreamingAffineInt8Index.Options());
+                    builders(hierarchy), new StreamingAffineInt8Index.Options());
         }
 
         @Override

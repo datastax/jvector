@@ -439,6 +439,11 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
                 throw new IllegalArgumentException("The index's similarity is " + recorded + ", but its fused ASH"
                         + " model was trained for " + fusedASH.getASH().similarityFunction());
             }
+            var aint8 = (InlineAffineInt8Vectors) features.get(FeatureId.INLINE_AINT8_VECTORS);
+            if (aint8 != null && aint8.getQuantization().similarityFunction() != recorded.similarityFunction()) {
+                throw new IllegalArgumentException("The index's similarity is " + recorded + ", but its inline AINT8"
+                        + " rows were quantized for " + aint8.getQuantization().similarityFunction());
+            }
             return recorded;
         }
 

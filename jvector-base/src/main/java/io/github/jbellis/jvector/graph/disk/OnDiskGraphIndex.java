@@ -133,6 +133,11 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
                 throw new IOException("The index records similarity " + recorded + ", but its fused ASH model was"
                         + " trained for " + fusedASH.getASH().similarityFunction());
             }
+            var aint8 = (InlineAffineInt8Vectors) header.features.get(FeatureId.INLINE_AINT8_VECTORS);
+            if (aint8 != null && aint8.getQuantization().similarityFunction() != similarity) {
+                throw new IOException("The index records similarity " + recorded + ", but its inline AINT8 rows were"
+                        + " quantized for " + aint8.getQuantization().similarityFunction());
+            }
         } else if (format.supportsFeature(FeatureId.SIMILARITY)) {
             throw new IOException("A version " + version + " index records its similarity, and this one does not");
         }

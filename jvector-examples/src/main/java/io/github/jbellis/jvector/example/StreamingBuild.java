@@ -261,8 +261,8 @@ final class StreamingBuild implements IndexBuildStrategy {
                     ? StreamingAffineInt8Index.coldStart(vectors, similarity, builders, options)
                     : StreamingAffineInt8Index.withModel(vectors,
                             new StreamingAffineInt8Index.Model(((AffineInt8Quantization) model.get()).mean(),
-                                    Math.min(aint8.meanSample(), vectors.size())),
-                            similarity, builders, options);
+                                    Math.min(aint8.meanSample(), vectors.size()), similarity),
+                            builders, options);
             return new AINT8Index(index, coldStartSize);
         }
         if (params != CompressorParameters.NONE) {

@@ -49,8 +49,9 @@ import java.util.stream.IntStream;
  *
  * <p><b>Concurrency.</b> {@link #add}, {@link #markDeleted} and {@link #search} may be called from many threads.
  * Each ordinal is added once, and its vector must be readable, unchanged, from the caller's vectors from before the
- * call until the index is closed or discarded, also after {@link #markDeleted}: inserts and searches pass through
- * deleted nodes until graph cleanup removes them. A search sees every vector whose {@code add} returned before the
+ * call until {@link #close} returns, also after {@link #markDeleted}: inserts and searches pass through deleted nodes
+ * until graph cleanup removes them. An index dropped without {@code close} may still train later, when a training it
+ * queued gets its turn, and read the vectors then. A search sees every vector whose {@code add} returned before the
  * search began, and may see vectors being added concurrently.</p>
  *
  * <p>Similarity: DOT_PRODUCT, EUCLIDEAN or COSINE, fixed when the index is created. A COSINE index rejects zero
@@ -77,22 +78,31 @@ public final class StreamingAffineInt8Index extends AbstractTrainedStreamingInde
     }
 
     /**
-     * The mean an index centers its vectors on (for COSINE, the mean of unit-length vectors), and how many vectors it
-     * averages, so that the means of successive indexes can be combined.
+     * The mean an index centers its vectors on (for COSINE, the mean of unit-length vectors), how many vectors it
+     * averages, so that the means of successive indexes can be combined, and the similarity of the index, which an
+     * index made with the model takes as its own.
      */
     public static final class Model {
         private final VectorFloat<?> mean;
         private final long count;
+        private final VectorSimilarityFunction similarity;
 
         /**
-         * @param mean  the mean; copied
-         * @param count the vectors it averages, at least 1
+         * @param mean       the mean; copied
+         * @param count      the vectors it averages, at least 1
+         * @param similarity the similarity of the index whose vectors the mean averages
          */
-        public Model(VectorFloat<?> mean, long count) {
+        public Model(VectorFloat<?> mean, long count, VectorSimilarityFunction similarity) {
             Objects.requireNonNull(mean, "mean");
             if (count < 1) throw new IllegalArgumentException("count must be positive, got " + count);
             this.mean = mean.copy();
             this.count = count;
+            this.similarity = Objects.requireNonNull(similarity, "similarity");
+        }
+
+        /** The similarity of an index made with this model. */
+        public VectorSimilarityFunction similarityFunction() {
+            return similarity;
         }
 
         /** The mean, as a new vector. */
@@ -121,22 +131,21 @@ public final class StreamingAffineInt8Index extends AbstractTrainedStreamingInde
     }
 
     /**
-     * An index that encodes vectors centered on {@code model}'s mean from the start.
+     * An index that encodes vectors centered on {@code model}'s mean from the start, taking the model's similarity as
+     * its own.
      *
-     * @param vectors    the caller's vectors, read by ordinal; see the class comment
-     * @param similarity the index's similarity, which every AINT8 score estimates
-     * @param builders   creates the graph builder from the index's score provider, with the caller's graph settings
-     *                   (degree, beam width, hierarchy, executors)
+     * @param vectors  the caller's vectors, read by ordinal; see the class comment
+     * @param builders creates the graph builder from the index's score provider, with the caller's graph settings
+     *                 (degree, beam width, hierarchy, executors)
      */
     public static StreamingAffineInt8Index withModel(RandomAccessVectorValues vectors, Model model,
-                                                     VectorSimilarityFunction similarity,
                                                      Function<BuildScoreProvider, GraphIndexBuilder> builders,
                                                      Options options) {
         Objects.requireNonNull(model, "model");
         Objects.requireNonNull(options, "options");
         if (model.mean.length() != vectors.dimension())
             throw new IllegalArgumentException("Model dimension does not match the vectors");
-        return new StreamingAffineInt8Index(vectors, similarity, builders, model, options);
+        return new StreamingAffineInt8Index(vectors, model.similarity, builders, model, options);
     }
 
     /** An index that starts cold; see the class comment. */
@@ -188,14 +197,14 @@ public final class StreamingAffineInt8Index extends AbstractTrainedStreamingInde
         VectorFloat<?> added = modelMean();
         long addedCount = modelMeanCount();
         if (added == null || addedCount == 0) return initial;
-        if (initial == null) return new Model(added, addedCount);
+        if (initial == null) return new Model(added, addedCount, similarity);
         long total = initial.count + addedCount;
         var mean = VectorizationProvider.getInstance().getVectorTypeSupport().createFloatVector(added.length());
         for (int d = 0; d < added.length(); d++) {
             mean.set(d, (float) (((double) initial.mean.get(d) * initial.count + (double) added.get(d) * addedCount)
                     / total));
         }
-        return new Model(mean, total);
+        return new Model(mean, total, similarity);
     }
 
     /** The index's AINT8 rows, or null while it scores exactly. */

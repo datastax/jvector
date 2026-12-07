@@ -223,6 +223,11 @@ public final class AffineInt8Vectors implements MutableCompressedVectors<VectorF
             }
 
             @Override
+            public VectorSimilarityFunction similarityFunction() {
+                return quantization.similarityFunction();
+            }
+
+            @Override
             public VectorFloat<?> approximateCentroid() {
                 // the mean the rows are centered on: no pass over rows, which may arrive in any ordinal order
                 return quantization.mean();

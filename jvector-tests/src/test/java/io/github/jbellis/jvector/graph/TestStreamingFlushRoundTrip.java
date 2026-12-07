@@ -127,7 +127,7 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
                                 n -> new FusedASH.State(ash.graph().getView(), ash.codes()::get, n), ash, queries,
                                 truth);
                         roundTrip("PQ " + where, pq.graph(), version, Layout.AINT8, vectors,
-                                new FusedPQ(pq.graph().maxDegree(), pq.model()),
+                                new FusedPQ(pq.graph().maxDegree(), pq.model().codebooks()),
                                 n -> new FusedPQ.State(pq.graph().getView(), pq.codes(), n), pq, queries, truth);
                         roundTrip("ASH " + where, ash.graph(), version, Layout.AINT8, vectors,
                                 new FusedASH(ash.graph().maxDegree(), ash.model()),

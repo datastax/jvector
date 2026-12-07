@@ -99,9 +99,11 @@ public class TestStreamingAffineInt8Index extends RandomizedTest {
             var model = cold.model();
             cold.close();
 
-            var warm = StreamingAffineInt8Index.withModel(new ListRandomAccessVectorValues(second, DIM), model, vsf,
+            assertEquals(vsf, model.similarityFunction());
+            var warm = StreamingAffineInt8Index.withModel(new ListRandomAccessVectorValues(second, DIM), model,
                     TestStreamingTrainedIndexes.builders(false), new StreamingAffineInt8Index.Options());
             assertTrue(warm.hasModel());
+            assertEquals(vsf + ": the model's similarity is the index's", vsf, warm.similarityFunction());
             assertMean(vsf + " warm mean", meanOf(first, 0, first.size(), unit), warm.codes().getCompressor().mean());
             assertEquals(vsf + ": no vectors added yet", model.count(), warm.model().count());
             for (int i = 0; i < second.size(); i++) warm.add(i);
@@ -120,10 +122,11 @@ public class TestStreamingAffineInt8Index extends RandomizedTest {
     public void aModelOfAnotherDimensionIsRejected() {
         var data = TestStreamingTrainedIndexes.vectors(10, 14);
         var other = VectorizationProvider.getInstance().getVectorTypeSupport().createFloatVector(DIM + 1);
-        var model = new StreamingAffineInt8Index.Model(other, 1);
+        var model = new StreamingAffineInt8Index.Model(other, 1, VectorSimilarityFunction.DOT_PRODUCT);
         assertThrows(IllegalArgumentException.class, () -> StreamingAffineInt8Index.withModel(
-                new ListRandomAccessVectorValues(data, DIM), model, VectorSimilarityFunction.DOT_PRODUCT,
+                new ListRandomAccessVectorValues(data, DIM), model,
                 TestStreamingTrainedIndexes.builders(false), new StreamingAffineInt8Index.Options()));
-        assertThrows(IllegalArgumentException.class, () -> new StreamingAffineInt8Index.Model(other, 0));
+        assertThrows(IllegalArgumentException.class,
+                () -> new StreamingAffineInt8Index.Model(other, 0, VectorSimilarityFunction.DOT_PRODUCT));
     }
 }
