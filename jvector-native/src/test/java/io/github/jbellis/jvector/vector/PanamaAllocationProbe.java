@@ -139,6 +139,8 @@ public final class PanamaAllocationProbe {
         }
         var threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
         long warmNanos = Long.getLong("probe.warmMillis", 4000) * 1_000_000L;
+        // Recording from the start: starting it after warm-up deoptimizes compiled code on JDK 22
+        var recording = ForkedPanamaJvms.record();
         float sink = 0;
         if (MIXED) {
             for (String other : caseNames()) {
@@ -155,7 +157,6 @@ public final class PanamaAllocationProbe {
         }
         // Then measure each root in a few rounds; the smallest round is the figure (it leaves out one-off
         // allocation such as a late recompilation's). The worst depth is the result.
-        var recording = ForkedPanamaJvms.record();
         var measureStart = Instant.now();
         long measuredOps = 0;
         double worst = 0;

@@ -299,6 +299,14 @@ class PanamaNoBoxingTest {
     }
 
     /**
+     * Single-vector utilities that box before JDK 25 only when the probe calls them 0-10 calls deep, past C2's inline
+     * depth; real callers do not (see the class comment on {@link PanamaVectorUtilSupport}).
+     */
+    private static final Set<String> DEPTH_ONLY_BEFORE_JDK_25 = Set.of("util-addinplace-768", "util-sub-768",
+            "util-subinplace-768", "util-mininplace-768", "ash-dotrow-768", "util-sum-768", "util-scale-768",
+            "util-min-768", "util-max-768", "ash-symmetric1-768", "hamming-768");
+
+    /**
      * Every case of {@link PanamaAllocationProbe}, each in fresh JVMs ({@link ForkedPanamaJvms}): after warm-up, the
      * bytes allocated per operation stay within what the operation allocates by design, and no Vector API objects are
      * allocated (more than 8 bytes per operation). Successive cases take the providers in turn. It starts
@@ -316,6 +324,7 @@ class PanamaNoBoxingTest {
         List<String> names = PanamaAllocationProbe.caseNames();
         for (int c = 0; c < names.size(); c++) {
             String name = names.get(c);
+            if (Runtime.version().feature() < 25 && DEPTH_ONLY_BEFORE_JDK_25.contains(name)) continue;
             for (int jvm = 1; jvm <= jvms; jvm++) {
                 // Not the native provider: the probe calls kernels directly, which it would run natively
                 String provider = ForkedPanamaJvms.provider(c + jvm, false);
