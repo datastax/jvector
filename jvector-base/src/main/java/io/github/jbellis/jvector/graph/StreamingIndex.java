@@ -77,7 +77,10 @@ public interface StreamingIndex<V> extends Accountable, AutoCloseable {
     /** The graph. */
     OnHeapGraphIndex graph();
 
-    /** The graph builder, for finishing the graph (cleanup) or writing it; see {@link #prepareForFlush}. */
+    /**
+     * The graph builder, for finishing the graph (cleanup) or writing it; see {@link #prepareForFlush}. The caller
+     * closes it once done with the graph; {@link #close} does not.
+     */
     GraphIndexBuilder builder();
 
     /**

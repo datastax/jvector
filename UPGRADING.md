@@ -60,9 +60,9 @@
   index; to use a newer model, start the next index with `withModel`. Removed with in-index retraining:
   `Options.coldStartSize`, `reservoirSize`, `train`, `trainAfter`, `retrainGrowth`, `reencodePerInsert` and
   `insertsWhileTraining`, and the methods `retrain`, `trainNextModel`, `finishModelChange`,
-  `isChangingModel`, `vectorsAtLastTraining`, `firstModelPauseNanos` and `reservoir`. `prepareForFlush`
-  no longer trains; set `Options.finishModelAtFlush` for an index that should train at flush when it never
-  reached its training count.
+  `isChangingModel`, `vectorsAtLastTraining` and `reservoir`; `firstModelPauseNanos` is now
+  `publishPauseNanos`. `prepareForFlush` no longer trains; set `Options.finishModelAtFlush` for an index that
+  should train at flush when it never reached its training count.
 - `ramBytesUsed()` now counts caches created after loading, so its value can grow while an index is open;
   see [Retained memory accounting](docs/retained-memory-accounting.md).
 - Saved (immutable) PQ vectors no longer build a scoring table per similarity function for graph-construction
