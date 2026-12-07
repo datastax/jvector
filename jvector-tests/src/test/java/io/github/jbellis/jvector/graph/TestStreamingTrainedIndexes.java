@@ -28,6 +28,7 @@ import io.github.jbellis.jvector.quantization.MutablePQVectors;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.util.Bits;
+import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
@@ -42,7 +43,9 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ForkJoinWorkerThread;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -485,6 +488,71 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
             for (var q : queries) assertExactResults(index, data, q, vsf, Set.of(), 10);
             index.close();
         }
+    }
+
+    /**
+     * Trainings run one at a time, and those waiting their turn hold no worker of the physical-core pool, so other
+     * work on the pool keeps running; a flush or close of a waiting index drops its training instead of waiting.
+     */
+    @Test
+    public void trainingsWaitingTheirTurnHoldNoPoolWorker() throws Exception {
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        var testThread = Thread.currentThread();
+        // The first index's training blocks reading its sample, on any thread but this one, until released.
+        var held = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var heldData = vectors(300, 12);
+        var heldSource = new ListRandomAccessVectorValues(heldData, DIM) {
+            @Override
+            public VectorFloat<?> getVector(int node) {
+                if (Thread.currentThread() != testThread) {
+                    held.countDown();
+                    try {
+                        release.await();
+                    } catch (InterruptedException e) {
+                        throw new IllegalStateException(e);
+                    }
+                }
+                return super.getVector(node);
+            }
+        };
+        var holder = PQ.cold(heldSource, vsf, heldData.size(), false, false);
+        var waiting = new ArrayList<AbstractTrainedStreamingIndex<?>>();
+        try {
+            for (int i = 0; i < heldData.size(); i++) holder.add(i);
+            assertTrue("the first training started", held.await(30, TimeUnit.SECONDS));
+
+            // More indexes reach their training count than the pool has workers.
+            var data = vectors(300, 13);
+            for (int n = 0; n <= PhysicalCoreExecutor.pool().getParallelism(); n++) {
+                var index = PQ.cold(new ListRandomAccessVectorValues(data, DIM), vsf, data.size(), false, false);
+                waiting.add(index);
+                for (int i = 0; i < data.size(); i++) index.add(i);
+                assertTrue(index.isTraining());
+            }
+            var probe = PhysicalCoreExecutor.pool().submit(() -> 42);
+            assertEquals("other work on the pool runs", 42, (int) probe.get(30, TimeUnit.SECONDS));
+
+            // A waiting index's flush or close drops its training instead of waiting behind the held one.
+            var flushed = waiting.remove(waiting.size() - 1);
+            flushed.prepareForFlush();
+            assertFalse(flushed.isTraining());
+            assertFalse(flushed.hasModel());
+            var closed = waiting.remove(waiting.size() - 1);
+            closed.close();
+            assertFalse(closed.isTraining());
+            flushed.close();
+        } finally {
+            release.countDown();
+        }
+        awaitTraining(holder);
+        assertTrue(holder.hasModel());
+        for (var index : waiting) {
+            awaitTraining(index);
+            assertTrue(index.hasModel());
+            index.close();
+        }
+        holder.close();
     }
 
     @Test

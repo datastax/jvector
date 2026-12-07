@@ -35,8 +35,13 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Arrays;
 import java.util.Objects;
-import java.util.concurrent.ForkJoinTask;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -48,8 +53,10 @@ import java.util.function.Supplier;
  *
  * <p><b>Cold phase.</b> An index created without a model is a graph over the caller's vectors, built and searched
  * with exact scores read from them, while it keeps a {@link OrdinalReservoir uniform sample} of the ordinals added.
- * Once the training count has been added, the model is trained once on that sample on the library's physical-core
- * pool; inserts never wait for it. Every node already in the graph is then encoded on the pool, while each insert
+ * Once the training count has been added, the model is trained once on that sample in the background, one index at a
+ * time across the JVM on a single training thread that spreads the work over the library's physical-core pool; an
+ * index waiting its turn holds no thread, and inserts never wait for it.
+ * Every node already in the graph is then encoded on the pool, while each insert
  * encodes its own vector. Publishing waits for the inserts in flight, encodes any node still without a code, and
  * makes the codes visible with one volatile write: from then on inserts encode their vector before linking it and
  * graph construction and searches score with the codes, searches reranked with exact scores. The graph is never
@@ -62,7 +69,8 @@ import java.util.function.Supplier;
  * <p><b>The model is fixed</b> for the life of the index. An index created with a model starts with its codes.
  * A caller hands the trained model ({@code model()}) to its next index.</p>
  *
- * <p><b>Flush.</b> {@link #prepareForFlush} waits for a training or encoding under way but never starts one, unless
+ * <p><b>Flush.</b> {@link #prepareForFlush} drops a training still waiting its turn and waits for a training or
+ * encoding under way, but never starts one, unless
  * the index was created to finish its model at flush: then an index that never reached its training count trains on
  * the vectors it has and switches to codes there, which needs no inserts to run.</p>
  *
@@ -73,6 +81,11 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     private static final Logger logger = LoggerFactory.getLogger(AbstractTrainedStreamingIndex.class);
     /** Trainings run one at a time across the JVM's indexes, as each uses the whole physical-core pool. */
     private static final ReentrantLock TRAINING = new ReentrantLock();
+    /**
+     * Runs background trainings one at a time, so a training waiting its turn holds no pool worker that graph
+     * construction or other trainings need; its one thread exits when idle.
+     */
+    private static final ThreadPoolExecutor TRAINER = trainer();
     /** The most vectors, in training counts, added between a failed training and the next. */
     private static final int MAX_RETRY_WAIT = 8;
 
@@ -93,7 +106,7 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     private volatile Encoding<C> encoding;
     /** Guards starting and closing background work, and {@link #task}. */
     private final Object background = new Object();
-    private ForkJoinTask<?> task;
+    private FutureTask<Void> task;
     private volatile boolean trainingStarted;
     /**
      * The vectors added before training starts: the training count, then more after each failure (see the class
@@ -254,7 +267,7 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
 
     /**
      * Trains the model on {@code sample} and returns empty codes for it, or null if the sample cannot train one.
-     * Runs on the physical-core pool, one training at a time across the JVM.
+     * Runs on the training thread, or the caller's thread at a flush, one training at a time across the JVM.
      *
      * @param atFlush true when called by {@link #prepareForFlush}, on whatever the index has
      */
@@ -340,13 +353,14 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     // ---------------------------------------------------------------------------------------------
     // Training, encoding and publishing
 
-    /** Starts training the model on the pool, unless a training has started or a failed one is still ending. */
+    /** Queues training the model, unless a training has started or a failed one is still ending. */
     private void startTraining() {
         synchronized (background) {
             if (trainingStarted || training || closed) return;
             training = true;
             try {
-                task = PhysicalCoreExecutor.pool().submit(this::trainAndPublish);
+                task = new FutureTask<>(this::trainAndPublish, null);
+                TRAINER.execute(task);
             } catch (RuntimeException e) {
                 training = false;
                 throw e;
@@ -436,10 +450,10 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     }
 
     /**
-     * Readies the index to be written: waits for a training or encoding under way, so the index has one model or
-     * none. It starts no training unless the index finishes its model at flush: then an index without codes trains on
-     * the vectors it has, encodes every vector and switches to the codes, while running searches finish with exact
-     * scores. Call only while no vectors are being added.
+     * Readies the index to be written: drops a training still waiting its turn and waits for a training or encoding
+     * under way, so the index has one model or none. It starts no training in the background; an index that finishes
+     * its model at flush and has no codes trains on the vectors it has, encodes every vector and switches to the
+     * codes, while running searches finish with exact scores. Call only while no vectors are being added.
      */
     @Override
     public void prepareForFlush() {
@@ -457,9 +471,10 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     }
 
     /**
-     * Stops background training and encoding and waits for them: an encoding stops at its next vector, and a training
-     * under way, which cannot be interrupted, finishes but is not used. Afterwards the index no longer reads the
-     * caller's vectors except for the caller's own calls. Call once no vectors are being added.
+     * Stops background training and encoding and waits for them: a training waiting its turn is dropped, an encoding
+     * stops at its next vector, and a training under way, which cannot be interrupted, finishes but is not used.
+     * Afterwards the index no longer reads the caller's vectors except for the caller's own calls. Call once no vectors
+     * are being added.
      */
     @Override
     public void close() {
@@ -469,12 +484,41 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         awaitBackground();
     }
 
+    /** Drops a training still waiting its turn, so no flush or close waits on other indexes, else waits for it. */
     private void awaitBackground() {
-        ForkJoinTask<?> t;
+        FutureTask<Void> t;
         synchronized (background) {
             t = task;
+            if (t != null && TRAINER.remove(t)) {
+                task = null;
+                training = false;
+                trainingStarted = false;
+                return;
+            }
         }
-        if (t != null) t.quietlyJoin();
+        if (t == null) return;
+        boolean interrupted = false;
+        while (true) {
+            try {
+                t.get();
+                break;
+            } catch (InterruptedException e) {
+                interrupted = true;
+            } catch (ExecutionException | CancellationException e) {
+                break; // trainAndPublish handles its own failures
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
+
+    private static ThreadPoolExecutor trainer() {
+        var executor = new ThreadPoolExecutor(1, 1, 60, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
+            var thread = new Thread(r, "jvector-streaming-training");
+            thread.setDaemon(true);
+            return thread;
+        });
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -518,7 +562,7 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         return l == null ? null : l.codes;
     }
 
-    /** True while the model is being trained, or the graph's vectors encoded, in the background. */
+    /** True while the model waits to train, trains, or the graph's vectors are encoded, in the background. */
     public boolean isTraining() {
         return training;
     }
