@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -431,6 +432,48 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
                 for (var q : queries) assertExactResults(index, data, q, vsf, Set.of(), 10);
                 index.close();
             }
+        }
+    }
+
+    @Test
+    public void aFailedTrainingIsReportedAndRetriedAfterAnotherTrainingCount() {
+        var data = vectors(3000, 10);
+        var queries = vectors(10, 11);
+        for (Kind kind : KINDS) {
+            // Fails the reads the background training and encoding make on the pool while set; inserts read on this
+            // thread.
+            var failing = new AtomicBoolean(true);
+            var source = new ListRandomAccessVectorValues(data, DIM) {
+                @Override
+                public VectorFloat<?> getVector(int node) {
+                    if (failing.get() && Thread.currentThread() instanceof ForkJoinWorkerThread)
+                        throw new IllegalStateException("injected training failure");
+                    return super.getVector(node);
+                }
+            };
+            var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+            var index = kind.cold(source, vsf, 1000, false, false);
+            for (int i = 0; i < 1000; i++) index.add(i);
+            awaitTraining(index);
+            assertFalse(kind.toString(), index.hasModel());
+            Throwable failure = index.trainingFailure();
+            assertNotNull(kind.toString(), failure);
+            for (var q : queries) assertExactResults(index, data, q, vsf, Set.of(), 10);
+
+            // No retry until another training count has been added: a failed retry would replace the failure.
+            for (int i = 1000; i < 1999; i++) index.add(i);
+            assertFalse(kind.toString(), index.isTraining());
+            assertSame(kind.toString(), failure, index.trainingFailure());
+            failing.set(false);
+            index.add(1999);
+            awaitTraining(index);
+            assertTrue(kind.toString(), index.hasModel());
+            assertNull(kind.toString(), index.trainingFailure());
+            for (int i = 2000; i < data.size(); i++) index.add(i);
+            for (int o = 0; o < data.size(); o++)
+                assertTrue(kind + " ordinal " + o, kind.hasCode(index, o, data.get(o)));
+            for (var q : queries) assertExactResults(index, data, q, vsf, Set.of(), 10);
+            index.close();
         }
     }
 

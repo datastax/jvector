@@ -55,6 +55,9 @@ import java.util.function.Supplier;
  * graph construction and searches score with the codes, searches reranked with exact scores. The graph is never
  * rebuilt, and an insert or search that began with exact scores finishes with them.</p>
  *
+ * <p><b>A failed training</b> is logged and reported by {@link #trainingFailure}. The index keeps scoring exactly and
+ * trains again once another training count of vectors has been added, as often as it takes.</p>
+ *
  * <p><b>The model is fixed</b> for the life of the index. An index created with a model starts with its codes.
  * A caller hands the trained model ({@code model()}) to its next index.</p>
  *
@@ -89,6 +92,12 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     private final Object background = new Object();
     private ForkJoinTask<?> task;
     private volatile boolean trainingStarted;
+    /**
+     * The vectors added before training starts: the training count, and another training count after a failure.
+     * Written before {@link #trainingStarted} is cleared and read after it, which makes it visible to inserts.
+     */
+    private long trainAt;
+    private volatile Throwable trainingFailure;
     private volatile boolean training;
     private volatile boolean closed;
     /** How long publishing the codes held inserts, in nanoseconds; 0 until then. */
@@ -227,6 +236,7 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         if (scores.live == null && trainingCount < 1)
             throw new IllegalArgumentException("trainingCount must be positive");
         this.trainingCount = trainingCount;
+        this.trainAt = trainingCount;
         this.finishModelAtFlush = finishModelAtFlush;
         this.reservoir = scores.live == null
                 ? new OrdinalReservoir((int) Math.min(Integer.MAX_VALUE, trainingCount)) : null;
@@ -290,7 +300,7 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
             lock.unlock();
         }
         if (l != null) return insert(l, ordinal);
-        if (!trainingStarted && reservoir.offered() >= trainingCount) startTraining();
+        if (!trainingStarted && reservoir.offered() >= trainAt) startTraining();
         return bytes;
     }
 
@@ -324,10 +334,10 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     // ---------------------------------------------------------------------------------------------
     // Training, encoding and publishing
 
-    /** Starts training the model on the pool, once. */
+    /** Starts training the model on the pool, unless a training has started or a failed one is still ending. */
     private void startTraining() {
         synchronized (background) {
-            if (trainingStarted || closed) return;
+            if (trainingStarted || training || closed) return;
             training = true;
             try {
                 task = PhysicalCoreExecutor.pool().submit(this::trainAndPublish);
@@ -350,7 +360,12 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
             publish(e);
         } catch (Throwable t) {
             encoding = null;
-            logger.warn("Training the streaming index's model failed; the index keeps scoring exactly", t);
+            trainingFailure = t;
+            synchronized (background) {
+                trainAt = reservoir.offered() + trainingCount;
+                trainingStarted = false; // a cold insert retries once another training count has been added
+            }
+            logger.warn("Training the streaming index's model failed; the index scores exactly until it retries", t);
         } finally {
             training = false;
         }
@@ -405,6 +420,7 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
             }
             scores.live = l;
             encoding = null;
+            trainingFailure = null;
             chargesDue = true;
         } finally {
             publishPauseNanos = System.nanoTime() - start;
@@ -498,6 +514,15 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     /** True while the model is being trained, or the graph's vectors encoded, in the background. */
     public boolean isTraining() {
         return training;
+    }
+
+    /**
+     * Why the last background training failed, or null if none has failed or the index has since switched to codes.
+     * After a failure the index keeps scoring exactly and trains again once another training count of vectors has been
+     * added.
+     */
+    public Throwable trainingFailure() {
+        return trainingFailure;
     }
 
     /**
