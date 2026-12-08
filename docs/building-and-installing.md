@@ -63,8 +63,8 @@ OpenBLAS) when installed and a slower Java implementation otherwise; see
 
 | Java runtime | Options | Provider |
 | --- | --- | --- |
-| 11 to 19 | none | Scalar |
-| 20 and 21 | `--add-modules jdk.incubator.vector` | Panama |
+| 11 to 20 | none | Scalar |
+| 21 | `--add-modules jdk.incubator.vector` | Panama |
 | 22 and newer | `--add-modules jdk.incubator.vector --enable-native-access=ALL-UNNAMED` | Native on Linux, else Panama |
 
 Without `--add-modules jdk.incubator.vector`, Java 21 and newer use the scalar provider. Do not

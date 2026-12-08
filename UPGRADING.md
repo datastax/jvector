@@ -87,8 +87,9 @@
   `StreamingExactIndex`. `coldStartSize` now starts PQ as well as ASH indexes cold, and is optional for both.
   Removed: `trainWhileStreaming` (a cold index always trains at its count) and `refineAfter` (an index keeps one
   model for its life).
-- On Java 20, JVector now uses its scalar provider instead of the Panama Vector API: Java 20's compiler miscompiles some
-  vector operations, which crashed the JVM. Java 21 and newer are unchanged. Java 20 reached end of life in 2023.
+- On Java 20, JVector now uses its scalar provider instead of the Panama Vector API: Java 20's compiler
+  miscompiles some vector operations, which crashed the JVM. Java 21 and newer are unchanged. Java 20 reached end
+  of life in 2023.
 - `ramBytesUsed()` now counts caches created after loading, so its value can grow while an index is open;
   see [Retained memory accounting](docs/retained-memory-accounting.md).
 - Saved (immutable) PQ vectors no longer build a scoring table per similarity function for graph-construction
