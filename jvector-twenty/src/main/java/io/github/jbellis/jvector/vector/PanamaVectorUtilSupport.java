@@ -77,6 +77,9 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     // their accumulators where the loop uses them, as the PQ kernels do. PanamaASHKernels and PanamaASHProjection use
     // vector constants only.
     private static final Class<?> ASH_FLOATS_CLASS = ASH_FLOATS.vectorType();
+    // The masked adds of the 1-bit kernels (ashMaskedAdd*) also cast their masks: compiled after other vector shapes
+    // had used the JDK's shared masked-lanewise code, the uncast form put every vector and mask on the heap.
+    private static final Class<?> ASH_FLOAT_MASKS_CLASS = ASH_FLOATS.maskType();
     private static final Class<?> ASH_INTS_CLASS = ASH_INTS.vectorType();
     private static final Class<?> ASH_SYM_FLOATS_CLASS = ASH_SYM_FLOATS.vectorType();
     private static final Class<?> ASH_SYM_SHORTS_CLASS = ASH_SYM_SHORTS.vectorType();
@@ -4657,15 +4660,15 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                 long m = (wordBits >>> off) & laneMask;
 
                 if (m != 0) {
-                    VectorMask<Float> bitMask = VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, m);
-                    FloatVector loaded = FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qOffset + baseDim + off);
+                    VectorMask<Float> bitMask = (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, m));
+                    FloatVector loaded = (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qOffset + baseDim + off));
 
                     // Round-robin distribution to accumulators to break dependency chains
                     switch (accumulatorIdx & 3) { // (idx % 4)
-                        case 0 -> acc0 = acc0.lanewise(VectorOperators.ADD, loaded, bitMask);
-                        case 1 -> acc1 = acc1.lanewise(VectorOperators.ADD, loaded, bitMask);
-                        case 2 -> acc2 = acc2.lanewise(VectorOperators.ADD, loaded, bitMask);
-                        case 3 -> acc3 = acc3.lanewise(VectorOperators.ADD, loaded, bitMask);
+                        case 0 -> acc0 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc0)).lanewise(VectorOperators.ADD, loaded, bitMask));
+                        case 1 -> acc1 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc1)).lanewise(VectorOperators.ADD, loaded, bitMask));
+                        case 2 -> acc2 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc2)).lanewise(VectorOperators.ADD, loaded, bitMask));
+                        case 3 -> acc3 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc3)).lanewise(VectorOperators.ADD, loaded, bitMask));
                     }
                 }
                 accumulatorIdx++;
@@ -4685,17 +4688,19 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
                 long m = (wordBits >>> off) & laneMask;
                 if (m == 0) continue;
 
-                VectorMask<Float> bitMask = VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, m);
+                VectorMask<Float> bitMask = (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, m));
                 int absIdx = qOffset + localIdx;
 
                 if (localIdx + LANES <= d) {
                     // Safe unmasked load
-                    acc0 = acc0.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, absIdx), bitMask);
+                    acc0 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc0)).lanewise(VectorOperators.ADD,
+                            (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, absIdx)), bitMask));
                 } else {
                     // Boundary masked load
                     VectorMask<Float> rangeMask = FloatVector.SPECIES_PREFERRED.indexInRange(absIdx, qOffset + d);
-                    acc0 = acc0.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, absIdx, rangeMask),
-                            bitMask.and(rangeMask));
+                    acc0 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc0)).lanewise(VectorOperators.ADD,
+                            (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, absIdx, rangeMask)),
+                            (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(bitMask.and(rangeMask))));
                 }
             }
         }
@@ -4805,14 +4810,18 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             int qBase = qOffset + (w << 6);
             long packed = packedVectors[packedBase + w];
 
-            acc0 = acc0.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 0) & 0xFFFFL));
-            acc1 = acc1.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 16) & 0xFFFFL));
-            acc2 = acc2.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 32) & 0xFFFFL));
-            acc3 = acc3.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 48) & 0xFFFFL));
+            acc0 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc0)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 0) & 0xFFFFL))));
+            acc1 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc1)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 16) & 0xFFFFL))));
+            acc2 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc2)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 32) & 0xFFFFL))));
+            acc3 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc3)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 48) & 0xFFFFL))));
         }
 
         int remainder = d & 63;
@@ -4822,23 +4831,27 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
             if (remainder > 0) {
                 VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, Math.min(remainder, 16));
-                acc0 = acc0.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase, valid),
-                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 0) & 0xFFFFL).and(valid));
+                acc0 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc0)).lanewise(VectorOperators.ADD,
+                        (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase, valid)),
+                        (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 0) & 0xFFFFL).and(valid))));
             }
             if (remainder > 16) {
                 VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, Math.min(remainder - 16, 16));
-                acc1 = acc1.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16, valid),
-                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 16) & 0xFFFFL).and(valid));
+                acc1 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc1)).lanewise(VectorOperators.ADD,
+                        (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16, valid)),
+                        (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 16) & 0xFFFFL).and(valid))));
             }
             if (remainder > 32) {
                 VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, Math.min(remainder - 32, 16));
-                acc2 = acc2.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32, valid),
-                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 32) & 0xFFFFL).and(valid));
+                acc2 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc2)).lanewise(VectorOperators.ADD,
+                        (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32, valid)),
+                        (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 32) & 0xFFFFL).and(valid))));
             }
             if (remainder > 48) {
                 VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, remainder - 48);
-                acc3 = acc3.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48, valid),
-                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 48) & 0xFFFFL).and(valid));
+                acc3 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc3)).lanewise(VectorOperators.ADD,
+                        (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48, valid)),
+                        (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 48) & 0xFFFFL).and(valid))));
             }
         }
 
@@ -4877,26 +4890,34 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             int qBase = qOffset + (w << 6);
 
             long packed0 = packedVectors[packedBase + w];
-            acc0 = acc0.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed0 >>> 0) & 0xFFFFL));
-            acc1 = acc1.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed0 >>> 16) & 0xFFFFL));
-            acc2 = acc2.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed0 >>> 32) & 0xFFFFL));
-            acc3 = acc3.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed0 >>> 48) & 0xFFFFL));
+            acc0 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc0)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed0 >>> 0) & 0xFFFFL))));
+            acc1 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc1)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed0 >>> 16) & 0xFFFFL))));
+            acc2 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc2)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed0 >>> 32) & 0xFFFFL))));
+            acc3 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc3)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed0 >>> 48) & 0xFFFFL))));
 
             long packed1 = packedVectors[packedBase + w + 1];
             int qBase1 = qBase + 64;
 
-            acc4 = acc4.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase1),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed1 >>> 0) & 0xFFFFL));
-            acc5 = acc5.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase1 + 16),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed1 >>> 16) & 0xFFFFL));
-            acc6 = acc6.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase1 + 32),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed1 >>> 32) & 0xFFFFL));
-            acc7 = acc7.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase1 + 48),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed1 >>> 48) & 0xFFFFL));
+            acc4 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc4)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase1)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed1 >>> 0) & 0xFFFFL))));
+            acc5 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc5)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase1 + 16)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed1 >>> 16) & 0xFFFFL))));
+            acc6 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc6)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase1 + 32)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed1 >>> 32) & 0xFFFFL))));
+            acc7 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc7)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase1 + 48)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed1 >>> 48) & 0xFFFFL))));
         }
 
         // One remaining complete word.
@@ -4904,14 +4925,18 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
             int qBase = qOffset + (w << 6);
             long packed = packedVectors[packedBase + w];
 
-            acc0 = acc0.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 0) & 0xFFFFL));
-            acc1 = acc1.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 16) & 0xFFFFL));
-            acc2 = acc2.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 32) & 0xFFFFL));
-            acc3 = acc3.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48),
-                    VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 48) & 0xFFFFL));
+            acc0 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc0)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 0) & 0xFFFFL))));
+            acc1 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc1)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 16) & 0xFFFFL))));
+            acc2 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc2)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 32) & 0xFFFFL))));
+            acc3 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc3)).lanewise(VectorOperators.ADD,
+                    (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48)),
+                    (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 48) & 0xFFFFL))));
         }
 
         int remainder = d & 63;
@@ -4921,23 +4946,27 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
 
             if (remainder > 0) {
                 VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, Math.min(remainder, 16));
-                acc4 = acc4.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase, valid),
-                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 0) & 0xFFFFL).and(valid));
+                acc4 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc4)).lanewise(VectorOperators.ADD,
+                        (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase, valid)),
+                        (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 0) & 0xFFFFL).and(valid))));
             }
             if (remainder > 16) {
                 VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, Math.min(remainder - 16, 16));
-                acc5 = acc5.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16, valid),
-                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 16) & 0xFFFFL).and(valid));
+                acc5 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc5)).lanewise(VectorOperators.ADD,
+                        (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 16, valid)),
+                        (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 16) & 0xFFFFL).and(valid))));
             }
             if (remainder > 32) {
                 VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, Math.min(remainder - 32, 16));
-                acc6 = acc6.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32, valid),
-                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 32) & 0xFFFFL).and(valid));
+                acc6 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc6)).lanewise(VectorOperators.ADD,
+                        (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 32, valid)),
+                        (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 32) & 0xFFFFL).and(valid))));
             }
             if (remainder > 48) {
                 VectorMask<Float> valid = FloatVector.SPECIES_PREFERRED.indexInRange(0, remainder - 48);
-                acc7 = acc7.lanewise(VectorOperators.ADD, FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48, valid),
-                        VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 48) & 0xFFFFL).and(valid));
+                acc7 = (FloatVector) ASH_FLOATS_CLASS.cast(((FloatVector) ASH_FLOATS_CLASS.cast(acc7)).lanewise(VectorOperators.ADD,
+                        (FloatVector) ASH_FLOATS_CLASS.cast(FloatVector.fromArray(FloatVector.SPECIES_PREFERRED, tildeQ, qBase + 48, valid)),
+                        (VectorMask<Float>) ASH_FLOAT_MASKS_CLASS.cast(VectorMask.fromLong(FloatVector.SPECIES_PREFERRED, (packed >>> 48) & 0xFFFFL).and(valid))));
             }
         }
 
