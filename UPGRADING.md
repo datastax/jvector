@@ -52,7 +52,7 @@
   the `StreamingIndex` interface. Each holds no copy of the vectors; a source that implements
   `InPlaceVectorValues` is scored where its vectors are stored. See
   [Streaming index construction](docs/streaming-indexes.md).
-- Affine INT8 (AINT8) vectors: `AffineInt8Quantization` and `AffineInt8Vectors` for bulk builds, a streaming
+- Affine INT8 (AINT8) vectors (experimental): `AffineInt8Quantization` and `AffineInt8Vectors` for bulk builds, a streaming
   `StreamingAffineInt8Index`, rows kept beside an on-disk graph, and inline AINT8 rows (format 7) that rerank
   PQ or ASH codes. See [Affine INT8 graphs](docs/aint8.md).
 - `AsymmetricHashing.setQueryOptions(ASHQueryProjection, maxBatchSize)` sets a model's query projection

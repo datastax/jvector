@@ -7,6 +7,8 @@ on a busy machine, and they are integer dot products (one VNNI instruction per 6
 This suits live indexes that are built while vectors arrive, such as a database's in-memory index,
 which keeps the full-precision vectors anyway and can rerank from them.
 
+AINT8 is experimental: its API and its on-disk rows may change between releases.
+
 ## How vectors are quantized
 
 `AffineInt8Quantization` centers each vector on a fixed mean `m` and stores the centered vector

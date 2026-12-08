@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.graph.similarity;
 
+import io.github.jbellis.jvector.annotations.Experimental;
 import io.github.jbellis.jvector.graph.InPlaceVectorValues;
 import io.github.jbellis.jvector.graph.RandomAccessByteVectorValues;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
@@ -533,6 +534,7 @@ public interface BuildScoreProvider {
      * similarity they were quantized for. Every node must have its row before it is added to the graph, as
      * {@link AffineInt8Quantization#encodeAll} or {@link AffineInt8Vectors#encodeAndSet} gives it.
      */
+    @Experimental
     static BuildScoreProvider aint8BuildScoreProvider(AffineInt8Vectors vectors) {
         return vectors.buildScoreProvider();
     }
