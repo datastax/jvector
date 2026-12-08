@@ -133,6 +133,71 @@ jobs:
           name: surefire-results--isa-avx512f-${{ matrix.max_isa }}-${{ matrix.jdk }}
           path: "**/target/surefire-reports/**"
 
+  # ASH training calls BLAS and LAPACK through netlib, which loads the system libblas.so.3 and
+  # liblapack.so.3. The jobs above have neither, so they test netlib's Java fallback; this job runs
+  # the suite with the native provider against each supported native library.
+  blas-backends:
+    concurrency:
+      group: ${{ github.ref }}-${{ github.job }}-${{ matrix.blas }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        blas: [ openblas-pthread, openblas-openmp, mkl ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 24
+        uses: actions/setup-java@v3
+        with:
+          java-version: 24
+          distribution: temurin
+          cache: maven
+      - name: Install native build dependencies
+        run: |
+          sudo apt update && sudo apt install -y gcc cmake meson ninja-build
+      - name: Install ${{ matrix.blas }} as libblas.so.3 and liblapack.so.3
+        run: |
+          lib=/usr/lib/x86_64-linux-gnu
+          case "${{ matrix.blas }}" in
+            openblas-pthread|openblas-openmp)
+              sudo apt install -y "lib$(echo ${{ matrix.blas }} | sed s/-/0-/)"
+              blas="$lib/${{ matrix.blas }}/libblas.so.3"; lapack="$lib/${{ matrix.blas }}/liblapack.so.3" ;;
+            mkl)
+              echo "libmkl-rt libmkl-rt/use-as-default-blas-lapack boolean false" | sudo debconf-set-selections
+              sudo DEBIAN_FRONTEND=noninteractive apt install -y libmkl-rt
+              blas="$lib/libmkl_rt.so"; lapack="$lib/libmkl_rt.so" ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/blas"
+          ln -sf "$blas" "$RUNNER_TEMP/blas/libblas.so.3"
+          ln -sf "$lapack" "$RUNNER_TEMP/blas/liblapack.so.3"
+          ls -lL "$RUNNER_TEMP/blas"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/blas" >> "$GITHUB_ENV"
+      - name: Test full suite with native vectorization and ${{ matrix.blas }}
+        run: >-
+          mvn -B -Punix-amd64-profile -Dnative.onednn=true test
+          -DTest_RequireSpecificVectorizationProvider=NativeVectorizationProvider
+      - name: Check that the BLAS thread tests ran against ${{ matrix.blas }}
+        run: |
+          report=jvector-native/target/surefire-reports/TEST-io.github.jbellis.jvector.vector.NativeBlasThreadsTest.xml
+          skipped=$(grep -c '<skipped' "$report" || true)
+          # Only the OpenBLAS-specific test may skip, and only with MKL.
+          expected=$([ "${{ matrix.blas }}" = mkl ] && echo 1 || echo 0)
+          echo "NativeBlasThreadsTest skipped $skipped, expected $expected"
+          [ "$skipped" = "$expected" ]
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2
+        with:
+          paths: |
+            **/target/surefire-reports/TEST-*.xml
+      - name: Upload Surefire Test Results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: surefire-results--blas-${{ matrix.blas }}
+          path: "**/target/surefire-reports/**"
+
   build:
     concurrency:
         group: ${{ github.ref }}-${{ github.job }}-${{ matrix.jdk }}-${{ matrix.os }}

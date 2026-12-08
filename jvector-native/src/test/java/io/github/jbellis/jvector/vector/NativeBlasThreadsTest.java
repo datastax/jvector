@@ -128,11 +128,13 @@ class NativeBlasThreadsTest {
         assumeTrue(supported() && Files.isDirectory(Path.of("/proc/self/task")),
                 "Needs native BLAS thread control and Linux thread accounting");
         int cores = Runtime.getRuntime().availableProcessors();
-        assumeTrue(cores >= 16, "Needs enough CPUs to tell one BLAS thread from many");
+        assumeTrue(cores >= 4, "Needs enough CPUs to tell one BLAS thread from many");
         int single = nativeThreadsBusy("single");
         int pooled = nativeThreadsBusy("pooled");
+        // The executor's own thread runs one share of the work, so at most cores - 1 native threads join it.
+        int many = Math.min(8, cores / 2);
         assertTrue(single <= 1, "Training without an executor ran on " + single + " native threads");
-        assertTrue(pooled >= single + 8, "Training with a " + cores + "-thread executor ran on only "
+        assertTrue(pooled >= single + many, "Training with a " + cores + "-thread executor ran on only "
                 + pooled + " native threads; the BLAS limit may not be applied");
     }
 
