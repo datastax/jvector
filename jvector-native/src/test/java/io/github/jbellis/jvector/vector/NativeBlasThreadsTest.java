@@ -95,8 +95,9 @@ class NativeBlasThreadsTest {
     @Test
     void openBlasScopesOnTwoThreadsShareAndRestoreTheProcessCount() throws Throwable {
         assumeTrue(NativeBlasThreads.description().startsWith("OpenBLAS"), "OpenBLAS is not the native BLAS");
-        // openblas_set_num_threads_local also sets the process-wide count, so OpenBLAS must use
-        // the reference-counted process-wide path.
+        assumeTrue(!NativeBlasThreads.description().contains("OpenMP"), "OpenBLAS built with OpenMP sets threads per thread");
+        // openblas_set_num_threads_local also sets the process-wide count, so OpenBLAS without
+        // OpenMP must use the reference-counted process-wide path.
         assertEquals("OpenBLAS process-wide threads", NativeBlasThreads.description());
         String path = System.getProperty("dev.ludovic.netlib.blas.nativeLibPath");
         String library = path != null ? path : System.getProperty("dev.ludovic.netlib.blas.nativeLib", "libblas.so.3");

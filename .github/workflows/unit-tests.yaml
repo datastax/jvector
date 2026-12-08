@@ -181,8 +181,8 @@ jobs:
         run: |
           report=jvector-native/target/surefire-reports/TEST-io.github.jbellis.jvector.vector.NativeBlasThreadsTest.xml
           skipped=$(grep -c '<skipped' "$report" || true)
-          # Only the OpenBLAS-specific test may skip, and only with MKL.
-          expected=$([ "${{ matrix.blas }}" = mkl ] && echo 1 || echo 0)
+          # Only the process-wide OpenBLAS test may skip, and only where that path is not used.
+          expected=$([ "${{ matrix.blas }}" = openblas-pthread ] && echo 0 || echo 1)
           echo "NativeBlasThreadsTest skipped $skipped, expected $expected"
           [ "$skipped" = "$expected" ]
       - name: Test Summary
