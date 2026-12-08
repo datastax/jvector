@@ -26,6 +26,7 @@ import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
+import io.github.jbellis.jvector.graph.disk.feature.InlineAffineInt8Vectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedNVQ;
@@ -33,6 +34,7 @@ import io.github.jbellis.jvector.graph.disk.feature.SeparatedVectors;
 import io.github.jbellis.jvector.util.ExplicitThreadLocal;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.util.ThreadScratch;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -150,6 +152,7 @@ public class TestRetainedMemoryAccounting {
         verifyRequestedLayout();
         verifyBuffers();
         verifyPQStorage();
+        verifyAint8Storage();
         verifyGraphs();
         verifyAshGraphs();
         System.out.println("Footprint graph metadata maxError=" + maxMetadataError);
@@ -232,6 +235,7 @@ public class TestRetainedMemoryAccounting {
                         for (FeatureId feature : List.of(FeatureId.NVQ_VECTORS, FeatureId.SEPARATED_VECTORS, FeatureId.SEPARATED_NVQ)) {
                             verifyGraph(version, shape, pq, feature);
                         }
+                        if (version >= 7) verifyGraph(version, shape, pq, FeatureId.INLINE_AINT8_VECTORS);
                     }
                 }
             }
@@ -388,6 +392,32 @@ public class TestRetainedMemoryAccounting {
         assertPQStorage(mutable, pq);
     }
 
+    /** AINT8 quantization and growing rows: empty, then across chunk boundaries with zero rows and gaps. */
+    private static void verifyAint8Storage() throws Exception {
+        var types = VectorizationProvider.getInstance().getVectorTypeSupport();
+        var random = new Random(4127);
+        for (int dimension : new int[]{1, 7, 32, 384, 768}) {
+            for (var vsf : VectorSimilarityFunction.values()) {
+                var mean = types.createFloatVector(dimension);
+                for (int d = 0; d < dimension; d++) mean.set(d, (float) random.nextGaussian());
+                var quantization = new AffineInt8Quantization(dimension, vsf, mean);
+                assertEquals("AINT8 model " + dimension + " " + vsf, measured(quantization, Collections.emptySet()),
+                        quantization.ramBytesUsed());
+                var rows = new AffineInt8Vectors(quantization);
+                assertEquals("AINT8 rows empty " + dimension, measured(rows, Collections.emptySet()), rows.ramBytesUsed());
+                var v = types.createFloatVector(dimension);
+                for (int d = 0; d < dimension; d++) v.set(d, (float) random.nextGaussian());
+                var encoded = quantization.encode(v);
+                for (int ordinal : new int[]{0, 1, 1023, 1024, 1500, 3000}) {
+                    if (ordinal == 1500) rows.setZero(ordinal);
+                    else rows.set(ordinal, encoded);
+                    assertEquals("AINT8 rows " + dimension + " up to " + ordinal,
+                            measured(rows, Collections.emptySet()), rows.ramBytesUsed());
+                }
+            }
+        }
+    }
+
     private static void assertPQStorage(PQVectors vectors, ProductQuantization pq) throws Exception {
         Set<Object> external = Collections.newSetFromMap(new IdentityHashMap<>());
         // Each chunk is charged for everything it retains, including backing storage that it may
@@ -439,6 +469,13 @@ public class TestRetainedMemoryAccounting {
                         else builder.with(new SeparatedNVQ(nvq, 0));
                         var encoded = nvq.encode(vector);
                         suppliers.put(reranking, node -> new NVQ.State(encoded));
+                        break;
+                    case INLINE_AINT8_VECTORS:
+                        var aint8 = new AffineInt8Quantization(dimension, VectorSimilarityFunction.EUCLIDEAN,
+                                types.createFloatVector(dimension));
+                        builder.with(new InlineAffineInt8Vectors(aint8));
+                        var row = aint8.encode(vector);
+                        suppliers.put(reranking, node -> new InlineAffineInt8Vectors.State(row));
                         break;
                     default:
                         throw new AssertionError(reranking);

@@ -20,6 +20,7 @@ import io.github.jbellis.jvector.annotations.Experimental;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.quantization.AffineInt8Quantization;
 import io.github.jbellis.jvector.quantization.AffineInt8Vectors;
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -178,6 +179,13 @@ public final class StreamingAffineInt8Index extends AbstractTrainedStreamingInde
     protected long modelHeapBytes(AffineInt8Vectors codes) {
         return codes.getCompressor().ramBytesUsed();
     }
+
+    @Override
+    protected long retainedHeapBytes() {
+        return initial == null ? 0 : MODEL_BYTES + initial.mean.ramBytesUsed();
+    }
+
+    private static final long MODEL_BYTES = RamUsageEstimator.shallowSizeOfInstance(Model.class);
 
     @Override
     protected long nativeBytesUsed(AffineInt8Vectors codes) {

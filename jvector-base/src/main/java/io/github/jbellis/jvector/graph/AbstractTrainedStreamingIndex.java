@@ -297,6 +297,11 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     /** The codes' graph scores and per-vector size. */
     protected abstract Live<C> live(C codes);
 
+    /** Heap the index keeps besides its graph, sample and codes, such as the model it started from; none by default. */
+    protected long retainedHeapBytes() {
+        return 0;
+    }
+
     /** The heap the model of {@code codes} takes, which the codes of vectors do not include. */
     protected abstract long modelHeapBytes(C codes);
 
@@ -672,9 +677,10 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         return heapBytesUsed() + nativeBytesUsed();
     }
 
-    /** The index itself and its running mean, which grows by one set of sums per inserting thread. */
+    /** The index itself, its running means (which grow by one set of sums per inserting thread) and what it retains. */
     private long ownHeapBytes() {
-        return shallowBytes + mean.ramBytesUsed();
+        return shallowBytes + mean.ramBytesUsed() + (unitMean == null ? 0 : unitMean.ramBytesUsed())
+                + retainedHeapBytes();
     }
 
     /** The part of {@link #ramBytesUsed} on the Java heap: graph, codes, the model's heap and the sample. */
