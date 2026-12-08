@@ -70,7 +70,8 @@ class StreamingInPlaceTest {
     static void setUp() {
         arena = Arena.ofShared();
         vectors = generate(SIZE, 1301);
-        queries = generate(20, 1302);
+        // Enough queries that the recall margins (0.05) span many results, not a handful.
+        queries = generate(100, 1302);
     }
 
     @AfterAll
