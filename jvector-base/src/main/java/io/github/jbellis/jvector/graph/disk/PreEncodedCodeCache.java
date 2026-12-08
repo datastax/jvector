@@ -25,6 +25,7 @@ import sun.misc.Unsafe;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
+import java.nio.FloatBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -90,6 +91,7 @@ public final class PreEncodedCodeCache implements AutoCloseable {
     private final FileChannel channel;
     private final long baseOffset;
     private final ThreadLocal<ByteBuffer[]> viewsPerThread;
+    private final ThreadLocal<FloatBuffer[]> floatViewsPerThread;   // one per chunk, filled on first float read (see getFloats)
     private final ThreadLocal<ByteBuffer> warmByte = ThreadLocal.withInitial(() -> ByteBuffer.allocateDirect(1));
 
     /**
@@ -119,6 +121,7 @@ public final class PreEncodedCodeCache implements AutoCloseable {
             }
             return views;
         });
+        this.floatViewsPerThread = ThreadLocal.withInitial(() -> new FloatBuffer[chunks.length]);
     }
 
     /**
@@ -334,13 +337,32 @@ public final class PreEncodedCodeCache implements AutoCloseable {
         }
     }
 
-    /** Reads the code at {@code ordinal} as little-endian floats straight from the mapping. */
+    /**
+     * Reads the code at {@code ordinal} as little-endian floats straight from the mapping. The walk calls this once
+     * per store row of every range, so the float view over each chunk is taken once per thread and kept: building one
+     * per read allocated a buffer for every row of a 60-million-node merge.
+     */
     public void getFloats(int ordinal, float[] dst, int count) {
         int chunk = ordinal / codesPerChunk;
         int inChunk = ordinal - chunk * codesPerChunk;
-        ByteBuffer view = viewsPerThread.get()[chunk];
-        view.position(inChunk * codeSize);
-        view.order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(dst, 0, count);
+        int offset = inChunk * codeSize;
+        if ((offset & 3) != 0) {   // a code whose rows are not float-aligned: through the bytes
+            ByteBuffer view = viewsPerThread.get()[chunk];
+            view.position(offset);
+            view.order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(dst, 0, count);
+            return;
+        }
+        FloatBuffer[] floats = floatViewsPerThread.get();
+        FloatBuffer view = floats[chunk];
+        if (view == null) {
+            // over the whole chunk, so the byte views' position and limit stay the callers' read state
+            ByteBuffer whole = chunks[chunk].duplicate();
+            whole.clear();
+            view = whole.order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+            floats[chunk] = view;
+        }
+        view.position(offset >> 2);
+        view.get(dst, 0, count);
     }
 
     /**

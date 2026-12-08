@@ -2369,12 +2369,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                                                               int searchSourceIdx,
                                                               OnDiskGraphIndex.View searchView,
                                                               VectorFloat<?> baseVec) {
-        // Exact scores come from the search path's own score function over the source's view, so the
-        // searcher scores a node's neighbours in bulk (RandomAccessVectorValues.similarityTo) as it does
-        // for any other on-disk search, and any change to that path reaches the merge unchanged.
-        var exact = (ScoreFunction.ExactScoreFunction) DefaultSearchScoreProvider.exact(baseVec, similarityFunction, searchView).scoreFunction();
         if (compressedPrecision && searchSource.getFeatures().containsKey(FeatureId.FUSED_PQ)) {
-            var asf = ((FusedPQ) searchSource.getFeatures().get(FeatureId.FUSED_PQ)).approximateScoreFunctionFor(baseVec, similarityFunction, searchView, exact);
+            var asf = ((FusedPQ) searchSource.getFeatures().get(FeatureId.FUSED_PQ))
+                    .approximateScoreFunctionFor(baseVec, similarityFunction, searchView, exactScoreFunction(baseVec, searchView));
 
             return new DefaultSearchScoreProvider(asf);
         }
@@ -2390,11 +2387,37 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             // Dead nodes have no merged ordinal (and no cached code); the search may still traverse them. Score them
             // at the floor: they are excluded from results by the alive filter, and candidates are exact-rescored
             // before diversity regardless (below every live node: scores may be negative since #848).
-            return new DefaultSearchScoreProvider((ScoreFunction.ApproximateScoreFunction) node ->
-                    alive.get(node) ? codeScores.similarityTo(mapper.oldToNew(node)) : Float.NEGATIVE_INFINITY);
+            // The decoder borrows its query table from the thread's pool for the length of the search (#870), and
+            // gives it back through release(): a wrapper that did not forward release would leave the search's
+            // implicit release unable to reach it, allocating a table per node per source for the collector instead.
+            return new DefaultSearchScoreProvider(new ScoreFunction.ApproximateScoreFunction() {
+                @Override
+                public float similarityTo(int node) {
+                    return alive.get(node) ? codeScores.similarityTo(mapper.oldToNew(node)) : Float.NEGATIVE_INFINITY;
+                }
+
+                @Override
+                public void release() {
+                    codeScores.release();
+                }
+
+                @Override
+                public boolean isReleased() {
+                    return codeScores.isReleased();
+                }
+            });
         }
 
-        return new DefaultSearchScoreProvider(exact);
+        return new DefaultSearchScoreProvider(exactScoreFunction(baseVec, searchView));
+    }
+
+    /**
+     * The search path's own exact score function over a source's view, so the searcher scores a node's neighbours in
+     * bulk ({@link io.github.jbellis.jvector.graph.RandomAccessVectorValues#similarityTo}) as it does for any other
+     * on-disk search, and any change to that path reaches the merge unchanged.
+     */
+    private ScoreFunction.ExactScoreFunction exactScoreFunction(VectorFloat<?> baseVec, OnDiskGraphIndex.View searchView) {
+        return (ScoreFunction.ExactScoreFunction) DefaultSearchScoreProvider.exact(baseVec, similarityFunction, searchView).scoreFunction();
     }
 
     /**
