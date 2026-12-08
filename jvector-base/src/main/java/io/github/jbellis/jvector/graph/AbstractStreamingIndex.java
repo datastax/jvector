@@ -71,13 +71,34 @@ abstract class AbstractStreamingIndex<V> implements StreamingIndex<V> {
     }
 
     /**
-     * The growth of {@link #scratchBytes} since it was last reported, for an insert to report; recounted on about one
-     * call in 1024, else zero.
+     * Whether the insert of {@code ordinal} recounts memory allocated outside inserts: at ordinals 0, 1, 2, 4, ...
+     * up to 4096, while threads start and their scratch grows, then every 4096th, and on about one other insert in
+     * 4096 for callers whose ordinals are not sequential.
      */
-    protected long chargeScratch() {
-        if ((ThreadLocalRandom.current().nextInt() & 1023) != 0) return 0;
+    protected static boolean recountDue(int ordinal) {
+        return (ordinal & (ordinal - 1)) == 0 || (ordinal & 4095) == 0
+                || (ThreadLocalRandom.current().nextInt() & 4095) == 0;
+    }
+
+    /**
+     * Memory outside inserts as charged to them, at twice its size when recounted: per-thread scratch, and the graph's
+     * memory beyond what each insert reports for its node, such as its per-node completion times. Both grow by
+     * doubling arrays, so this covers their growth until the next recount and inserts err high, never low.
+     */
+    protected long chargedScratchBytes() {
+        var graph = graph();
+        long nodes = 0;
+        for (int level = 0; level <= graph.getMaxLevel(); level++) {
+            nodes += graph.size(level) * graph.ramBytesUsedOneNode(level);
+        }
+        return 2 * (scratchBytes() + Math.max(0, graph.ramBytesUsed() - nodes));
+    }
+
+    /** The growth of {@link #chargedScratchBytes} since it was last reported, for the insert of {@code ordinal}. */
+    protected long chargeScratch(int ordinal) {
+        if (!recountDue(ordinal)) return 0;
         synchronized (scratchCharges) {
-            long delta = Math.max(0, scratchBytes() - reportedScratch);
+            long delta = Math.max(0, chargedScratchBytes() - reportedScratch);
             reportedScratch += delta;
             return delta;
         }

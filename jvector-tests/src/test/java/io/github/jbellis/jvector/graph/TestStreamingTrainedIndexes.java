@@ -414,9 +414,10 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
         // The first insert after the switch reports the model and the codes of the vectors added while cold.
         reported.addAndGet(index.add(n - 1));
         assertTrue(what, index.hasModel());
+        // Inserts report conservatively: never less than the index holds, and per-thread scratch with headroom.
         long held = index.heapBytesUsed();
         assertTrue(what + ": reported heap " + reported.get() + " vs held " + held,
-                Math.abs(reported.get() - held) <= held / 10);
+                reported.get() >= held && reported.get() <= held + index.chargedScratchBytes());
     }
 
     @Test

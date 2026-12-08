@@ -127,9 +127,10 @@ public class TestStreamingExactIndex extends RandomizedTest {
         long afterSearches = index.ramBytesUsed();
         assertTrue("searchers are counted: " + beforeSearches + " then " + afterSearches,
                 afterSearches > beforeSearches + threads.length * 1024L);
-        // Inserts report what the index held before the searches: graph nodes plus the recounted scratch.
+        // Inserts report conservatively what the index held before the searches: graph nodes, scratch with headroom.
         long held = beforeSearches - RamUsageEstimator.shallowSizeOfInstance(StreamingExactIndex.class);
-        assertTrue("reported " + reported + " vs held " + held, Math.abs(reported - held) <= held / 10);
+        assertTrue("reported " + reported + " vs held " + held,
+                reported >= held && reported <= held + index.chargedScratchBytes());
     }
 
     @Test

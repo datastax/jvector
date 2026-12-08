@@ -299,7 +299,8 @@ public class TestStreamingASHIndex extends RandomizedTest {
         assertTrue(index.hasModel());
 
         long held = index.heapBytesUsed();
-        assertTrue("reported heap " + heap + " vs held " + held, Math.abs(heap - held) <= held / 10);
+        // Inserts report conservatively: never less than the index holds, and per-thread scratch with headroom.
+        assertTrue("reported heap " + heap + " vs held " + held, heap >= held && heap <= held + index.chargedScratchBytes());
         assertEquals("native memory is reported apart from heap", index.nativeBytesUsed(), nativeBytes);
         assertEquals(index.ramBytesUsed(), index.heapBytesUsed() + index.nativeBytesUsed());
     }

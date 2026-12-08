@@ -90,7 +90,7 @@ public final class StreamingExactIndex<V> extends AbstractStreamingIndex<V> {
      */
     @Override
     public long add(int ordinal) {
-        return builder.addGraphNode(ordinal, scores.searchProviderFor(ordinal)) + chargeScratch();
+        return builder.addGraphNode(ordinal, scores.searchProviderFor(ordinal)) + chargeScratch(ordinal);
     }
 
     /** The {@code topK} nearest vectors to {@code query}, from a graph search for {@code rerankK} with exact scores. */

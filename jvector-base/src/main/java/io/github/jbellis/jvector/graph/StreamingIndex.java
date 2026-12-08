@@ -48,8 +48,8 @@ public interface StreamingIndex<V> extends Accountable, AutoCloseable {
      * Adds the caller's vector at {@code ordinal}.
      *
      * @return the heap the insert added to the index, including memory allocated outside inserts (a model, codes, and
-     *         per-thread search scratch), which is recounted on a sample of inserts; {@link #ramBytesUsed} is always
-     *         current, so read it for a memory budget when searches may run without inserts
+     *         per-thread search scratch), which is recounted on some inserts and charged with headroom, so the sum
+     *         errs high; {@link #ramBytesUsed} is the exact current figure
      */
     long add(int ordinal);
 

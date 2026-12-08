@@ -39,7 +39,6 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -123,8 +122,8 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
 
     // Memory allocated outside inserts (the sample, the model, and the codes of the vectors added while the index
     // scored exactly) is reported on the insert path, heap through add() and native through takeNativeBytes().
-    // Guarded by itself; the charge is recounted when the codes are published and on about one insert in 1024, which
-    // catches memory a model allocates when first used.
+    // Guarded by itself; the charge is recounted when the codes are published and on the inserts recountDue picks,
+    // which catches memory a model allocates when first used.
     private final Object charges = new Object();
     private final long shallowBytes;
     private long reportedHeap;
@@ -304,7 +303,7 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
     public long add(int ordinal) {
         Live<C> l = scores.live;
         long bytes = l != null ? insert(l, ordinal) : addCold(ordinal);
-        return bytes + chargeOutsideInserts();
+        return bytes + chargeOutsideInserts(ordinal);
     }
 
     /** Encodes the vector, then links it into the graph with the codes' scores. */
@@ -603,14 +602,14 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
 
     /**
      * The heap allocated outside inserts since it was last reported, also moving native memory allocated since then to
-     * {@link #takeNativeBytes}. Cheap unless a recount is due: when the codes are published, and on about one insert
-     * in 1024.
+     * {@link #takeNativeBytes}. Cheap unless a recount is due: when the codes are published, and on the inserts
+     * {@link #recountDue} picks.
      */
-    private long chargeOutsideInserts() {
-        if (!chargesDue && (ThreadLocalRandom.current().nextInt() & 1023) != 0) return 0;
+    private long chargeOutsideInserts(int ordinal) {
+        if (!chargesDue && !recountDue(ordinal)) return 0;
         synchronized (charges) {
             chargesDue = false;
-            long heap = ownHeapBytes() + scratchBytes() + (reservoir == null ? 0 : reservoir.ramBytesUsed())
+            long heap = ownHeapBytes() + chargedScratchBytes() + (reservoir == null ? 0 : reservoir.ramBytesUsed())
                     + codedOutsideInserts;
             long nativeBytes = 0;
             Live<C> l = scores.live;
