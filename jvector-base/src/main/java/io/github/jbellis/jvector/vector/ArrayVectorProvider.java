@@ -87,8 +87,18 @@ final class ArrayVectorProvider implements VectorTypeSupport
 
     @Override
     public void readByteSequence(RandomAccessReader r, ByteSequence<?> sequence) throws IOException {
-        ArrayByteSequence v = (ArrayByteSequence) sequence;
-        r.readFully(v.get());
+        if (sequence instanceof ArrayByteSequence) {
+            r.readFully(((ArrayByteSequence) sequence).get());
+        } else {
+            readIntoSlice(r, sequence);
+        }
+    }
+
+    // Kept out of readByteSequence so the whole-array read stays small enough to inline.
+    private static void readIntoSlice(RandomAccessReader r, ByteSequence<?> sequence) throws IOException {
+        // a slice shares its parent's array, so read only into its own range
+        byte[] data = (byte[]) sequence.get();
+        r.readFully(ByteBuffer.wrap(data, sequence.offset(), sequence.length()));
     }
 
     @Override

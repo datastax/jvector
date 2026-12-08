@@ -16,6 +16,7 @@
 package io.github.jbellis.jvector.vector;
 
 import io.github.jbellis.jvector.disk.ByteBufferIndexWriter;
+import io.github.jbellis.jvector.disk.ByteBufferReader;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.junit.jupiter.api.Test;
@@ -27,9 +28,9 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
- * Partial copies and slice writes through {@link ByteSequence#copyFrom} and
- * {@link VectorTypeSupport#writeByteSequence}, for the array types and for the active provider's types (native ones
- * when the native provider is enabled).
+ * Partial copies, slice writes and slice reads through {@link ByteSequence#copyFrom},
+ * {@link VectorTypeSupport#writeByteSequence} and {@link VectorTypeSupport#readByteSequence}, for the array types
+ * and for the active provider's types (native ones when the native provider is enabled).
  */
 class TestByteSequenceCopyAndWrite {
     private static final VectorTypeSupport ARRAY = new DefaultVectorizationProvider().getVectorTypeSupport();
@@ -104,6 +105,20 @@ class TestByteSequenceCopyAndWrite {
             ByteSequence<?> whole = sequence(vts, 1, 2, 3, 4, 5, 6, 7, 8);
             assertArrayEquals(new byte[] {1, 2, 3, 4, 5, 6, 7, 8}, written(vts, whole));
             assertArrayEquals(new byte[] {3, 4, 5}, written(vts, whole.slice(2, 3)));
+        }
+    }
+
+    @Test
+    void readFillsOnlyTheSlice() throws IOException {
+        for (VectorTypeSupport vts : new VectorTypeSupport[] {ARRAY, ACTIVE}) {
+            ByteSequence<?> whole = vts.createByteSequence(4);
+            vts.readByteSequence(new ByteBufferReader(ByteBuffer.wrap(new byte[] {1, 2, 3, 4})), whole);
+            assertArrayEquals(new byte[] {1, 2, 3, 4}, bytes(whole));
+
+            // the parent has bytes on both sides of the slice, which the read must leave alone
+            ByteSequence<?> parent = sequence(vts, 9, 9, 9, 9, 9, 9, 9, 9);
+            vts.readByteSequence(new ByteBufferReader(ByteBuffer.wrap(new byte[] {5, 6, 7})), parent.slice(2, 3));
+            assertArrayEquals(new byte[] {9, 9, 5, 6, 7, 9, 9, 9}, bytes(parent));
         }
     }
 }
