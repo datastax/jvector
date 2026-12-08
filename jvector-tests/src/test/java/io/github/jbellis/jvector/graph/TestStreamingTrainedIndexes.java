@@ -467,7 +467,7 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
     @Test
     public void aWarmIndexStartsWithTheModelAndNeverTrains() {
         var data = vectors(3000, 5);
-        var queries = vectors(40, 6);
+        var queries = vectors(200, 6);
         for (Kind kind : KINDS) {
             for (var vsf : SIMILARITIES) {
                 var cold = kind.cold(new ListRandomAccessVectorValues(data, DIM), vsf, 1500, false, false);
