@@ -148,13 +148,18 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         }
     }
 
-    /** Codes being filled after training: which graph nodes have one is claimed in {@link #encoded}. */
+    /**
+     * Codes being filled after training, with the scores they are published with: which graph nodes have one is
+     * claimed in {@link #encoded}.
+     */
     private static final class Encoding<C> {
+        final Live<C> live;
         final C codes;
         final ThreadSafeGrowableBitSet encoded;
 
-        Encoding(C codes, int capacity) {
-            this.codes = codes;
+        Encoding(Live<C> live, int capacity) {
+            this.live = live;
+            this.codes = live.codes;
             this.encoded = new ThreadSafeGrowableBitSet(capacity);
         }
     }
@@ -401,7 +406,7 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         try {
             C codes = trainOnSample(false);
             if (codes == null) return;
-            var e = new Encoding<>(codes, Math.max(1024, builder.getGraph().getIdUpperBound()));
+            var e = new Encoding<>(live(codes), Math.max(1024, builder.getGraph().getIdUpperBound()));
             encoding = e; // from here each cold insert also encodes its own vector
             encodeGraph(e, true);
             publish(e);
@@ -462,7 +467,7 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         try {
             if (closed) return;
             encodeGraph(e, false);
-            Live<C> l = live(e.codes);
+            Live<C> l = e.live;
             synchronized (charges) {
                 codedOutsideInserts = (long) builder.getGraph().size(0) * l.bytesPerCode;
             }
@@ -492,7 +497,7 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         }
         C codes = trainOnSample(true);
         if (codes == null) return;
-        var e = new Encoding<>(codes, Math.max(1024, builder.getGraph().getIdUpperBound()));
+        var e = new Encoding<>(live(codes), Math.max(1024, builder.getGraph().getIdUpperBound()));
         encodeGraph(e, true);
         publish(e);
     }
@@ -651,7 +656,10 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
                 heap += modelHeapBytes(l.codes);
                 nativeBytes = nativeBytesUsed(l.codes);
             } else if (e != null) {
-                heap += encodingHeapBytes(e);
+                // One code per node, as once the codes are published: the storage the codes have allocated beyond the
+                // nodes holds the codes of later inserts, which report their own.
+                heap += modelHeapBytes(e.codes) + e.encoded.ramBytesUsed()
+                        + (long) builder.getGraph().size(0) * e.live.bytesPerCode;
                 nativeBytes = nativeBytesUsed(e.codes);
             }
             long heapDelta = Math.max(0, heap - reportedHeap);

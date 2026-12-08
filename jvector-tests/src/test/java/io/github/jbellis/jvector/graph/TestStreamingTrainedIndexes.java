@@ -464,6 +464,79 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
                 reported.get() >= held && reported.get() <= held + index.chargedScratchBytes());
     }
 
+    /**
+     * A recount while the codes are filled in the background, then inserts after the switch: every code is reported
+     * once. The fill's reads are held while the inserting thread adds vectors past the recount at 1024, and the inserts
+     * after the switch fill the codes' storage, so the index holds no spare room for codes when it is compared.
+     */
+    @Test
+    public void aRecountWhileTheCodesAreFilledReportsEachCodeOnce() throws Exception {
+        var data = vectors(2048, 11);
+        for (Kind kind : KINDS) {
+            for (var vsf : SIMILARITIES) {
+                String what = kind + " " + vsf;
+                var source = new HeldReads(data);
+                var index = kind.cold(source, vsf, 1000, false, false);
+                long reported = 0;
+                int next = 0;
+                for (; next < 1000; next++) reported += index.add(next);
+                assertTrue(what, index.isTraining());
+                // Hold the fill once it starts: the index then counts the codes being filled in its heap.
+                long cold = index.heapBytesUsed();
+                source.slow = true;
+                while (index.heapBytesUsed() == cold && !index.hasModel()) Thread.onSpinWait();
+                source.held = true;
+                assertFalse(what + ": the codes were published before the fill could be held", index.hasModel());
+                for (; next <= 1024; next++) reported += index.add(next);
+                assertFalse(what, index.hasModel());
+                source.release();
+                awaitTraining(index);
+                assertTrue(what, index.hasModel());
+                for (; next < data.size(); next++) reported += index.add(next);
+                long held = index.heapBytesUsed();
+                assertTrue(what + ": reported heap " + reported + " vs held " + held,
+                        reported >= held && reported <= held + index.chargedScratchBytes());
+                index.close();
+            }
+        }
+    }
+
+    /** Vectors whose reads by other threads than the creating one can be slowed and then held until released. */
+    private static final class HeldReads extends ListRandomAccessVectorValues {
+        private final Thread owner = Thread.currentThread();
+        private final CountDownLatch released = new CountDownLatch(1);
+        volatile boolean slow;
+        volatile boolean held;
+
+        HeldReads(List<VectorFloat<?>> vectors) {
+            super(vectors, DIM);
+        }
+
+        @Override
+        public VectorFloat<?> getVector(int ordinal) {
+            if (slow && Thread.currentThread() != owner) {
+                LockSupport.parkNanos(200_000);
+                try {
+                    if (held) released.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return super.getVector(ordinal);
+        }
+
+        @Override
+        public HeldReads copy() {
+            return this;
+        }
+
+        void release() {
+            slow = false;
+            held = false;
+            released.countDown();
+        }
+    }
+
     @Test
     public void aWarmIndexStartsWithTheModelAndNeverTrains() {
         var data = vectors(3000, 5);
