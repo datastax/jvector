@@ -332,18 +332,28 @@ public class TestSimpleMappedReader {
         pb.environment().remove("JDK_JAVA_OPTIONS");
         pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
 
-        Process process = pb.start();
-        String stderr = new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertTrue("Child JVM timed out; stderr:\n" + stderr, process.waitFor(60, TimeUnit.SECONDS));
-        int exitCode = process.exitValue();
+        // Send stderr to a file so a hung child cannot block a pipe read and waitFor can bound the run.
+        Path errFile = Files.createTempFile("child-probe", ".err");
+        try {
+            pb.redirectError(errFile.toFile());
+            Process process = pb.start();
+            if (!process.waitFor(60, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                fail("Child JVM timed out; stderr:\n" + Files.readString(errFile, StandardCharsets.UTF_8));
+            }
+            String stderr = Files.readString(errFile, StandardCharsets.UTF_8);
+            int exitCode = process.exitValue();
 
-        assertEquals("Child JVM failed (exit " + exitCode + ") with stderr:\n" + stderr, 0, exitCode);
-        assertFalse("Unexpected sun.misc.Unsafe warning in stderr:\n" + stderr,
-                stderr.contains("sun.misc.Unsafe"));
-        assertFalse("Unexpected invokeCleaner warning in stderr:\n" + stderr,
-                stderr.contains("invokeCleaner"));
-        assertFalse("Unexpected restricted method warning in stderr:\n" + stderr,
-                stderr.contains("restricted method"));
+            assertEquals("Child JVM failed (exit " + exitCode + ") with stderr:\n" + stderr, 0, exitCode);
+            assertFalse("Unexpected sun.misc.Unsafe warning in stderr:\n" + stderr,
+                    stderr.contains("sun.misc.Unsafe"));
+            assertFalse("Unexpected invokeCleaner warning in stderr:\n" + stderr,
+                    stderr.contains("invokeCleaner"));
+            assertFalse("Unexpected restricted method warning in stderr:\n" + stderr,
+                    stderr.contains("restricted method"));
+        } finally {
+            Files.deleteIfExists(errFile);
+        }
     }
 
     public static final class ChildProbe {
