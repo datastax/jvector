@@ -251,9 +251,10 @@ class StreamingInPlaceTest {
                         }
                     }
                     // Past the training count: codes, reranked in place. Waiting for the model as soon as the count is
-                    // reached makes every run link the same nodes with exact scores and the rest with codes.
+                    // reached makes every run link the same nodes with exact scores and the rest with codes. Training
+                    // runs in the background and can finish before the check.
                     gone.addAll(addAndDelete(index, 1000, 1500));
-                    assertTrue(index.isTraining(), where);
+                    assertTrue(index.isTraining() || index.hasModel(), where);
                     awaitTraining(index);
                     assertTrue(index.hasModel(), where);
                     gone.addAll(addAndDelete(index, 1500, SIZE));
