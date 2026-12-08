@@ -20,6 +20,7 @@ import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 
 import java.util.Arrays;
+import java.util.Objects;
 
 /**
  * ByteSequence implementation backed by an on-heap byte array.
@@ -88,8 +89,26 @@ final public class ArrayByteSequence implements ByteSequence<byte[]>
 
     @Override
     public void copyFrom(ByteSequence<?> src, int srcOffset, int destOffset, int length) {
-        ArrayByteSequence csrc = (ArrayByteSequence) src;
-        System.arraycopy(csrc.data, srcOffset, data, destOffset, length);
+        if (src instanceof ArrayByteSequence) {
+            System.arraycopy(((ArrayByteSequence) src).data, srcOffset, data, destOffset, length);
+        } else {
+            copyFromOther(src, srcOffset, destOffset, length);
+        }
+    }
+
+    // Kept out of copyFrom so the common array-to-array copy stays small enough to inline.
+    private void copyFromOther(ByteSequence<?> src, int srcOffset, int destOffset, int length) {
+        // arraycopy checks only the backing array, so keep the copy within the source, which may be a slice
+        Objects.checkFromIndexSize(srcOffset, length, src.length());
+        Object backing = src.get();
+        if (backing instanceof byte[]) {
+            System.arraycopy((byte[]) backing, src.offset() + srcOffset, data, destOffset, length);
+        } else {
+            Objects.checkFromIndexSize(destOffset, length, data.length);
+            for (int i = 0; i < length; i++) {
+                data[destOffset + i] = src.get(srcOffset + i);
+            }
+        }
     }
 
     @Override

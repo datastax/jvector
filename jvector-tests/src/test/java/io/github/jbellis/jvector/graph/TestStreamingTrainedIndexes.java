@@ -284,7 +284,11 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
     }
 
     private static void awaitTraining(AbstractTrainedStreamingIndex<?> index) {
-        while (index.isTraining()) LockSupport.parkNanos(1_000_000);
+        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
+        while (index.isTraining()) {
+            assertTrue("training did not finish within 2 minutes", System.nanoTime() < deadline);
+            LockSupport.parkNanos(1_000_000);
+        }
     }
 
     @Test
@@ -462,6 +466,100 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
         long held = index.heapBytesUsed();
         assertTrue(what + ": reported heap " + reported.get() + " vs held " + held,
                 reported.get() >= held && reported.get() <= held + index.chargedScratchBytes());
+    }
+
+    /**
+     * A recount while the codes are filled in the background, then inserts after the switch: every code is reported
+     * once. The fill is held at a vector added after training took its sample, while the inserting thread adds vectors
+     * past the recount at 1024, and the inserts after the switch fill the codes' storage, so the index holds no spare
+     * room for codes when it is compared.
+     */
+    @Test
+    public void aRecountWhileTheCodesAreFilledReportsEachCodeOnce() throws Exception {
+        var data = vectors(2048, 11);
+        for (Kind kind : KINDS) {
+            for (var vsf : SIMILARITIES) {
+                String what = kind + " " + vsf;
+                var source = new HeldReads(data, 1000);
+                var index = kind.cold(source, vsf, 1000, false, false);
+                long reported = 0;
+                int next = 0;
+                try {
+                    for (; next < 1000; next++) reported += index.add(next);
+                    // Training has taken its sample and waits to read it.
+                    await(source.backgroundRead, what + ": training's first read");
+                    assertTrue(what, index.isTraining());
+                    // Not in the sample, so only the fill reads this vector in the background; it waits there.
+                    reported += index.add(next++);
+                    source.trainingMayRead.countDown();
+                    await(source.heldRead, what + ": the fill's read of vector " + source.heldOrdinal);
+                    for (; next <= 1024; next++) reported += index.add(next);
+                    assertFalse(what, index.hasModel());
+                } finally {
+                    source.release();
+                }
+                awaitTraining(index);
+                assertTrue(what, index.hasModel());
+                for (; next < data.size(); next++) reported += index.add(next);
+                long held = index.heapBytesUsed();
+                assertTrue(what + ": reported heap " + reported + " vs held " + held,
+                        reported >= held && reported <= held + index.chargedScratchBytes());
+                index.close();
+            }
+        }
+    }
+
+    private static void await(CountDownLatch latch, String what) throws InterruptedException {
+        assertTrue("timed out waiting for " + what, latch.await(1, TimeUnit.MINUTES));
+    }
+
+    /**
+     * Vectors whose reads by other threads than the creating one wait for the test: every read until training may
+     * read, then any read of the held ordinal until released.
+     */
+    private static final class HeldReads extends ListRandomAccessVectorValues {
+        private final Thread owner = Thread.currentThread();
+        final int heldOrdinal;
+        final CountDownLatch backgroundRead = new CountDownLatch(1);
+        final CountDownLatch trainingMayRead = new CountDownLatch(1);
+        final CountDownLatch heldRead = new CountDownLatch(1);
+        private final CountDownLatch released = new CountDownLatch(1);
+
+        HeldReads(List<VectorFloat<?>> vectors, int heldOrdinal) {
+            super(vectors, DIM);
+            this.heldOrdinal = heldOrdinal;
+        }
+
+        @Override
+        public VectorFloat<?> getVector(int ordinal) {
+            if (Thread.currentThread() != owner) {
+                backgroundRead.countDown();
+                waitFor(trainingMayRead);
+                if (ordinal == heldOrdinal) {
+                    heldRead.countDown();
+                    waitFor(released);
+                }
+            }
+            return super.getVector(ordinal);
+        }
+
+        private static void waitFor(CountDownLatch latch) {
+            try {
+                if (!latch.await(1, TimeUnit.MINUTES)) throw new IllegalStateException("the test never released the read");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        @Override
+        public HeldReads copy() {
+            return this;
+        }
+
+        void release() {
+            trainingMayRead.countDown();
+            released.countDown();
+        }
     }
 
     @Test
