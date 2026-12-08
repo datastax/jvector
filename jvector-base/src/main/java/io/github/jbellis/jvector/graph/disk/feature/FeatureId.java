@@ -38,7 +38,8 @@ public enum FeatureId {
     PAGE_ALIGNMENT(PageAlignment::load),
     INLINE_BYTE_VECTORS(InlineByteVectors::load),
     SEPARATED_BYTE_VECTORS(SeparatedByteVectors::load),
-    SIMILARITY(IndexSimilarity::load);
+    SIMILARITY(IndexSimilarity::load),
+    INLINE_AINT8_VECTORS(InlineAffineInt8Vectors::load);
 
     private final BiFunction<CommonHeader, RandomAccessReader, Feature> loader;
 

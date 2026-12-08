@@ -25,6 +25,7 @@ import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ASHVectors;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.io.IOException;
@@ -47,6 +48,7 @@ final class FeatureWriteContext {
     private final ASHVectors buildASH;
     private final VectorFloat<?> inputMean;
     private final ConstructionMetrics metrics;
+    private final VectorSimilarityFunction similarity;
 
     private final Map<FeatureId, Function<VectorFloat<?>, Feature.State>> vectorSuppliers = new EnumMap<>(FeatureId.class);
     private final Map<FeatureId, IntFunction<Feature.State>> ordinalSuppliers = new EnumMap<>(FeatureId.class);
@@ -62,12 +64,12 @@ final class FeatureWriteContext {
                         RandomAccessVectorValues vectors,
                         PQVectors buildPQ,
                         ConstructionMetrics metrics) {
-        this(writer, graph, vectors, buildPQ, null, null, metrics);
+        this(writer, graph, vectors, buildPQ, null, null, metrics, null);
     }
 
     FeatureWriteContext(AbstractGraphIndexWriter.Builder<? extends RandomAccessOnDiskGraphIndexWriter, ?> writer, ImmutableGraphIndex graph,
                         RandomAccessVectorValues vectors, PQVectors buildPQ, ASHVectors buildASH,
-                        VectorFloat<?> inputMean, ConstructionMetrics metrics) {
+                        VectorFloat<?> inputMean, ConstructionMetrics metrics, VectorSimilarityFunction similarity) {
         this.buildASH = buildASH;
         this.inputMean = inputMean;
         this.writer = writer;
@@ -77,6 +79,7 @@ final class FeatureWriteContext {
         this.writerVectors = vectors.threadLocalSupplier();
         this.buildPQ = buildPQ;
         this.metrics = metrics;
+        this.similarity = similarity;
     }
 
     /** A context for an int8 dataset: no float vectors, no compressed build vectors, no metrics. */
@@ -92,6 +95,7 @@ final class FeatureWriteContext {
         this.buildASH = null;
         this.inputMean = null;
         this.metrics = null;
+        this.similarity = null;
     }
 
     /** The graph being written; complete only for in-memory builds. */
@@ -125,6 +129,18 @@ final class FeatureWriteContext {
     PQVectors buildPQ() { return buildPQ; }
     ASHVectors buildASH() { return buildASH; }
     VectorFloat<?> inputMean() { return inputMean; }
+
+    /**
+     * The similarity the index is searched with.
+     *
+     * @throws IllegalStateException when this build does not supply it
+     */
+    VectorSimilarityFunction similarity() {
+        if (similarity == null) {
+            throw new IllegalStateException("This build does not supply the similarity the feature needs");
+        }
+        return similarity;
+    }
 
     void add(Feature feature) {
         writer.with(feature);

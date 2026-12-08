@@ -102,6 +102,8 @@ public final class PanamaAllocationProbe {
             names.add("int8-dot-" + dim);
             names.add("int8-euclidean-" + dim);
             names.add("int8-cosine-" + dim);
+            names.add("int8rows-pair-" + dim);
+            names.add("int8rows-batch-" + dim);
         }
         names.add("hamming-768");
         names.add("ash-symmetric1-768");
@@ -254,6 +256,7 @@ public final class PanamaAllocationProbe {
             case "nvq": return nvqCase(parts[1], n, random);
             case "ash": return ashCase(parts[1], n, random);
             case "int8": return int8Case(parts[1], n, random);
+            case "int8rows": return int8RowsCase(parts[1], n, random);
             case "hamming": return hammingCase(n, random);
             case "util": return utilCase(parts[1], n, random);
             case "kmeans": return kmeansCase(parts[1], n, random);
@@ -398,6 +401,21 @@ public final class PanamaAllocationProbe {
             // The API returns a new float[2]: 24 bytes by design.
             default: return new Case(i -> VectorUtil.nvqCosine8bit(q, bytes, growth, mid, min, max, centroid)[0], 24 + 8);
         }
+    }
+
+    /** int8 rows as AINT8 scores them: one pair at offsets, or a gathered batch of 16 rows against a query. */
+    private static Case int8RowsCase(String function, int dim, Random random) {
+        int count = 16;
+        byte[] query = new byte[dim];
+        byte[] rows = new byte[count * dim];
+        random.nextBytes(query);
+        random.nextBytes(rows);
+        int[] dots = new int[count];
+        if (function.equals("pair")) return new Case(i -> IMPL.int8DotProduct(query, 0, rows, (i & 15) * dim, dim), 8);
+        return new Case(i -> {
+            IMPL.int8DotProducts(query, 0, rows, dim, count, dim, dots);
+            return dots[i & 15];
+        }, 8);
     }
 
     private static Case int8Case(String function, int dim, Random random) {

@@ -28,11 +28,13 @@ import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedVectors;
+import io.github.jbellis.jvector.graph.disk.feature.InlineAffineInt8Vectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedNVQ;
+import io.github.jbellis.jvector.quantization.AffineInt8Quantization;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.NVQuantization;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
@@ -43,6 +45,7 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -68,6 +71,9 @@ public class TestFeatureHeaderVersion extends RandomizedTest {
         var ash = AsymmetricHashing.initialize(ravv, VectorSimilarityFunction.DOT_PRODUCT, AsymmetricHashing.RANDOM,
                 AsymmetricHashing.HEADER_BITS + DIMENSION, 1);
         var fusedAsh = new FusedASH(MAX_DEGREE, ash);
+        var aint8 = new AffineInt8Quantization(DIMENSION, VectorSimilarityFunction.DOT_PRODUCT,
+                AffineInt8Quantization.meanOf(ravv, IntStream.range(0, ravv.size()).toArray(),
+                        VectorSimilarityFunction.DOT_PRODUCT));
         int blockSize = fusedAsh.blockSize();
 
         // Each feature's header is its compressor at the graph's version, plus any fields of its own.
@@ -97,7 +103,9 @@ public class TestFeatureHeaderVersion extends RandomizedTest {
                 new Case(FeatureId.SEPARATED_BYTE_VECTORS, new SeparatedByteVectors(DIMENSION, 4321L), (out, v) -> {
                     out.writeLong(4321L);
                     if (v >= 7) out.writeFloat(Float.NaN);
-                }));
+                }),
+                // Inline AINT8 rows arrive at version 7; the header is the quantization.
+                new Case(FeatureId.INLINE_AINT8_VECTORS, new InlineAffineInt8Vectors(aint8), aint8::write));
 
         for (int version = 2; version <= OnDiskGraphIndex.CURRENT_VERSION; version++) {
             var format = GraphIndexFormatFactory.forVersion(version);

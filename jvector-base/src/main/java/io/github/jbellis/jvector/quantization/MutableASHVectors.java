@@ -641,6 +641,11 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
         snapshot().write(out, version);
     }
 
+    /** Writes a {@link #snapshot(int[])} for an index whose ordinals were renumbered as it was written. */
+    public void write(IndexWriter out, int version, int[] newToOld) throws IOException {
+        snapshot(newToOld).write(out, version);
+    }
+
     @Override
     public int getOriginalSize() {
         return originalDimension * Float.BYTES;

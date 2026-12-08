@@ -22,12 +22,14 @@ import io.github.jbellis.jvector.graph.GraphIndexBuilder;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.OnHeapGraphIndex;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
+import io.github.jbellis.jvector.graph.StreamingAffineInt8Index;
 import io.github.jbellis.jvector.graph.StreamingASHIndex;
 import io.github.jbellis.jvector.graph.StreamingExactIndex;
 import io.github.jbellis.jvector.graph.StreamingPQIndex;
 import io.github.jbellis.jvector.graph.VectorMean;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
+import io.github.jbellis.jvector.quantization.AffineInt8Quantization;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
@@ -49,7 +51,8 @@ import java.util.function.Supplier;
  * one thread per construction worker, to an index that keeps no copy of the vectors. How the index starts and
  * what each insert does depend on the construction compression:
  * <ul>
- *   <li>ASH or PQ: a {@link StreamingASHIndex} or {@link StreamingPQIndex}, which encodes each vector as it arrives.
+ *   <li>ASH, PQ or AINT8: a {@link StreamingASHIndex}, {@link StreamingPQIndex} or {@link StreamingAffineInt8Index},
+ *   which encodes each vector as it arrives.
  *   With {@code coldStartSize} zero it starts with the construction compressor's model, standing in for a model
  *   inherited from an earlier index (a training window can stand in for that index's data). Otherwise it starts
  *   cold: it builds with exact scores until {@code coldStartSize} vectors have arrived, then trains its model on a
@@ -249,10 +252,24 @@ final class StreamingBuild implements IndexBuildStrategy {
                             new StreamingPQIndex.Model((ProductQuantization) model.get(), similarity), builders, options);
             return new PQIndex(index, coldStartSize);
         }
-        if (params != CompressorParameters.NONE) {
-            throw new IllegalArgumentException("Streaming builds support ASH, PQ or no construction compression");
+        if (params instanceof CompressorParameters.AINT8Parameters) {
+            var aint8 = (CompressorParameters.AINT8Parameters) params;
+            var options = new StreamingAffineInt8Index.Options();
+            if (coldStartSize > 0) options.trainingCount = coldStartSize;
+            options.finishModelAtFlush = true;
+            StreamingAffineInt8Index index = coldStartSize > 0
+                    ? StreamingAffineInt8Index.coldStart(vectors, similarity, builders, options)
+                    : StreamingAffineInt8Index.withModel(vectors,
+                            new StreamingAffineInt8Index.Model(((AffineInt8Quantization) model.get()).mean(),
+                                    Math.min(aint8.meanSample(), vectors.size()), similarity),
+                            builders, options);
+            return new AINT8Index(index, coldStartSize);
         }
-        if (coldStartSize > 0) throw new IllegalArgumentException("Only ASH and PQ streaming builds start cold");
+        if (params != CompressorParameters.NONE) {
+            throw new IllegalArgumentException(
+                    "Streaming builds support ASH, PQ, AINT8 or no construction compression");
+        }
+        if (coldStartSize > 0) throw new IllegalArgumentException("Only ASH, PQ and AINT8 streaming builds start cold");
         return new ExactIndex(StreamingExactIndex.forFloats(vectors, similarity, builders), vectors, keepMean);
     }
 
@@ -314,6 +331,39 @@ final class StreamingBuild implements IndexBuildStrategy {
         public String flushReport() {
             return String.format(Locale.ROOT, "model %s; publishing its codes held inserts for %.3f s",
                     index.model(), index.publishPauseNanos() / 1e9);
+        }
+    }
+
+    /** A {@link StreamingAffineInt8Index}, which starts warm or cold. */
+    private static final class AINT8Index implements Index {
+        private final StreamingAffineInt8Index index;
+        private final int coldStartSize;
+
+        AINT8Index(StreamingAffineInt8Index index, int coldStartSize) {
+            this.index = index;
+            this.coldStartSize = coldStartSize;
+        }
+
+        @Override public void add(int ordinal) { index.add(ordinal); }
+        @Override public void prepareForFlush() { index.prepareForFlush(); }
+        @Override public GraphIndexBuilder builder() { return index.builder(); }
+        @Override public OnHeapGraphIndex graph() { return index.graph(); }
+        @Override public CompressedVectors codes() { return index.codes(); }
+        @Override public VectorFloat<?> mean() { return index.mean(); }
+        @Override public long ramBytesUsed() { return index.ramBytesUsed(); }
+        @Override public boolean isTraining() { return index.isTraining(); }
+        @Override public String start() { return StreamingBuild.start(coldStartSize, quantization()); }
+
+        @Override
+        public String flushReport() {
+            return String.format(Locale.ROOT, "model %s; publishing its rows held inserts for %.3f s",
+                    quantization(), index.publishPauseNanos() / 1e9);
+        }
+
+        /** The quantization the rows were encoded with, or null before the index has rows. */
+        private AffineInt8Quantization quantization() {
+            var codes = index.codes();
+            return codes == null ? null : codes.getCompressor();
         }
     }
 

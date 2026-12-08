@@ -29,6 +29,7 @@ import io.github.jbellis.jvector.example.yaml.MultiConfig;
 import io.github.jbellis.jvector.example.yaml.SearchParameters;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
+import io.github.jbellis.jvector.quantization.AffineInt8Vectors;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.MutablePQVectors;
 import io.github.jbellis.jvector.quantization.PQVectors;
@@ -376,8 +377,93 @@ public class TestGridASHIntegration {
         }
     }
 
+    @Test(timeout = 120_000)
+    public void streamingAINT8StartsWarmOrColdAndEncodesEveryRow() {
+        var data = schema3Data();
+        var vectors = data.getBaseRavv();
+        var params = new CompressorParameters.AINT8Parameters(64);
+        for (int cold : new int[]{0, 144}) {
+            var build = BuildConfig.builder().M(8).efConstruction(32).neighborOverflow(1.2f).alpha(1.2f)
+                    .addHierarchy(false).refineFinalGraph(false).indexType("inMemory").streaming(true).workers(4)
+                    .coldStartSize(cold).build();
+            var index = StreamingBuild.stream(build, data, params, () -> params.computeCompressor(data), false);
+            String start = index.start();
+            assertTrue(start, start.contains(cold > 0 ? "a cold-start (after 144 vectors)" : "an inherited"));
+            // Every row, added before a cold index's switch or after it, is its model's encoding of the vector.
+            var codes = (AffineInt8Vectors) index.codes();
+            var quantization = codes.getCompressor();
+            byte[] row = new byte[quantization.rowBytes()];
+            for (int i = 0; i < vectors.size(); i++) {
+                codes.getRow(i, row, 0);
+                assertArrayEquals("row " + i, quantization.encode(vectors.getVector(i)).row, row);
+            }
+            assertEquals(vectors.size(), index.graph().size(0));
+        }
+    }
+
+    @Test(timeout = 120_000)
+    public void aint8BuildsAndSearchesInMemoryAndOnDisk() throws Exception {
+        var data = schema3Data();
+        String aint8 = "- type: AINT8\n  parameters: {meanSample: 64}";
+        for (String type : List.of("streamingWarm", "streamingWarmOnDisk", "inMemory", "onDisk")) {
+            boolean onDisk = type.endsWith("OnDisk") || type.equals("onDisk");
+            var config = schema3Config(type, "parallel", false, onDisk ? "NVQ" : "FP32", aint8, aint8);
+            var out = new ByteArrayOutputStream();
+            var console = System.out;
+            System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
+            try {
+                var artifacts = RunArtifacts.open(csvRunConfig(), List.of(config));
+                Grid.run(data, GridSpec.fromConfig(config), artifacts);
+                var lines = Files.readAllLines(artifacts.experimentsWriter().path());
+                assertEquals(type, 2, lines.size());
+            } finally {
+                System.setOut(console);
+                Files.deleteIfExists(Path.of("compressor_cache").resolve(
+                        config.search.getCompressorParameters().get(0).apply(data).idStringFor(data)));
+            }
+            String text = out.toString(StandardCharsets.UTF_8);
+            if (type.startsWith("streaming")) {
+                // A streaming index is searched with the rows it built; on disk, they are stored beside it and
+                // reloaded.
+                assertTrue(type + "\n" + text, text.contains("streamed 288 vectors"));
+                assertTrue(type + "\n" + text, text.contains(onDisk
+                        ? "codes the index built as vectors arrived, loaded with the index"
+                        : "codes the index built as vectors arrived ["));
+            }
+        }
+    }
+
+    @Test(timeout = 120_000)
+    public void aint8RerankingStoresRowsInlineWithASHAndPQSearches() throws Exception {
+        var data = schema3Data();
+        String ash = "- type: ASH\n  parameters: {optimizer: RANDOM, encodedBits: 72, bitsPerDimension: 2}";
+        String pq = "- type: PQ\n  parameters: {m: 4, k: 256}";
+        var configs = List.of(schema3Config("onDisk", "parallel", true, "AINT8", ash),
+                schema3Config("onDisk", "sequential", false, "AINT8", ash),
+                schema3Config("onDisk", "parallel", true, "AINT8", pq),
+                schema3Config("streamingWarmOnDisk", "parallel", false, "AINT8", ash, ash));
+        for (var config : configs) {
+            try {
+                var artifacts = RunArtifacts.open(csvRunConfig(), List.of(config));
+                Grid.run(data, GridSpec.fromConfig(config), artifacts);
+                var lines = Files.readAllLines(artifacts.experimentsWriter().path());
+                assertEquals(2, lines.size());
+                assertTrue(lines.get(1), lines.get(1).contains("INLINE_AINT8_VECTORS"));
+                assertFalse(lines.get(1), lines.get(1).contains("INLINE_VECTORS"));
+                assertTrue(lines.get(1), lines.get(1).contains(",AINT8,"));
+            } finally {
+                var params = config.search.getCompressorParameters().get(0).apply(data);
+                Files.deleteIfExists(Path.of("compressor_cache").resolve(params.idStringFor(data)));
+            }
+        }
+        var error = assertThrows(IllegalArgumentException.class,
+                () -> schema3Config("inMemory", null, false, "AINT8", ash));
+        assertTrue(error.getMessage(), error.getMessage().contains("use construction.type onDisk"));
+    }
+
     @Test
     public void streamingExamplesParse() throws Exception {
+        assertStreamingExample("streaming-aint8", 0, 1024);
         assertStreamingExample("streaming-ash", 0, 10240);
         assertStreamingExample("streaming-pq", 0, 16384);
         assertStreamingExample("streaming-fp");
@@ -400,10 +486,10 @@ public class TestGridASHIntegration {
     public void streamingRejectsColdStartsOutsideASHAndPQAndUnsupportedCodecs() {
         var exact = assertThrows(IllegalArgumentException.class, () -> schema3Config("streaming", null, false, "None",
                 "- type: None", "- type: None"));
-        assertTrue(exact.getMessage(), exact.getMessage().contains("Only ASH and PQ streaming builds start cold"));
+        assertTrue(exact.getMessage(), exact.getMessage().contains("Only ASH, PQ and AINT8 streaming builds start cold"));
         var bq = assertThrows(IllegalArgumentException.class, () -> schema3Config("streamingWarm", null, false, "FP32",
                 "- type: BQ", "- type: None"));
-        assertTrue(bq.getMessage(), bq.getMessage().contains("requires a single ASH, PQ or None"));
+        assertTrue(bq.getMessage(), bq.getMessage().contains("requires a single ASH, PQ, AINT8 or None"));
         String pqCodes = "- type: PQ\n  parameters: {m: 4, k: 32}";
         var tooFew = assertThrows(IllegalArgumentException.class, () -> schema3Config("streamingWarm", null, false,
                 "FP32", pqCodes, pqCodes, "  coldStartSize: [0, 16]\n"));

@@ -72,6 +72,7 @@ class PanamaNoBoxingTest {
             "pqDecodeCompare4", "pqDecodeCompare8", "pqDecodeCompare12", "pqDecodeCompare6", "pqDecodeCompareNarrow",
             "decodeDot4", "decodeDot8", "decodeDot12", "decodeDot6", "decodeDotNarrow",
             "rowDot", "rowSquareDistance",
+            "int8Dot512", "int8Dot256", "int8DotRows512", "int8DotRows256",
             // Copies of the heap kernels above for vectors stored in native memory, one per byte order.
             "dotProductPreferredLE", "dotProductPreferredBE", "dotProduct4LE", "dotProduct4BE",
             "squareDistance4LE", "squareDistance4BE", "cosine4LE", "cosine4BE",

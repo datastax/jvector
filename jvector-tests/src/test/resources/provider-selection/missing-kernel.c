@@ -79,3 +79,4 @@ void subtract_add_in_place_f32(void) {}
 void dot_product_i8(void) {}
 void euclidean_i8(void) {}
 void cosine_i8(void) {}
+void dot_rows_i8(void) {}

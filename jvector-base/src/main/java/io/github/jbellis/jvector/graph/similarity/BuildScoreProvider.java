@@ -16,10 +16,13 @@
 
 package io.github.jbellis.jvector.graph.similarity;
 
+import io.github.jbellis.jvector.annotations.Experimental;
 import io.github.jbellis.jvector.graph.InPlaceVectorValues;
 import io.github.jbellis.jvector.graph.RandomAccessByteVectorValues;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.RemappedRandomAccessVectorValues;
+import io.github.jbellis.jvector.quantization.AffineInt8Quantization;
+import io.github.jbellis.jvector.quantization.AffineInt8Vectors;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.ASHVectors;
 import io.github.jbellis.jvector.quantization.ASHSymmetricScorer;
@@ -524,6 +527,16 @@ public interface BuildScoreProvider {
                 return searchProviderFor(node1);
             }
         };
+    }
+
+    /**
+     * Returns a BSP that performs approximate score comparisons using the given Affine INT8 (AINT8) rows, with the
+     * similarity they were quantized for. Every node must have its row before it is added to the graph, as
+     * {@link AffineInt8Quantization#encodeAll} or {@link AffineInt8Vectors#encodeAndSet} gives it.
+     */
+    @Experimental
+    static BuildScoreProvider aint8BuildScoreProvider(AffineInt8Vectors vectors) {
+        return vectors.buildScoreProvider();
     }
 
     /**
