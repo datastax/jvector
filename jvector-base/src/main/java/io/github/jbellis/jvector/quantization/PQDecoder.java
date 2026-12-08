@@ -16,38 +16,57 @@
 package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.util.ScratchBuffers;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
-import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
-import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 /**
  * Performs similarity comparisons with compressed vectors without decoding them
  */
 abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
-    private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
 
     protected final PQVectors cv;
+    protected VectorFloat<?> partialSums; // the query table, borrowed for this search; null once released
+    // gather scratch for the decode kernels, borrowed with the table: a search may resume on another thread
+    protected int[] gatherScratch = ScratchBuffers.borrowInts(VectorUtil.gatherScratchLength());
+    private final Thread owner = Thread.currentThread(); // the thread that borrowed them
 
     protected PQDecoder(PQVectors cv) {
         this.cv = cv;
     }
 
+    @Override
+    public void release() {
+        VectorFloat<?> table = partialSums;
+        if (table == null) return;
+        partialSums = null;
+        int[] scratch = gatherScratch;
+        gatherScratch = null;
+        // only to the borrower's free buffers: a thread that closes others' searches would keep their tables for good
+        if (Thread.currentThread() != owner) return;
+        ScratchBuffers.giveBack(table);
+        ScratchBuffers.giveBack(scratch);
+    }
+
+    @Override
+    public boolean isReleased() {
+        return partialSums == null;
+    }
+
     protected static abstract class CachingDecoder extends PQDecoder {
-        protected final VectorFloat<?> partialSums;
 
         protected CachingDecoder(PQVectors cv, VectorFloat<?> query, VectorSimilarityFunction vsf) {
             super(cv);
             var pq = this.cv.pq;
-            partialSums = cv.reusablePartialSums();
+            partialSums = cv.borrowPartialSums();
 
             pq.calculateCenteredPartialSums(query, vsf, partialSums);
         }
 
         protected float decodedSimilarity(ByteSequence<?> encoded, int offset, int length) {
-            return VectorUtil.assembleAndSum(partialSums, cv.pq.getClusterCount(), encoded, offset, length);
+            return VectorUtil.assembleAndSum(partialSums, cv.pq.getClusterCount(), encoded, offset, length, gatherScratch);
         }
     }
 
@@ -88,7 +107,6 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
     }
 
     static class CosineDecoder extends PQDecoder {
-        protected final VectorFloat<?> partialSums;
         protected final VectorFloat<?> aMagnitude;
         protected final float bMagnitude;
 
@@ -96,24 +114,12 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
             super(cv);
             var pq = this.cv.pq;
 
-            // this part is not query-dependent, so we can cache it
-            aMagnitude = cv.partialSquaredMagnitudes().updateAndGet(current -> {
-                if (current != null) {
-                    return current;
-                }
-
-                var partialMagnitudes = vts.createFloatVector(pq.getSubspaceCount() * pq.getClusterCount());
-                for (int m = 0; m < pq.getSubspaceCount(); ++m) {
-                    int size = pq.subvectorSizesAndOffsets[m][0];
-                    var codebook = pq.codebooks[m];
-                    VectorUtil.calculatePartialSelfMagnitudes(codebook, m, size, pq.getClusterCount(), partialMagnitudes);
-                }
-                return partialMagnitudes;
-            });
+            // this part is not query-dependent: the model keeps it
+            aMagnitude = cv.partialSquaredMagnitudes();
 
 
             // Compute and cache partial sums and magnitudes for query vector
-            partialSums = cv.reusablePartialSums();
+            partialSums = cv.borrowPartialSums();
 
             // As the other decoders: the table and the magnitude of query - globalCentroid, without a centered copy
             VectorFloat<?> center = pq.globalCentroid;
@@ -132,7 +138,7 @@ abstract class PQDecoder implements ScoreFunction.ApproximateScoreFunction {
             ByteSequence<?> encoded = cv.getChunk(node2);
             int offset = cv.getOffsetInChunk(node2);
 
-            return VectorUtil.pqDecodedCosineSimilarity(encoded, offset, cv.pq.getSubspaceCount(), cv.pq.getClusterCount(), partialSums, aMagnitude, bMagnitude);
+            return VectorUtil.pqDecodedCosineSimilarity(encoded, offset, cv.pq.getSubspaceCount(), cv.pq.getClusterCount(), partialSums, aMagnitude, bMagnitude, gatherScratch);
         }
     }
 }

@@ -1393,6 +1393,378 @@ public class NativeSimdOps {
         }
     }
 
+    private static class cosine_f32_be {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.of(
+            NativeSimdOps.C_FLOAT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("cosine_f32_be");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * float cosine_f32_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static FunctionDescriptor cosine_f32_be$descriptor() {
+        return cosine_f32_be.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * float cosine_f32_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static MethodHandle cosine_f32_be$handle() {
+        return cosine_f32_be.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * float cosine_f32_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static MemorySegment cosine_f32_be$address() {
+        return cosine_f32_be.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * float cosine_f32_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static float cosine_f32_be(MemorySegment a, long aoffset, MemorySegment b, long boffset, long length) {
+        var mh$ = cosine_f32_be.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("cosine_f32_be", a, aoffset, b, boffset, length);
+            }
+            return (float)mh$.invokeExact(a, aoffset, b, boffset, length);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+    private static class dot_product_f32_be {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.of(
+            NativeSimdOps.C_FLOAT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("dot_product_f32_be");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * float dot_product_f32_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static FunctionDescriptor dot_product_f32_be$descriptor() {
+        return dot_product_f32_be.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * float dot_product_f32_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static MethodHandle dot_product_f32_be$handle() {
+        return dot_product_f32_be.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * float dot_product_f32_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static MemorySegment dot_product_f32_be$address() {
+        return dot_product_f32_be.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * float dot_product_f32_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static float dot_product_f32_be(MemorySegment a, long aoffset, MemorySegment b, long boffset, long length) {
+        var mh$ = dot_product_f32_be.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("dot_product_f32_be", a, aoffset, b, boffset, length);
+            }
+            return (float)mh$.invokeExact(a, aoffset, b, boffset, length);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+    private static class euclidean_f32_be {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.of(
+            NativeSimdOps.C_FLOAT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("euclidean_f32_be");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * float euclidean_f32_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static FunctionDescriptor euclidean_f32_be$descriptor() {
+        return euclidean_f32_be.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * float euclidean_f32_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static MethodHandle euclidean_f32_be$handle() {
+        return euclidean_f32_be.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * float euclidean_f32_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static MemorySegment euclidean_f32_be$address() {
+        return euclidean_f32_be.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * float euclidean_f32_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static float euclidean_f32_be(MemorySegment a, long aoffset, MemorySegment b, long boffset, long length) {
+        var mh$ = euclidean_f32_be.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("euclidean_f32_be", a, aoffset, b, boffset, length);
+            }
+            return (float)mh$.invokeExact(a, aoffset, b, boffset, length);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+    private static class cosine_f32_be_be {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.of(
+            NativeSimdOps.C_FLOAT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("cosine_f32_be_be");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * float cosine_f32_be_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static FunctionDescriptor cosine_f32_be_be$descriptor() {
+        return cosine_f32_be_be.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * float cosine_f32_be_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static MethodHandle cosine_f32_be_be$handle() {
+        return cosine_f32_be_be.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * float cosine_f32_be_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static MemorySegment cosine_f32_be_be$address() {
+        return cosine_f32_be_be.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * float cosine_f32_be_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static float cosine_f32_be_be(MemorySegment a, long aoffset, MemorySegment b, long boffset, long length) {
+        var mh$ = cosine_f32_be_be.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("cosine_f32_be_be", a, aoffset, b, boffset, length);
+            }
+            return (float)mh$.invokeExact(a, aoffset, b, boffset, length);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+    private static class dot_product_f32_be_be {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.of(
+            NativeSimdOps.C_FLOAT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("dot_product_f32_be_be");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * float dot_product_f32_be_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static FunctionDescriptor dot_product_f32_be_be$descriptor() {
+        return dot_product_f32_be_be.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * float dot_product_f32_be_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static MethodHandle dot_product_f32_be_be$handle() {
+        return dot_product_f32_be_be.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * float dot_product_f32_be_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static MemorySegment dot_product_f32_be_be$address() {
+        return dot_product_f32_be_be.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * float dot_product_f32_be_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static float dot_product_f32_be_be(MemorySegment a, long aoffset, MemorySegment b, long boffset, long length) {
+        var mh$ = dot_product_f32_be_be.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("dot_product_f32_be_be", a, aoffset, b, boffset, length);
+            }
+            return (float)mh$.invokeExact(a, aoffset, b, boffset, length);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+    private static class euclidean_f32_be_be {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.of(
+            NativeSimdOps.C_FLOAT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("euclidean_f32_be_be");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * float euclidean_f32_be_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static FunctionDescriptor euclidean_f32_be_be$descriptor() {
+        return euclidean_f32_be_be.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * float euclidean_f32_be_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static MethodHandle euclidean_f32_be_be$handle() {
+        return euclidean_f32_be_be.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * float euclidean_f32_be_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static MemorySegment euclidean_f32_be_be$address() {
+        return euclidean_f32_be_be.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * float euclidean_f32_be_be(const float *a, size_t aoffset, const float *b, size_t boffset, size_t length)
+     * }
+     */
+    public static float euclidean_f32_be_be(MemorySegment a, long aoffset, MemorySegment b, long boffset, long length) {
+        var mh$ = euclidean_f32_be_be.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("euclidean_f32_be_be", a, aoffset, b, boffset, length);
+            }
+            return (float)mh$.invokeExact(a, aoffset, b, boffset, length);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
     private static class cosine_f32_x2 {
         public static final FunctionDescriptor DESC = FunctionDescriptor.of(
             NativeSimdOps.C_LONG,
@@ -1569,6 +1941,189 @@ public class NativeSimdOps {
         try {
             if (TRACE_DOWNCALLS) {
                 traceDowncall("euclidean_f32_x2", q, t0, t1, length);
+            }
+            return (long)mh$.invokeExact(q, t0, t1, length);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+    private static class cosine_f32_x2_be {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.of(
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("cosine_f32_x2_be");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * uint64_t cosine_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static FunctionDescriptor cosine_f32_x2_be$descriptor() {
+        return cosine_f32_x2_be.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * uint64_t cosine_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static MethodHandle cosine_f32_x2_be$handle() {
+        return cosine_f32_x2_be.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * uint64_t cosine_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static MemorySegment cosine_f32_x2_be$address() {
+        return cosine_f32_x2_be.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * uint64_t cosine_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static long cosine_f32_x2_be(MemorySegment q, MemorySegment t0, MemorySegment t1, long length) {
+        var mh$ = cosine_f32_x2_be.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("cosine_f32_x2_be", q, t0, t1, length);
+            }
+            return (long)mh$.invokeExact(q, t0, t1, length);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+    private static class dot_product_f32_x2_be {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.of(
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("dot_product_f32_x2_be");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * uint64_t dot_product_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static FunctionDescriptor dot_product_f32_x2_be$descriptor() {
+        return dot_product_f32_x2_be.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * uint64_t dot_product_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static MethodHandle dot_product_f32_x2_be$handle() {
+        return dot_product_f32_x2_be.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * uint64_t dot_product_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static MemorySegment dot_product_f32_x2_be$address() {
+        return dot_product_f32_x2_be.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * uint64_t dot_product_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static long dot_product_f32_x2_be(MemorySegment q, MemorySegment t0, MemorySegment t1, long length) {
+        var mh$ = dot_product_f32_x2_be.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("dot_product_f32_x2_be", q, t0, t1, length);
+            }
+            return (long)mh$.invokeExact(q, t0, t1, length);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+    private static class euclidean_f32_x2_be {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.of(
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("euclidean_f32_x2_be");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * uint64_t euclidean_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static FunctionDescriptor euclidean_f32_x2_be$descriptor() {
+        return euclidean_f32_x2_be.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * uint64_t euclidean_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static MethodHandle euclidean_f32_x2_be$handle() {
+        return euclidean_f32_x2_be.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * uint64_t euclidean_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static MemorySegment euclidean_f32_x2_be$address() {
+        return euclidean_f32_x2_be.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * uint64_t euclidean_f32_x2_be(const float *q, const float *t0, const float *t1, size_t length)
+     * }
+     */
+    public static long euclidean_f32_x2_be(MemorySegment q, MemorySegment t0, MemorySegment t1, long length) {
+        var mh$ = euclidean_f32_x2_be.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("euclidean_f32_x2_be", q, t0, t1, length);
             }
             return (long)mh$.invokeExact(q, t0, t1, length);
         } catch (Throwable ex$) {
@@ -2792,6 +3347,71 @@ public class NativeSimdOps {
                 traceDowncall("calculate_partial_sums_transposed_f32", transposed, subspaceSizes, subspaceOffsets, subspaceCount, clusterCount, query, center, dot, partialSums);
             }
             mh$.invokeExact(transposed, subspaceSizes, subspaceOffsets, subspaceCount, clusterCount, query, center, dot, partialSums);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+    private static class closest_centroids_transposed_f32 {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.of(
+            NativeSimdOps.C_FLOAT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_INT,
+            NativeSimdOps.C_INT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("closest_centroids_transposed_f32");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * float closest_centroids_transposed_f32(const float *transposed, const int *subspaceSizes, const int *subspaceOffsets, int subspaceCount, int clusterCount, const float *point, const float *center, unsigned char *codes)
+     * }
+     */
+    public static FunctionDescriptor closest_centroids_transposed_f32$descriptor() {
+        return closest_centroids_transposed_f32.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * float closest_centroids_transposed_f32(const float *transposed, const int *subspaceSizes, const int *subspaceOffsets, int subspaceCount, int clusterCount, const float *point, const float *center, unsigned char *codes)
+     * }
+     */
+    public static MethodHandle closest_centroids_transposed_f32$handle() {
+        return closest_centroids_transposed_f32.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * float closest_centroids_transposed_f32(const float *transposed, const int *subspaceSizes, const int *subspaceOffsets, int subspaceCount, int clusterCount, const float *point, const float *center, unsigned char *codes)
+     * }
+     */
+    public static MemorySegment closest_centroids_transposed_f32$address() {
+        return closest_centroids_transposed_f32.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * float closest_centroids_transposed_f32(const float *transposed, const int *subspaceSizes, const int *subspaceOffsets, int subspaceCount, int clusterCount, const float *point, const float *center, unsigned char *codes)
+     * }
+     */
+    public static float closest_centroids_transposed_f32(MemorySegment transposed, MemorySegment subspaceSizes, MemorySegment subspaceOffsets, int subspaceCount, int clusterCount, MemorySegment point, MemorySegment center, MemorySegment codes) {
+        var mh$ = closest_centroids_transposed_f32.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("closest_centroids_transposed_f32", transposed, subspaceSizes, subspaceOffsets, subspaceCount, clusterCount, point, center, codes);
+            }
+            return (float)mh$.invokeExact(transposed, subspaceSizes, subspaceOffsets, subspaceCount, clusterCount, point, center, codes);
         } catch (Throwable ex$) {
            throw new AssertionError("should not reach here", ex$);
         }
@@ -4251,5 +4871,68 @@ public class NativeSimdOps {
     public static int WINT_MAX() {
         return WINT_MAX;
     }
+    private static class dot_rows_i8 {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.ofVoid(
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("dot_rows_i8");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * void dot_rows_i8(const int8_t *q, size_t qoffset, const int8_t *rows, size_t stride, size_t count, size_t length, int32_t *out)
+     * }
+     */
+    public static FunctionDescriptor dot_rows_i8$descriptor() {
+        return dot_rows_i8.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * void dot_rows_i8(const int8_t *q, size_t qoffset, const int8_t *rows, size_t stride, size_t count, size_t length, int32_t *out)
+     * }
+     */
+    public static MethodHandle dot_rows_i8$handle() {
+        return dot_rows_i8.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * void dot_rows_i8(const int8_t *q, size_t qoffset, const int8_t *rows, size_t stride, size_t count, size_t length, int32_t *out)
+     * }
+     */
+    public static MemorySegment dot_rows_i8$address() {
+        return dot_rows_i8.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * void dot_rows_i8(const int8_t *q, size_t qoffset, const int8_t *rows, size_t stride, size_t count, size_t length, int32_t *out)
+     * }
+     */
+    public static void dot_rows_i8(MemorySegment q, long qoffset, MemorySegment rows, long stride, long count, long length, MemorySegment out) {
+        var mh$ = dot_rows_i8.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("dot_rows_i8", q, qoffset, rows, stride, count, length, out);
+            }
+            mh$.invokeExact(q, qoffset, rows, stride, count, length, out);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
 }
 

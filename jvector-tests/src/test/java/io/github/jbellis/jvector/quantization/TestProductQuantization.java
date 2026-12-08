@@ -21,6 +21,7 @@ import com.carrotsearch.randomizedtesting.annotations.ThreadLeakScope;
 import io.github.jbellis.jvector.disk.SimpleMappedReader;
 import io.github.jbellis.jvector.disk.SimpleWriter;
 import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
+import io.github.jbellis.jvector.util.ScratchBuffers;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
@@ -161,8 +162,8 @@ public class TestProductQuantization extends RandomizedTest {
         var pq2 = pq1.refine(ravv2);
 
         // the refined version should work better
-        var clusterer1 = new KMeansPlusPlusClusterer(half2, pq1.codebooks[0], UNWEIGHTED);
-        var clusterer2 = new KMeansPlusPlusClusterer(half2, pq2.codebooks[0], UNWEIGHTED);
+        var clusterer1 = new KMeansPlusPlusClusterer(half2, pq1.getCodebookVector(0), UNWEIGHTED);
+        var clusterer2 = new KMeansPlusPlusClusterer(half2, pq2.getCodebookVector(0), UNWEIGHTED);
         var loss1 = loss(clusterer1, half2, UNWEIGHTED);
         var loss2 = loss(clusterer2, half2, UNWEIGHTED);
         assertTrue("loss1=" + loss1 + " loss2=" + loss2, loss2 < loss1);
@@ -336,9 +337,9 @@ public class TestProductQuantization extends RandomizedTest {
             assertEquals(2, pq.originalDimension);
             assertNull(pq.globalCentroid);
             assertEquals(1, pq.M);
-            assertEquals(1, pq.codebooks.length);
+            assertEquals(1, pq.getSubspaceCount());
             assertEquals(256, pq.getClusterCount());
-            assertEquals(pq.subvectorSizesAndOffsets[0][0] * pq.getClusterCount(), pq.codebooks[0].length());
+            assertEquals(pq.subvectorSizesAndOffsets[0][0] * pq.getClusterCount(), pq.getCodebookVector(0).length());
             assertEquals(UNWEIGHTED, pq.anisotropicThreshold, 1E-6); // v0 only supported (implicitly) unweighted
         }
     }
@@ -599,8 +600,8 @@ public class TestProductQuantization extends RandomizedTest {
     }
 
     /**
-     * Each pool thread keeps its query table across tasks, also in a pool that erases its threads' locals between tasks
-     * (the common pool on JDK 24 and later), so builds do not allocate a table per task.
+     * Each pool thread gets back the query table it gave back in earlier tasks, also in a pool that erases its threads'
+     * locals between tasks (the common pool on JDK 24 and later), so builds do not allocate a table per task.
      */
     @Test
     public void testPartialSumsSurvivePoolTasks() {
@@ -610,11 +611,12 @@ public class TestProductQuantization extends RandomizedTest {
         var replaced = new AtomicInteger();
         for (int round = 0; round < 20; round++) {
             ForkJoinPool.commonPool().submit(() -> IntStream.range(0, 1000).parallel().forEach(i -> {
-                var sums = pq.reusablePartialSums();
+                var sums = pq.borrowPartialSums();
                 var first = seen.putIfAbsent(Thread.currentThread(), sums);
                 if (first != null && first != sums) {
                     replaced.incrementAndGet();
                 }
+                ScratchBuffers.giveBack(sums);
             })).join();
         }
         assertEquals("query tables made again for a thread", 0, replaced.get());

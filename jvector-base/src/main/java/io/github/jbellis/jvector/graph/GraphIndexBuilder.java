@@ -129,7 +129,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
             }
             case BQ: {
                 BQVectors bqVectors = (BQVectors) BinaryQuantization.compute(vectorValues).encodeAll(vectorValues, ForkJoinPool.commonPool());
-                return BuildScoreProvider.bqBuildScoreProvider(bqVectors);
+                return BuildScoreProvider.bqBuildScoreProvider(similarityFunction, bqVectors);
             }
             default:
                 throw new IllegalArgumentException("Unsupported build compression type: " + type);
@@ -586,7 +586,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         this.simdExecutor = simdExecutor;
         this.parallelExecutor = parallelExecutor;
 
-        this.graph = new OnHeapGraphIndex(maxDegrees, dimension, neighborOverflow, new VamanaDiversityProvider(scoreProvider, alpha), addHierarchy);
+        this.graph = new OnHeapGraphIndex(maxDegrees, dimension, neighborOverflow, new VamanaDiversityProvider(scoreProvider, alpha), addHierarchy,
+                scoreProvider.similarityFunction(), scoreProvider.byteSimilarityFunction());
 
         this.searchers = ExplicitThreadLocal.withInitial(() -> {
             var gs = new GraphSearcher(graph);
@@ -738,6 +739,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                     }
                     newBuilder.graph.connectNode(lvl, i, newNeighbors);
                 }
+                sf.release();
 
                 // connectNode alone leaves the node's completion time at its CompletionTracker
                 // default (Integer.MAX_VALUE), which makes ConcurrentGraphIndexView.getNeighborsIterator
@@ -1565,6 +1567,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                     gs.searchOneLayer(ssp, 1, Float.NEGATIVE_INFINITY, lvl, acceptedBits);
                 }
                 gs.setEntryPointsFromPreviousLayer();
+                ssp.release(); // the searcher ends only the provider it was initialized with
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -1648,7 +1651,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      *
      * @param node the node ID to add
      * @param searchScoreProvider a SearchScoreProvider corresponding to the vector to add.
-     *                            It needs to be compatible with the BuildScoreProvider provided to the constructor
+     *                            It needs to be compatible with the BuildScoreProvider provided to the constructor.
+     *                            The insertion's search owns it: its score functions must not be used afterwards
      * @return an estimate of the number of extra bytes used by the graph after adding the given node
      */
     public long addGraphNode(int node, SearchScoreProvider searchScoreProvider) {
@@ -1673,12 +1677,15 @@ public class GraphIndexBuilder implements Closeable, Accountable {
             } else {
                 gs.initializeInternal(searchScoreProvider, entry, bits);
 
-                // Move downward from entry.level to 1
+                // Move downward from entry.level to 1. Upper layers accept what layer 0 does, deleted nodes included,
+                // as searches do: a deleted node stays in the graph, with its edges, until cleanup removes it, and an
+                // upper layer may hold only deleted nodes (often just the entry), which would leave the layers below
+                // without entry points.
                 for (int lvl = entry.level; lvl > 0; lvl--) {
                     if (lvl > nodeLevel.level) {
-                        gs.searchOneLayer(searchScoreProvider, 1, Float.NEGATIVE_INFINITY, lvl, gs.getView().liveNodes());
+                        gs.searchOneLayer(searchScoreProvider, 1, Float.NEGATIVE_INFINITY, lvl, bits);
                     } else {
-                        gs.searchOneLayer(searchScoreProvider, beamWidth, Float.NEGATIVE_INFINITY, lvl, gs.getView().liveNodes());
+                        gs.searchOneLayer(searchScoreProvider, beamWidth, Float.NEGATIVE_INFINITY, lvl, bits);
                         NodeScore[] neighbors = new NodeScore[gs.approximateResults.size()];
                         AtomicInteger index = new AtomicInteger();
                         // TODO extract an interface that lets us avoid the copy here and in toScratchCandidates
@@ -1810,6 +1817,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                         }
                     }
 
+                    sf.release();
                     // remove edges to deleted nodes and add the new connections, maintaining diversity
                     graph.replaceDeletedNeighbors(level, node, toDelete, candidates);
                 });
@@ -1918,6 +1926,10 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         long inProgressEntrySize = OH + 2L * REF + Integer.BYTES + Integer.BYTES; // NodeAtLevel + skip list node
         size += OH + REF + (long) insertionsInProgress.size() * inProgressEntrySize;
 
+        // Per-thread scratch, kept for the life of the builder: each inserting thread's searcher and neighbor arrays
+        size += searchers.sum(GraphSearcher::ramBytesUsed)
+                + naturalScratch.sum(NodeArray::ramBytesUsed) + concurrentScratch.sum(NodeArray::ramBytesUsed);
+
         return size;
     }
 
@@ -1993,6 +2005,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                     float score = in.readFloat();
                     ca.addInOrder(neighbor, sf.similarityTo(neighbor));
                 }
+                searchProvider.release();
                 graph.connectNode(level, nodeId, ca);
                 nodeLevelMap.put(nodeId, level);
             }
@@ -2035,6 +2048,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 int neighbor = in.readInt();
                 ca.addInOrder(neighbor, sf.similarityTo(neighbor));
             }
+            searchProvider.release();
             graph.connectNode(0, nodeId, ca);
             graph.markComplete(new NodeAtLevel(0, nodeId));
         }
@@ -2113,7 +2127,8 @@ public class GraphIndexBuilder implements Closeable, Accountable {
 
         var diversityProvider = new VamanaDiversityProvider(buildScoreProvider, alpha);
 
-        try (MutableGraphIndex graph = OnHeapGraphIndex.load(in, newVectors.dimension(), overflowRatio, diversityProvider);) {
+        try (MutableGraphIndex graph = OnHeapGraphIndex.load(in, newVectors.dimension(), overflowRatio, diversityProvider,
+                buildScoreProvider.similarityFunction());) {
 
             GraphIndexBuilder builder = GraphIndexBuilder.builder(buildScoreProvider, newVectors.dimension(), graph)
                     .withBeamWidth(beamWidth)

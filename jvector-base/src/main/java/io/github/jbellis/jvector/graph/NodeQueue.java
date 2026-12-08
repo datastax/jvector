@@ -28,6 +28,7 @@ import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.AbstractLongHeap;
 import io.github.jbellis.jvector.util.BoundedLongHeap;
 import io.github.jbellis.jvector.util.NumericUtils;
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import java.util.PrimitiveIterator;
 import org.agrona.collections.Int2ObjectHashMap;
 
@@ -99,6 +100,13 @@ public class NodeQueue {
     public void pushMany(NodeScoreIterator nodeScoreIterator, int count) {
         heap.pushMany(new NodeScoreIteratorConverter(nodeScoreIterator, this), count);
     }
+
+    /** The heap this queue takes: the object and its heap. */
+    public long ramBytesUsed() {
+        return SHALLOW_BYTES + heap.ramBytesUsed();
+    }
+
+    private static final long SHALLOW_BYTES = RamUsageEstimator.shallowSizeOfInstance(NodeQueue.class);
 
     /**
      * Encodes the node ID and its similarity score as long.  If two scores are equals,

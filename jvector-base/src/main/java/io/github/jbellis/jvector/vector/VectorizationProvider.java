@@ -105,7 +105,9 @@ public abstract class VectorizationProvider {
     }
 
     final int runtimeVersion = Runtime.version().feature();
-    if (runtimeVersion >= 20) {
+    // The Vector API from Java 21 on: Java 20's C2 miscompiles some of its operations (masked AVX-512 loads and
+    // stores, gathers), which can crash the JVM or corrupt the heap, so Java 20 uses the scalar provider.
+    if (runtimeVersion >= 21) {
       // is locale sane (only buggy in Java 20)
       if (isAffectedByJDK8301190()) {
         LOG.warning(

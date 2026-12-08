@@ -1,0 +1,32 @@
+# cohere-english-v3-1M (1024 dimensions): in-memory graph built as vectors arrive, as an index under
+# construction in a database is. The first case starts warm with an Affine INT8 (AINT8) mean taken first, as
+# one handed on from an earlier index; each arriving vector is encoded into an AINT8 row and added to the
+# graph. The second case starts cold: exact scores until 1,024 vectors have arrived, then the index fixes
+# the mean of a sample of them in the background and switches to AINT8 rows. Searches use the index's rows
+# and rescore with full-precision vectors. streaming-fp streams the same graph with exact scores.
+yamlSchemaVersion: 3
+onDiskIndexVersion: 7
+
+dataset: cohere-english-v3-1M
+
+construction:
+  type: inMemory
+  streaming: Yes
+  coldStartSize: [0, 1024]
+  outDegree: [32]
+  efConstruction: [100]
+  neighborOverflow: [1.2f]
+  addHierarchy: [Yes]
+  refineFinalGraph: [Yes]
+  compression:
+    - type: AINT8
+  reranking:
+    type: FP32
+  useSavedIndexIfExists: No
+
+search:
+  topKOverquery:
+    10: [1.0, 2.0]
+  useSearchPruning: [No]
+  compression:
+    - type: AINT8

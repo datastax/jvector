@@ -1,0 +1,26 @@
+# cohere-english-v3-1M (1024 dimensions): in-memory graph built from Affine INT8 (AINT8) rows, each vector
+# centered on the mean of 1,024 base vectors and quantized with its own offset and scale. Searches traverse
+# with the rows and rescore with full-precision vectors.
+yamlSchemaVersion: 3
+onDiskIndexVersion: 7
+
+dataset: cohere-english-v3-1M
+
+construction:
+  type: inMemory
+  outDegree: [32]
+  efConstruction: [100]
+  neighborOverflow: [1.2f]
+  addHierarchy: [Yes]
+  refineFinalGraph: [Yes]
+  compression:
+    - type: AINT8
+  reranking:
+    type: FP32
+
+search:
+  topKOverquery:
+    10: [1.0, 2.0]
+  useSearchPruning: [No]
+  compression:
+    - type: AINT8
