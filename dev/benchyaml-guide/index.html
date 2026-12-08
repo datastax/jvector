@@ -540,6 +540,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -1989,17 +2012,7 @@ Each <code>compression</code> list entry has a <code>type</code> and its own set
 <tr>
 <td><code>coldStartSize</code></td>
 <td>Integers ≥ 0</td>
-<td>Required with <code>streaming: Yes</code> and ASH construction, which it sweeps. <code>0</code> starts the index with the construction compressor's model. A positive count starts it cold; see <a href="#streaming-builds">Streaming builds</a>. PQ and <code>None</code> streaming builds omit it or use <code>[0]</code>.</td>
-</tr>
-<tr>
-<td><code>trainWhileStreaming</code></td>
-<td><code>Yes</code>, <code>No</code></td>
-<td>Optional with <code>streaming: Yes</code> and ASH construction, swept. <code>Yes</code> lets a cold index train its first model, with the construction compressor's optimizer, once its sample holds 20 × the dimension vectors. <code>No</code> fixes a random projection after <code>coldStartSize</code> vectors instead. Defaults to <code>No</code>.</td>
-</tr>
-<tr>
-<td><code>refineAfter</code></td>
-<td>Integers ≥ 0</td>
-<td>Optional with <code>streaming: Yes</code> and PQ construction, swept. After this many vectors the index refines its PQ model once; see <a href="#streaming-builds">Streaming builds</a>. <code>0</code> never refines; otherwise at least the PQ <code>k</code>.</td>
+<td>Optional with <code>streaming: Yes</code> and ASH or PQ construction, swept; omitted means <code>[0]</code>. <code>0</code> starts the index with the construction compressor's model. A positive count starts it cold: it trains its own model once that many vectors have arrived (for PQ, at least the PQ <code>k</code>); see <a href="#streaming-builds">Streaming builds</a>. <code>None</code> streaming builds omit it or use <code>[0]</code>.</td>
 </tr>
 <tr>
 <td><code>writerMode</code></td>
@@ -2087,28 +2100,23 @@ an insert does. Searches of an <code>inMemory</code> ASH or PQ index use the cod
 built, whatever <code>search.compression</code> says, with the search case's query
 settings; a <code>None</code> index is searched with <code>search.compression</code>.</p>
 <ul>
-<li><strong>ASH warm start.</strong> With <code>coldStartSize: [0]</code> the index starts with the
-  construction compressor's model and encodes each vector as it arrives. Train
-  that model on a window with the ASH <code>trainingStart</code> and <code>trainingCount</code>
-  parameters to stand in for a model inherited from an earlier index.</li>
-<li><strong>ASH cold start.</strong> With a positive <code>coldStartSize</code> the index has no graph at
-  first: it records the vectors that arrive and searches them with exact
-  scores. When its first model is ready, trained with
-  <code>trainWhileStreaming: [Yes]</code> or a random projection without it, the index
-  encodes the recorded vectors and inserts them into a new graph with ASH
-  scores while vectors keep arriving, then continues with ASH. While the first
-  model trains, inserts run on at most half the logical CPUs, so the training
-  gets the CPU it needs.</li>
-<li><strong>PQ.</strong> The construction compressor's PQ model is trained before the first
-  vector arrives. Each vector is then encoded into mutable PQ codes and added
-  to the graph, which scores with those codes, as an index under construction
-  in a database does. PQ has no cold start. With <code>refineAfter: [N]</code>, once N
-  vectors have arrived, inserts wait while the index fine-tunes the model on
-  those vectors, re-encodes the codes so far and rescores the graph's edges
-  with the new model, as a compaction that inherits a codebook does.</li>
+<li><strong>ASH or PQ, warm.</strong> With <code>coldStartSize: [0]</code> (or no <code>coldStartSize</code>) the
+  index starts with the construction compressor's model and encodes each
+  vector as it arrives. Train that model on a window with the ASH
+  <code>trainingStart</code> and <code>trainingCount</code> parameters to stand in for a model handed
+  on from an earlier index.</li>
+<li><strong>ASH or PQ, cold.</strong> With a positive <code>coldStartSize</code> the index starts as a
+  graph scored exactly from the source vectors. Once that many vectors have
+  arrived it trains its own model in the background on a sample of them,
+  encodes every vector and switches to its codes without rebuilding the graph,
+  while vectors keep arriving. Trainings of different indexes run one at a
+  time.</li>
 <li><strong>None.</strong> Each vector is added to the graph with exact scores.</li>
+<li><strong>The model is fixed</strong> for the life of the index; it is never retrained or
+  refined.</li>
 <li><strong>The flush.</strong> At the end, the build readies the index as a flush does: an
-  ASH index ends every vector on its newest model.</li>
+  ASH or PQ index that never reached its training count trains its model there,
+  as a written index keeps its codes.</li>
 </ul>
 <p><code>inMemory</code> streaming indexes rerank from the source vectors, so <code>reranking</code> is
 <code>FP32</code> or <code>None</code>. <code>onDisk</code> streaming indexes are then written and reopened for
@@ -2117,9 +2125,9 @@ it and searched after reloading; a <code>None</code> index is searched with
 <code>search.compression</code>, as other <code>onDisk</code> builds are. <code>NVQ</code> reranking is centered
 with the mean the index kept as vectors arrived, so writing reads each vector
 once. The console
-reports the insertion rate and the memory the index holds; for ASH, also the
-streaming timeline and how long fixing the first model held inserts; for PQ,
-how long a refinement held inserts. Build time covers insertion,
+reports the insertion rate and the memory the index holds; for ASH and PQ, also
+how long publishing the codes held inserts, and for a cold index when its
+training started and finished. Build time covers insertion,
 the flush preparation and graph cleanup, plus writing for <code>onDisk</code>. With
 <code>useSavedIndexIfExists: Yes</code>, a saved streaming index is reused, with its
 codes, only by a case with the same streaming settings and insert threads, so

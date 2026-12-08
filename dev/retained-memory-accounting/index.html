@@ -536,6 +536,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -1635,12 +1658,21 @@ a loop over its subspaces).</p>
 <li><strong>PQ and NVQ models:</strong> the whole model, including caches created later on first use
   (for example the PQ cosine table and the codebook copy that diversity scoring reads).</li>
 <li><strong>PQ vectors:</strong> their code storage plus the model.</li>
-<li><strong>ASH:</strong> models can hold native memory (their native projections). <code>ramBytesUsed()</code>
+<li>
+<p><strong>ASH:</strong> models can hold native memory (their native projections). <code>ramBytesUsed()</code>
   includes it and <code>nativeBytesUsed()</code> reports that part, for the index, the <code>FusedASH</code>
-  feature and the model. See <a href="../native-ash-preparation/#retained-memory-accounting">Native ASH</a>.</li>
+  feature and the model. See <a href="../native-ash-preparation/#retained-memory-accounting">Native ASH</a>.</p>
+</li>
+<li>
+<p><strong>Graph builders and streaming indexes:</strong> the graph, in-progress inserts, and the scratch
+  each inserting or searching thread keeps for the life of the builder or index (its
+  searcher and neighbor arrays). A streaming index also counts its running means, its model,
+  and codes being encoded before they are published.</p>
+</li>
 </ul>
-<p>Not counted: per-thread scratch, the caller's reader supplier, JVM-global objects, and
-memory-mapped file pages or the OS page cache, which are not Java heap.</p>
+<p>Not counted: small fixed per-thread buffers shared by all indexes, the caller's reader
+supplier, JVM-global objects, and memory-mapped file pages or the OS page cache, which are
+not Java heap.</p>
 <p>Totals can grow after loading, as caches are created on first use. A caller that adds a
 total when it opens an index and subtracts it at close must subtract the value it added,
 not a fresh read.</p>
@@ -1649,6 +1681,11 @@ not a fresh read.</p>
 estimated within 256 bytes and does not grow with the index, and the Java handles of an
 ASH model's native segments, estimated within 512 bytes per model. Immutable PQ chunks that
 share backing storage are each charged for it, so those totals can err high.</p>
+<p>A streaming index's <code>add()</code> reports the heap each insert adds, and recounts memory allocated
+outside inserts (a model, codes, per-thread scratch) on a schedule of inserts: ordinals 0, 1,
+2, 4, ... up to 4096, then every 4096th. Per-thread scratch and the graph's fixed overhead are charged at
+twice their size when recounted, since their arrays grow by doubling, so the sum of <code>add()</code>
+errs high, never low, by at most one such charge. <code>ramBytesUsed()</code> is always the exact current figure.</p>
 <p>Sizes follow the running JVM's object layout (compressed or wide references and class
 pointers, compact headers, object alignment). No <code>sun.misc.Unsafe</code>, Java agent or
 <code>--add-opens</code> flag is needed.</p>

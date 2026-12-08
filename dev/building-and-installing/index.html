@@ -686,6 +686,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -1910,7 +1933,7 @@ ASH falls back to the Highway or Java kernels for those operations. See
 <h3 id="what-the-jar-contains">What the jar contains<a class="headerlink" href="#what-the-jar-contains" title="Permanent link">&para;</a></h3>
 <ul>
 <li>The core library, compiled for Java 11.</li>
-<li>The Panama provider, used on Java 20 and newer (<code>META-INF/versions/20</code>).</li>
+<li>The Panama provider, used on Java 21 and newer (<code>META-INF/versions/20</code>).</li>
 <li>The native provider, used on Java 22 and newer (<code>META-INF/versions/22</code>), with native libraries
   for Linux x86-64 and Linux AArch64, and the oneDNN add-on for both.</li>
 </ul>
@@ -1929,12 +1952,12 @@ OpenBLAS) when installed and a slower Java implementation otherwise; see
 </thead>
 <tbody>
 <tr>
-<td>11 to 19</td>
+<td>11 to 20</td>
 <td>none</td>
 <td>Scalar</td>
 </tr>
 <tr>
-<td>20 and 21</td>
+<td>21</td>
 <td><code>--add-modules jdk.incubator.vector</code></td>
 <td>Panama</td>
 </tr>
@@ -1945,7 +1968,7 @@ OpenBLAS) when installed and a slower Java implementation otherwise; see
 </tr>
 </tbody>
 </table>
-<p>Without <code>--add-modules jdk.incubator.vector</code>, Java 20 and newer use the scalar provider. Do not
+<p>Without <code>--add-modules jdk.incubator.vector</code>, Java 21 and newer use the scalar provider. Do not
 pass it on Java 11 to 15, which do not have that module. On Java 22 and newer,
 <code>--enable-native-access</code> avoids the JVM's native-access warning; if native access is denied, JVector
 falls back to Panama. If your application runs as named modules, grant native access to the module
@@ -2024,7 +2047,7 @@ scalar tests on a Java 11 runtime.</p>
 <div class="highlight"><pre><span></span><code>INFO: Native Vector API enabled. Using NativeVectorizationProvider.
 INFO: Highway ISA tier: avx3_spr, Env variable JVECTOR_MAX_ISA: (not set)
 </code></pre></div>
-<p>On Java 20 and 21, or wherever native code is unavailable, it logs <code>Using
+<p>On Java 21, or wherever native code is unavailable, it logs <code>Using
 PanamaVectorizationProvider</code>. From code, <code>VectorizationProvider.getInstance()</code> returns the provider
 in use.</p>
 

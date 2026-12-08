@@ -540,6 +540,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -2189,9 +2212,9 @@ so changing it does not invalidate an existing cached graph.</p>
 distinct ordinals. Its <code>live()</code> view scores codes while they fill in, so a graph
 can be built over them at the same time; score a code only after its batch is
 encoded. <code>build(size)</code> returns the finished, immutable <code>ASHVectors</code>. Ordinals
-never encoded keep the all-zero code. For an index whose model changes while it
-grows, <code>StreamingASHIndex</code> uses <code>MutableASHVectors</code>, which re-encodes its pages
-for a new model one at a time.</p>
+never encoded keep the all-zero code. <code>StreamingASHIndex</code> fills a
+<code>MutableASHVectors</code> as vectors arrive, all encoded with the one model the index
+keeps for its life.</p>
 <h3 id="in-memory-code-layout">In-memory code layout<a class="headerlink" href="#in-memory-code-layout" title="Permanent link">&para;</a></h3>
 <p><code>ASHVectors</code> keeps one copy of the codes, in compact pages. Each vector's code
 body sits back to back with the others: sign words at 1 bit, sign-magnitude
