@@ -50,7 +50,7 @@ implementation("io.github.jbellis:jvector:4.1.0-rc.1")
 ### What the jar contains
 
 - The core library, compiled for Java 11.
-- The Panama provider, used on Java 20 and newer (`META-INF/versions/20`).
+- The Panama provider, used on Java 21 and newer (`META-INF/versions/20`).
 - The native provider, used on Java 22 and newer (`META-INF/versions/22`), with native libraries
   for Linux x86-64 and Linux AArch64, and the oneDNN add-on for both.
 
@@ -67,7 +67,7 @@ OpenBLAS) when installed and a slower Java implementation otherwise; see
 | 20 and 21 | `--add-modules jdk.incubator.vector` | Panama |
 | 22 and newer | `--add-modules jdk.incubator.vector --enable-native-access=ALL-UNNAMED` | Native on Linux, else Panama |
 
-Without `--add-modules jdk.incubator.vector`, Java 20 and newer use the scalar provider. Do not
+Without `--add-modules jdk.incubator.vector`, Java 21 and newer use the scalar provider. Do not
 pass it on Java 11 to 15, which do not have that module. On Java 22 and newer,
 `--enable-native-access` avoids the JVM's native-access warning; if native access is denied, JVector
 falls back to Panama. If your application runs as named modules, grant native access to the module
@@ -138,6 +138,6 @@ INFO: Native Vector API enabled. Using NativeVectorizationProvider.
 INFO: Highway ISA tier: avx3_spr, Env variable JVECTOR_MAX_ISA: (not set)
 ```
 
-On Java 20 and 21, or wherever native code is unavailable, it logs `Using
+On Java 21, or wherever native code is unavailable, it logs `Using
 PanamaVectorizationProvider`. From code, `VectorizationProvider.getInstance()` returns the provider
 in use.
