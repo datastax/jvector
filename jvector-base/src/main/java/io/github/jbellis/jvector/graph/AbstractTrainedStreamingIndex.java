@@ -610,12 +610,17 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         if (!chargesDue && (ThreadLocalRandom.current().nextInt() & 1023) != 0) return 0;
         synchronized (charges) {
             chargesDue = false;
-            long heap = shallowBytes + (reservoir == null ? 0 : reservoir.ramBytesUsed()) + codedOutsideInserts;
+            long heap = ownHeapBytes() + scratchBytes() + (reservoir == null ? 0 : reservoir.ramBytesUsed())
+                    + codedOutsideInserts;
             long nativeBytes = 0;
             Live<C> l = scores.live;
+            Encoding<C> e = encoding;
             if (l != null) {
                 heap += modelHeapBytes(l.codes);
                 nativeBytes = nativeBytesUsed(l.codes);
+            } else if (e != null) {
+                heap += encodingHeapBytes(e);
+                nativeBytes = nativeBytesUsed(e.codes);
             }
             long heapDelta = Math.max(0, heap - reportedHeap);
             reportedHeap += heapDelta;
@@ -640,17 +645,31 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         return heapBytesUsed() + nativeBytesUsed();
     }
 
+    /** The index itself and its running mean, which grows by one set of sums per inserting thread. */
+    private long ownHeapBytes() {
+        return shallowBytes + mean.ramBytesUsed();
+    }
+
     /** The part of {@link #ramBytesUsed} on the Java heap: graph, codes, the model's heap and the sample. */
     public long heapBytesUsed() {
-        long bytes = shallowBytes + (reservoir == null ? 0 : reservoir.ramBytesUsed())
-                + builder.getGraph().ramBytesUsed();
+        long bytes = ownHeapBytes() + (reservoir == null ? 0 : reservoir.ramBytesUsed())
+                + builder.getGraph().ramBytesUsed() + scratchBytes();
         Live<C> l = scores.live;
-        return l == null ? bytes : bytes + l.codes.ramBytesUsed() - nativeBytesUsed(l.codes);
+        if (l != null) return bytes + l.codes.ramBytesUsed() - nativeBytesUsed(l.codes);
+        Encoding<C> e = encoding;
+        return e == null ? bytes : bytes + encodingHeapBytes(e);
+    }
+
+    /** The heap of codes being filled before they are published: the codes, their model and which nodes have one. */
+    private long encodingHeapBytes(Encoding<C> e) {
+        return e.codes.ramBytesUsed() - nativeBytesUsed(e.codes) + e.encoded.ramBytesUsed();
     }
 
     /** The part of {@link #ramBytesUsed} in native memory: the model's, such as native projections. */
     public long nativeBytesUsed() {
         Live<C> l = scores.live;
-        return l == null ? 0 : nativeBytesUsed(l.codes);
+        if (l != null) return nativeBytesUsed(l.codes);
+        Encoding<C> e = encoding;
+        return e == null ? 0 : nativeBytesUsed(e.codes);
     }
 }

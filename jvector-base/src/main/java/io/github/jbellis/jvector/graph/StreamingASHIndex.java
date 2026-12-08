@@ -107,6 +107,8 @@ public final class StreamingASHIndex extends AbstractTrainedStreamingIndex<Mutab
 
     /**
      * An index that encodes vectors with {@code model} from the start. Its similarity is the model's.
+     * The model is shared, not copied, and each index using it counts it in {@link #ramBytesUsed}, so indexes that
+     * share one model together report it more than once.
      *
      * @param vectors  the caller's vectors, read by ordinal; see the class comment
      * @param builders creates the graph builder from the index's score provider, with the caller's graph settings

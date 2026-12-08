@@ -383,6 +383,43 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
     }
 
     @Test
+    public void addsReportTheHeapTheIndexHolds() throws Exception {
+        var data = vectors(3001, 9);
+        for (Kind kind : KINDS) {
+            for (var vsf : SIMILARITIES) {
+                var cold = kind.cold(new ListRandomAccessVectorValues(data, DIM), vsf, 1000, false, false);
+                assertReportsHeldHeap(kind + " " + vsf + " cold", cold, data.size());
+                var warm = kind.warm(new ListRandomAccessVectorValues(data, DIM), cold, false);
+                assertReportsHeldHeap(kind + " " + vsf + " warm", warm, data.size());
+                warm.close();
+                cold.close();
+            }
+        }
+    }
+
+    /** Adds all but the last vector from four threads (each keeps its own running sums), then the last once trained. */
+    private static void assertReportsHeldHeap(String what, AbstractTrainedStreamingIndex<?> index, int n)
+            throws Exception {
+        var reported = new java.util.concurrent.atomic.AtomicLong();
+        var next = new java.util.concurrent.atomic.AtomicInteger();
+        var threads = new Thread[4];
+        for (int t = 0; t < threads.length; t++) {
+            threads[t] = new Thread(() -> {
+                for (int i; (i = next.getAndIncrement()) < n - 1; ) reported.addAndGet(index.add(i));
+            });
+            threads[t].start();
+        }
+        for (var thread : threads) thread.join();
+        awaitTraining(index);
+        // The first insert after the switch reports the model and the codes of the vectors added while cold.
+        reported.addAndGet(index.add(n - 1));
+        assertTrue(what, index.hasModel());
+        long held = index.heapBytesUsed();
+        assertTrue(what + ": reported heap " + reported.get() + " vs held " + held,
+                Math.abs(reported.get() - held) <= held / 10);
+    }
+
+    @Test
     public void aWarmIndexStartsWithTheModelAndNeverTrains() {
         var data = vectors(3000, 5);
         var queries = vectors(40, 6);

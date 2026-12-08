@@ -20,6 +20,7 @@ import com.carrotsearch.randomizedtesting.RandomizedTest;
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakScope;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.util.Bits;
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
@@ -100,6 +101,35 @@ public class TestStreamingExactIndex extends RandomizedTest {
                         streamed >= baseline - 0.05);
             }
         }
+    }
+
+    @Test
+    public void perThreadScratchIsCounted() throws Exception {
+        var data = TestStreamingTrainedIndexes.vectors(3000, 7);
+        var queries = TestStreamingTrainedIndexes.vectors(20, 8);
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        var index = StreamingExactIndex.forFloats(new ListRandomAccessVectorValues(data, DIM), vsf,
+                TestStreamingTrainedIndexes.builders(false));
+        long reported = 0;
+        for (int i = 0; i < data.size() - 1; i++) reported += index.add(i);
+        long beforeSearches = index.ramBytesUsed();
+        var graphBytes = index.graph().ramBytesUsed();
+        assertTrue("the builder's scratch is counted", beforeSearches > graphBytes);
+        // Each new searching thread keeps a searcher for the life of the index.
+        var threads = new Thread[4];
+        for (int t = 0; t < threads.length; t++) {
+            threads[t] = new Thread(() -> {
+                for (var q : queries) index.search(q, 10, 60, Bits.ALL);
+            });
+            threads[t].start();
+        }
+        for (var thread : threads) thread.join();
+        long afterSearches = index.ramBytesUsed();
+        assertTrue("searchers are counted: " + beforeSearches + " then " + afterSearches,
+                afterSearches > beforeSearches + threads.length * 1024L);
+        // Inserts report what the index held before the searches: graph nodes plus the recounted scratch.
+        long held = beforeSearches - RamUsageEstimator.shallowSizeOfInstance(StreamingExactIndex.class);
+        assertTrue("reported " + reported + " vs held " + held, Math.abs(reported - held) <= held / 10);
     }
 
     @Test

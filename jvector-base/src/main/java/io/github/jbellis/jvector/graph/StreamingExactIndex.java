@@ -86,11 +86,11 @@ public final class StreamingExactIndex<V> extends AbstractStreamingIndex<V> {
     /**
      * Adds the caller's vector at {@code ordinal} to the graph.
      *
-     * @return the heap the graph node took
+     * @return the heap the graph node took, plus any growth of the index's per-thread scratch since last reported
      */
     @Override
     public long add(int ordinal) {
-        return builder.addGraphNode(ordinal, scores.searchProviderFor(ordinal));
+        return builder.addGraphNode(ordinal, scores.searchProviderFor(ordinal)) + chargeScratch();
     }
 
     /** The {@code topK} nearest vectors to {@code query}, from a graph search for {@code rerankK} with exact scores. */
@@ -121,9 +121,10 @@ public final class StreamingExactIndex<V> extends AbstractStreamingIndex<V> {
     public void close() {
     }
 
-    /** The graph; the caller's vectors are not counted. */
+    /** The graph and the per-thread scratch of inserts and searches; the caller's vectors are not counted. */
     @Override
     public long ramBytesUsed() {
-        return RamUsageEstimator.shallowSizeOfInstance(StreamingExactIndex.class) + builder.getGraph().ramBytesUsed();
+        return RamUsageEstimator.shallowSizeOfInstance(StreamingExactIndex.class) + builder.getGraph().ramBytesUsed()
+                + scratchBytes();
     }
 }

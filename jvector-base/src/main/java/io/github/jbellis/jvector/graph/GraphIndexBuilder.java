@@ -1926,6 +1926,10 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         long inProgressEntrySize = OH + 2L * REF + Integer.BYTES + Integer.BYTES; // NodeAtLevel + skip list node
         size += OH + REF + (long) insertionsInProgress.size() * inProgressEntrySize;
 
+        // Per-thread scratch, kept for the life of the builder: each inserting thread's searcher and neighbor arrays
+        size += searchers.sum(GraphSearcher::ramBytesUsed)
+                + naturalScratch.sum(NodeArray::ramBytesUsed) + concurrentScratch.sum(NodeArray::ramBytesUsed);
+
         return size;
     }
 

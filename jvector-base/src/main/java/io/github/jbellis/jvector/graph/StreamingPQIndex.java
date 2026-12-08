@@ -128,6 +128,8 @@ public final class StreamingPQIndex extends AbstractTrainedStreamingIndex<Mutabl
     /**
      * An index that encodes vectors with {@code model}'s codebooks from the start, taking the model's similarity as
      * its own.
+     * The model is shared, not copied, and each index using it counts it in {@link #ramBytesUsed}, so indexes that
+     * share one model together report it more than once.
      *
      * @param vectors  the caller's vectors, read by ordinal; see the class comment
      * @param builders creates the graph builder from the index's score provider, with the caller's graph settings

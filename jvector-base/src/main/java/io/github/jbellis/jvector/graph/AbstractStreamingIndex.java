@@ -21,6 +21,7 @@ import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.ExplicitThreadLocal;
 
 import java.util.Objects;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * What every {@link StreamingIndex} shares: the graph, built with the caller's graph settings, its deletes, and
@@ -50,9 +51,40 @@ abstract class AbstractStreamingIndex<V> implements StreamingIndex<V> {
     protected final SearchResult search(SearchScoreProvider scores, int topK, int rerankK, Bits acceptOrds) {
         var searcher = searchers.get();
         searcher.setView(builder.getGraph().getView());
-        // No threshold or rerank floor: unclamped dot-product scores can be negative.
-        return searcher.search(scores, topK, rerankK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, acceptOrds);
+        try {
+            // No threshold or rerank floor: unclamped dot-product scores can be negative.
+            return searcher.search(scores, topK, rerankK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY,
+                    acceptOrds);
+        } finally {
+            // Gives back the search's scratch now, rather than keeping its score functions until this thread's next
+            // search.
+            searcher.endSearch();
+        }
     }
+
+    /**
+     * Heap the index keeps besides its graph, for its life: the builder's per-thread scratch and in-progress
+     * inserts, and each searching thread's searcher. It grows with the threads that use the index.
+     */
+    protected long scratchBytes() {
+        return builder.ramBytesUsed() - builder.getGraph().ramBytesUsed() + searchers.sum(GraphSearcher::ramBytesUsed);
+    }
+
+    /**
+     * The growth of {@link #scratchBytes} since it was last reported, for an insert to report; recounted on about one
+     * call in 1024, else zero.
+     */
+    protected long chargeScratch() {
+        if ((ThreadLocalRandom.current().nextInt() & 1023) != 0) return 0;
+        synchronized (scratchCharges) {
+            long delta = Math.max(0, scratchBytes() - reportedScratch);
+            reportedScratch += delta;
+            return delta;
+        }
+    }
+
+    private final Object scratchCharges = new Object();
+    private long reportedScratch;
 
     @Override
     public OnHeapGraphIndex graph() {

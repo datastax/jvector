@@ -32,6 +32,7 @@ import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.BoundedLongHeap;
 import io.github.jbellis.jvector.util.GrowableLongHeap;
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import org.agrona.collections.Int2ObjectHashMap;
@@ -848,6 +849,26 @@ public class GraphSearcher implements Closeable {
         cachingReranker = null;
         ended.release();
     }
+
+    /**
+     * The heap this searcher keeps between searches: its queues, visited sets and result buffers, which grow to the
+     * largest search it has run. The view and a search's score functions are not its own.
+     */
+    public long ramBytesUsed() {
+        return SHALLOW_BYTES + candidates.ramBytesUsed() + approximateResults.ramBytesUsed()
+                + rerankedResults.ramBytesUsed() + bestScored.ramBytesUsed() + capScored.ramBytesUsed()
+                + evictedResults.ramBytesUsed() + deferredCandidates.ramBytesUsed() + scoredNeighbors.ramBytesUsed()
+                + intSetBytes(visited) + intSetBytes(expandedEvicted);
+    }
+
+    private static long intSetBytes(IntHashSet set) {
+        return INT_SET_BYTES + RamUsageEstimator.sizeOfArray(set.capacity(), Integer.BYTES);
+    }
+
+    private static final long SHALLOW_BYTES = RamUsageEstimator.shallowSizeOfInstance(GraphSearcher.class)
+            + RamUsageEstimator.shallowSizeOfInstance(AdaptiveTermination.class)
+            + RamUsageEstimator.shallowSizeOfInstance(ScoreTracker.ScoreTrackerFactory.class);
+    private static final long INT_SET_BYTES = RamUsageEstimator.shallowSizeOfInstance(IntHashSet.class);
 
     @Override
     public void close() throws IOException {
