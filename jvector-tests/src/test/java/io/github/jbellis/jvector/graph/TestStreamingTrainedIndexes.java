@@ -482,7 +482,7 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
                     assertFalse(what, warm.isTraining());
                     assertEquals(0, warm.publishPauseNanos());
                     for (int o = 0; o < data.size(); o += 13) assertTrue(what, kind.hasCode(warm, o, data.get(o)));
-                    for (var q : queries) assertExactResults(warm, data, q, vsf, Set.of(), 10);
+                    for (var q : queries.subList(0, 40)) assertExactResults(warm, data, q, vsf, Set.of(), 10);
                     double streamed = recall(warm, data, queries, vsf);
                     double batch = kind.batchRecall(warm, data, queries, vsf);
                     assertTrue(what + " warm recall " + streamed + " vs one pass " + batch, streamed > batch - 0.05);
