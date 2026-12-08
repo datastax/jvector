@@ -166,7 +166,9 @@ jobs:
             mkl)
               echo "libmkl-rt libmkl-rt/use-as-default-blas-lapack boolean false" | sudo debconf-set-selections
               sudo DEBIAN_FRONTEND=noninteractive apt install -y libmkl-rt
-              blas="$lib/libmkl_rt.so"; lapack="$lib/libmkl_rt.so" ;;
+              blas="$lib/libmkl_rt.so"; lapack="$lib/libmkl_rt.so"
+              # Bit-reproducible MKL results, which tests comparing two trainings exactly rely on.
+              echo "MKL_CBWR=COMPATIBLE" >> "$GITHUB_ENV" ;;
           esac
           mkdir -p "$RUNNER_TEMP/blas"
           ln -sf "$blas" "$RUNNER_TEMP/blas/libblas.so.3"
