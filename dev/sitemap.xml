@@ -93,6 +93,10 @@
          <lastmod>2026-12-08</lastmod>
     </url>
     <url>
+         <loc>https://datastax.github.io/jvector/dev/ordinal-mapping/</loc>
+         <lastmod>2026-12-08</lastmod>
+    </url>
+    <url>
          <loc>https://datastax.github.io/jvector/dev/pq/</loc>
          <lastmod>2026-12-08</lastmod>
     </url>
@@ -566,6 +570,14 @@
     </url>
     <url>
          <loc>https://datastax.github.io/jvector/dev/release%20notes/4.1.0-rc.2/883.bugfix/</loc>
+         <lastmod>2026-12-08</lastmod>
+    </url>
+    <url>
+         <loc>https://datastax.github.io/jvector/dev/release%20notes/4.1.0-rc.2/884.bugfix/</loc>
+         <lastmod>2026-12-08</lastmod>
+    </url>
+    <url>
+         <loc>https://datastax.github.io/jvector/dev/release%20notes/4.1.0-rc.2/884.feature/</loc>
          <lastmod>2026-12-08</lastmod>
     </url>
     <url>
