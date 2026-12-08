@@ -19,6 +19,7 @@ package io.github.jbellis.jvector.vector;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import java.util.Arrays;
+import java.util.Objects;
 
 /**
  * A {@link ByteSequence} implementation that represents a slice of another {@link ByteSequence}.
@@ -97,6 +98,9 @@ public class ArraySliceByteSequence implements ByteSequence<byte[]> {
 
     @Override
     public void copyFrom(ByteSequence<?> src, int srcOffset, int destOffset, int copyLength) {
+        // the backing sequences check only their own bounds, so keep both copies within the slices
+        Objects.checkFromIndexSize(srcOffset, copyLength, src.length());
+        Objects.checkFromIndexSize(destOffset, copyLength, length);
         if (src instanceof ArraySliceByteSequence) {
             ArraySliceByteSequence srcSlice = (ArraySliceByteSequence) src;
             data.copyFrom(srcSlice.data, srcSlice.offset + srcOffset, offset + destOffset, copyLength);

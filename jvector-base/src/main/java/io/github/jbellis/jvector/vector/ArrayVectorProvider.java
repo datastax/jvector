@@ -94,7 +94,8 @@ final class ArrayVectorProvider implements VectorTypeSupport
     @Override
     public void writeByteSequence(IndexWriter out, ByteSequence<?> sequence) throws IOException
     {
-        ArrayByteSequence v = (ArrayByteSequence) sequence;
-        out.write(v.get());
+        // a slice shares its parent's array, so write only its own range
+        byte[] data = (byte[]) sequence.get();
+        out.write(data, sequence.offset(), sequence.length());
     }
 }
