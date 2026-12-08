@@ -485,7 +485,10 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
         return layerInfo.get(level).size;
     }
 
-    /** False for a gap: an ordinal below {@link #getIdUpperBound} written with no node. */
+    /**
+     * False for a gap: an ordinal below {@link #getIdUpperBound} written with no node. On an index with gaps each
+     * call opens a view; to check many ordinals, hold a view and use {@link View#contains}.
+     */
     @Override
     public boolean containsNode(int nodeId) {
         if (nodeId < 0 || nodeId >= idUpperBound) return false;

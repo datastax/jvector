@@ -164,7 +164,7 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
             Int2IntHashMap oldToNewMap = new Int2IntHashMap(-1);
             int nextOrdinal = 0;
             for (int i = 0; i < view.getIdUpperBound(); i++) {
-                if (graph.containsNode(i)) {
+                if (view.contains(0, i)) {
                     oldToNewMap.put(i, nextOrdinal++);
                 }
             }

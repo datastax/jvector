@@ -275,7 +275,7 @@ abstract class AbstractGraphIndexFormat implements GraphIndexFormat {
                     writeZeros(out, ctx.l0Layout.paddingAfter(newOrdinal, ctx.ordinalMapper.maxOrdinal()));
                     continue;
                 }
-                if (!ctx.graph.containsNode(originalOrdinal)) {
+                if (!view.contains(0, originalOrdinal)) {
                     throw new IllegalStateException(String.format("Ordinal mapper mapped new ordinal %s to non-existing node %s", newOrdinal, originalOrdinal));
                 }
 

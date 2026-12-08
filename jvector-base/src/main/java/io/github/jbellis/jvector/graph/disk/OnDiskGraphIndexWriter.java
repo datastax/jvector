@@ -111,7 +111,7 @@ public class OnDiskGraphIndexWriter extends RandomAccessOnDiskGraphIndexWriter {
                 continue;
             }
 
-            if (!graph.containsNode(originalOrdinal)) {
+            if (!view.contains(0, originalOrdinal)) {
                 var msg = String.format("Ordinal mapper mapped new ordinal %s to non-existing node %s", newOrdinal, originalOrdinal);
                 throw new IllegalStateException(msg);
             }
