@@ -30,6 +30,7 @@ import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.InlineAffineInt8Vectors;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
+import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
@@ -44,6 +45,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ForkJoinPool;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -82,38 +84,56 @@ public class TestAffineInt8Vectors extends RandomizedTest {
 
     /**
      * A bulk build: every vector encoded at once, a graph built with AINT8 scores, searched with them and reranked
-     * exactly, finds the exact nearest neighbors, for every similarity and with and without hierarchy.
+     * exactly, finds the exact nearest neighbors as well as a graph built and searched with exact scores, for every
+     * similarity and with and without hierarchy. The reference absorbs how hard the random vectors are for a graph.
      */
     @Test
-    @SuppressWarnings("deprecation")
     public void testBulkBuildFindsTheNearestNeighbors() throws Exception {
         int dimension = 48, k = 10;
         var data = vectors(2000, dimension, 2);
-        var queries = vectors(30, dimension, 2);
+        var queries = vectors(100, dimension, 2);
         var ravv = new ListRandomAccessVectorValues(data, dimension);
         for (var vsf : VectorSimilarityFunction.values()) {
             var codes = encodeAll(data, dimension, vsf);
+            var exactScores = BuildScoreProvider.randomAccessScoreProvider(ravv, vsf);
             for (boolean hierarchy : new boolean[]{false, true}) {
-                var scores = BuildScoreProvider.aint8BuildScoreProvider(codes);
-                int hits = 0;
-                try (var builder = new GraphIndexBuilder(scores, dimension, 16, 64, 1.2f, 1.2f, hierarchy, false);
-                     var searcher = new GraphSearcher(builder.build(ravv))) {
-                    for (var q : queries) {
-                        Set<Integer> exact = IntStream.range(0, data.size()).boxed()
-                                .sorted(Comparator.comparingDouble(i -> -vsf.compare(q, data.get(i))))
-                                .limit(k).collect(Collectors.toSet());
-                        var provider = new DefaultSearchScoreProvider(codes.precomputedScoreFunctionFor(q, vsf),
-                                ravv.rerankerFor(q, vsf));
-                        for (var ns : searcher.search(provider, k, 4 * k, Float.NEGATIVE_INFINITY,
-                                Float.NEGATIVE_INFINITY, Bits.ALL).getNodes()) {
-                            if (exact.contains(ns.node)) hits++;
-                        }
-                    }
-                }
-                double recall = hits / (double) (k * queries.size());
-                assertTrue(vsf + (hierarchy ? " hierarchy" : " flat") + " recall@10 " + recall, recall >= 0.9);
+                double recall = recall(BuildScoreProvider.aint8BuildScoreProvider(codes), hierarchy, data, queries, k,
+                        vsf, q -> new DefaultSearchScoreProvider(codes.precomputedScoreFunctionFor(q, vsf),
+                                ravv.rerankerFor(q, vsf)));
+                double reference = recall(exactScores, hierarchy, data, queries, k, vsf,
+                        exactScores::searchProviderFor);
+                assertTrue(vsf + (hierarchy ? " hierarchy" : " flat") + " recall@10 " + recall + " vs " + reference
+                        + " with exact scores", recall >= reference - 0.05);
             }
         }
+    }
+
+    /**
+     * Recall@k of a graph built with {@code scores} and searched with the providers {@code search} gives. The graph is
+     * built on one thread, so graphs built with different scores link the same nodes in the same order.
+     */
+    @SuppressWarnings("deprecation")
+    private static double recall(BuildScoreProvider scores, boolean hierarchy, List<VectorFloat<?>> data,
+                                 List<VectorFloat<?>> queries, int k, VectorSimilarityFunction vsf,
+                                 Function<VectorFloat<?>, SearchScoreProvider> search) throws Exception {
+        int dimension = data.get(0).length();
+        int hits = 0;
+        try (var builder = new GraphIndexBuilder(scores, dimension, 16, 64, 1.2f, 1.2f, hierarchy, false)) {
+            for (int i = 0; i < data.size(); i++) builder.addGraphNode(i, scores.searchProviderFor(i));
+            builder.cleanup();
+            try (var searcher = new GraphSearcher(builder.getGraph())) {
+                for (var q : queries) {
+                    Set<Integer> exact = IntStream.range(0, data.size()).boxed()
+                            .sorted(Comparator.comparingDouble(i -> -vsf.compare(q, data.get(i))))
+                            .limit(k).collect(Collectors.toSet());
+                    for (var ns : searcher.search(search.apply(q), k, 4 * k, Float.NEGATIVE_INFINITY,
+                            Float.NEGATIVE_INFINITY, Bits.ALL).getNodes()) {
+                        if (exact.contains(ns.node)) hits++;
+                    }
+                }
+            }
+        }
+        return hits / (double) (k * queries.size());
     }
 
     /** Approximate scores are close to exact ones, for every similarity, with or without a shared offset. */
