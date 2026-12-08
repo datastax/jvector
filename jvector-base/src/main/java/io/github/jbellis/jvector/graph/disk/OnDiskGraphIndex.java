@@ -28,10 +28,12 @@ import io.github.jbellis.jvector.graph.disk.feature.FeatureSource;
 import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.disk.feature.FusedFeature;
+import io.github.jbellis.jvector.graph.disk.feature.IndexSimilarity;
 import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.disk.feature.PageAlignment;
+import io.github.jbellis.jvector.graph.disk.feature.SeparatedByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedFeature;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.Accountable;
@@ -101,6 +103,9 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
     private final List<Int2ObjectHashMap<int[]>> inMemoryNeighbors;
     // When using fused features, store the features fully in memory for layers > 0
     private final Int2ObjectHashMap<FusedFeature.InlineSource> inMemoryFeatures;
+    // The index's similarity: recorded in a version 7 file, or given when an older one is opened.
+    private VectorSimilarityFunction similarity;
+    private ByteVectorSimilarityFunction byteSimilarity;
 
     private OnDiskGraphIndex(ReaderSupplier readerSupplier, Header header, long neighborsOffset, RandomAccessReader reader) throws IOException
     {
@@ -115,6 +120,21 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
             this.entryNode = new NodeAtLevel(header.common.layerInfo.size() - 1, header.common.entryNode);
         }
         this.idUpperBound = header.common.idUpperBound;
+        // The similarity is recorded among the header's features but is a property of the index, not one of its
+        // features; the header was just read for this index, so it is taken out here.
+        var recorded = (IndexSimilarity) header.features.remove(FeatureId.SIMILARITY);
+        if (recorded != null) {
+            this.similarity = recorded.similarityFunction();
+            this.byteSimilarity = recorded.byteSimilarityFunction();
+            // The index's similarity governs everything in it; a model that records its own must agree.
+            var fusedASH = (FusedASH) header.features.get(FeatureId.FUSED_ASH);
+            if (fusedASH != null && fusedASH.getASH().similarityFunction() != similarity) {
+                throw new IOException("The index records similarity " + recorded + ", but its fused ASH model was"
+                        + " trained for " + fusedASH.getASH().similarityFunction());
+            }
+        } else if (format.supportsFeature(FeatureId.SIMILARITY)) {
+            throw new IOException("A version " + version + " index records its similarity, and this one does not");
+        }
         this.features = Collections.unmodifiableMap(header.features);
         this.featureList = header.features.values().toArray(new Feature[0]);
         this.neighborsOffset = neighborsOffset;
@@ -122,8 +142,8 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
         inlineOffsets = new EnumMap<>(FeatureId.class);
         for (var entry : features.entrySet()) {
             var feature = entry.getValue();
-            // Page alignment places records but adds no bytes to them.
-            if (!(feature instanceof SeparatedFeature) && entry.getKey() != FeatureId.PAGE_ALIGNMENT) {
+            // Header-only features, such as page alignment, add no bytes to records.
+            if (!(feature instanceof SeparatedFeature) && !entry.getKey().isHeaderOnly()) {
                 inlineOffsets.put(entry.getKey(), inlineBlockSize);
                 inlineBlockSize += feature.featureSize();
             }
@@ -366,6 +386,30 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
     }
 
     /**
+     * As {@link #load(ReaderSupplier, long)}, for an index over float vectors searched with {@code similarity}. An
+     * index written before version 7, which does not record its similarity, takes this one as its own; a version 7
+     * index records its own, which must be this one.
+     *
+     * @throws IllegalArgumentException when the index records another similarity
+     */
+    public static OnDiskGraphIndex load(ReaderSupplier readerSupplier, long offset, VectorSimilarityFunction similarity) {
+        Objects.requireNonNull(similarity, "similarity");
+        var index = load(readerSupplier, offset);
+        if (index.similarity == null && index.byteSimilarity == null) {
+            index.similarity = similarity;
+        } else if (index.similarity != similarity) {
+            throw new IllegalArgumentException("The index records similarity "
+                    + (index.similarity != null ? index.similarity : index.byteSimilarity) + ", not " + similarity);
+        }
+        return index;
+    }
+
+    /** As {@link #load(ReaderSupplier, long, VectorSimilarityFunction)}, for an index at offset 0. */
+    public static OnDiskGraphIndex load(ReaderSupplier readerSupplier, VectorSimilarityFunction similarity) {
+        return load(readerSupplier, 0, similarity);
+    }
+
+    /**
      * Load an index from the given reader supplier where we will use the footer of the file to find the header.
      * In this implementation we will assume that the {@link ReaderSupplier} must vend slices of IndexOutput that contain the graph index and nothing else.
      * @param readerSupplier the reader supplier to use to read the graph index.
@@ -418,6 +462,16 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
     @Override
     public int getDimension() {
         return dimension;
+    }
+
+    @Override
+    public VectorSimilarityFunction similarityFunction() {
+        return similarity;
+    }
+
+    @Override
+    public ByteVectorSimilarityFunction byteSimilarityFunction() {
+        return byteSimilarity;
     }
 
     @Override
@@ -725,10 +779,10 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
 
         /**
          * Returns the signed int8 vector stored for {@code node} via the
-         * {@link FeatureId#INLINE_BYTE_VECTORS} feature.
+         * {@link FeatureId#INLINE_BYTE_VECTORS} or {@link FeatureId#SEPARATED_BYTE_VECTORS} feature.
          *
          * @throws UnsupportedOperationException if the graph was not written with
-         *         {@link InlineByteVectors}
+         *         {@link InlineByteVectors} or {@link SeparatedByteVectors}
          */
         public ByteSequence<?> getByteVector(int node) {
             ByteSequence<?> vec = vectorTypeSupport.createByteSequence(dimension);
@@ -742,14 +796,18 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
          * to avoid allocating a new vector per read.
          *
          * @throws UnsupportedOperationException if the graph was not written with
-         *         {@link InlineByteVectors}
+         *         {@link InlineByteVectors} or {@link SeparatedByteVectors}
          */
         public void getByteVectorInto(int node, ByteSequence<?> destination) {
-            if (!features.containsKey(FeatureId.INLINE_BYTE_VECTORS)) {
-                throw new UnsupportedOperationException("No inline byte vectors in this graph");
+            var feature = features.get(FeatureId.INLINE_BYTE_VECTORS);
+            if (feature == null) {
+                feature = features.get(FeatureId.SEPARATED_BYTE_VECTORS);
+            }
+            if (feature == null) {
+                throw new UnsupportedOperationException("No byte vectors in this graph");
             }
             try {
-                long diskOffset = offsetFor(node, FeatureId.INLINE_BYTE_VECTORS);
+                long diskOffset = offsetFor(node, feature.id());
                 reader.seek(diskOffset);
                 vectorTypeSupport.readByteSequence(reader, destination);
             } catch (IOException e) {
@@ -771,6 +829,9 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
             if (!features.containsKey(FeatureId.INLINE_BYTE_VECTORS)) {
                 throw new UnsupportedOperationException("No inline byte vectors in this graph");
             }
+            if (byteSimilarity != null && bvsf != byteSimilarity) {
+                throw new IllegalArgumentException("The index's similarity is " + byteSimilarity + "; requested " + bvsf);
+            }
             var query = bvsf.similarityInput(queryBytes);
             return new ScoreFunction.ExactScoreFunction() {
                 private final ByteSequence<?> scratch = vectorTypeSupport.createByteSequence(dimension);
@@ -781,6 +842,19 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
                     return bvsf.compare(query, scratch);
                 }
             };
+        }
+
+        /**
+         * Exact scores of {@code queryBytes} by the index's int8 similarity; see
+         * {@link #byteVectorRerankerFor(ByteSequence, ByteVectorSimilarityFunction)}.
+         *
+         * @throws IllegalStateException when the index does not record an int8 similarity
+         */
+        public ScoreFunction.ExactScoreFunction byteVectorRerankerFor(ByteSequence<?> queryBytes) {
+            if (byteSimilarity == null) {
+                throw new IllegalStateException("The index does not record an int8 similarity");
+            }
+            return byteVectorRerankerFor(queryBytes, byteSimilarity);
         }
 
         public NodesIterator getNeighborsIterator(int level, int node) {
@@ -925,12 +999,15 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
         }
 
         @Override
+        public VectorSimilarityFunction similarityFunction() {
+            return similarity;
+        }
+
+        @Override
         public ScoreFunction.ExactScoreFunction rerankerFor(VectorFloat<?> queryVector, VectorSimilarityFunction vsf) {
-            // An ASH index scores only by its model's similarity, so its reranker must use the same one.
-            var ashFeature = (FusedASH) features.get(FeatureId.FUSED_ASH);
-            if (ashFeature != null && vsf != ashFeature.getASH().similarityFunction()) {
-                throw new IllegalArgumentException("The index's ASH model was trained for "
-                        + ashFeature.getASH().similarityFunction() + "; requested reranking by " + vsf);
+            // The index's similarity governs every score of it; an index that does not know it is scored by vsf.
+            if (similarity != null && vsf != similarity) {
+                throw new IllegalArgumentException("The index's similarity is " + similarity + "; requested " + vsf);
             }
             if (features.containsKey(FeatureId.INLINE_VECTORS)) {
                 // Exact scores of the inline vectors, reporting the dot-product bound adaptive stopping needs: the
@@ -953,6 +1030,9 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
                 };
             } else if (features.containsKey(FeatureId.NVQ_VECTORS)) {
                 return ((NVQ) features.get(FeatureId.NVQ_VECTORS)).rerankerFor(queryVector, vsf, this);
+            } else if (features.containsKey(FeatureId.INLINE_BYTE_VECTORS)) {
+                // A float query cannot score int8 vectors; they are reranked by an int8 query.
+                throw new UnsupportedOperationException("This graph stores int8 vectors; rerank with byteVectorRerankerFor");
             } else {
                 throw new UnsupportedOperationException("No reranker available for this graph");
             }

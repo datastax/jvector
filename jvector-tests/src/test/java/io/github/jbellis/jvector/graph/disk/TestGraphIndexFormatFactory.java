@@ -89,10 +89,10 @@ public class TestGraphIndexFormatFactory extends RandomizedTest {
         assertFalse(v2.usesFooter());
         assertEquals(EnumSet.of(FeatureId.INLINE_VECTORS), v2.getSupportedFeatures());
 
-        // Versions 3-5 predate fused features, page alignment and inline int8 vectors; multi-layer arrives at v4,
-        // footer-based metadata arrives at v5.
+        // Versions 3-5 predate fused features, page alignment, int8 vectors and the recorded similarity; multi-layer
+        // arrives at v4, footer-based metadata arrives at v5.
         var nonFused = EnumSet.complementOf(EnumSet.of(FeatureId.FUSED_PQ, FeatureId.FUSED_ASH, FeatureId.PAGE_ALIGNMENT,
-                FeatureId.INLINE_BYTE_VECTORS));
+                FeatureId.INLINE_BYTE_VECTORS, FeatureId.SEPARATED_BYTE_VECTORS, FeatureId.SIMILARITY));
         for (int version : new int[]{3, 4, 5}) {
             var format = GraphIndexFormatFactory.forVersion(version);
             assertEquals("version " + version + " supported features", nonFused, format.getSupportedFeatures());
@@ -108,8 +108,11 @@ public class TestGraphIndexFormatFactory extends RandomizedTest {
         assertFalse(v6.supportsFeature(FeatureId.FUSED_ASH));
         assertFalse(v6.supportsFeature(FeatureId.PAGE_ALIGNMENT));
         assertFalse(v6.supportsFeature(FeatureId.INLINE_BYTE_VECTORS));
+        assertFalse(v6.supportsFeature(FeatureId.SEPARATED_BYTE_VECTORS));
+        assertFalse(v6.supportsFeature(FeatureId.SIMILARITY));
         assertEquals(EnumSet.complementOf(EnumSet.of(FeatureId.FUSED_ASH, FeatureId.PAGE_ALIGNMENT,
-                FeatureId.INLINE_BYTE_VECTORS)), v6.getSupportedFeatures());
+                FeatureId.INLINE_BYTE_VECTORS, FeatureId.SEPARATED_BYTE_VECTORS, FeatureId.SIMILARITY)),
+                v6.getSupportedFeatures());
 
         var v7 = GraphIndexFormatFactory.forVersion(7);
         assertTrue(v7.supportsMultiLayer());
@@ -118,6 +121,8 @@ public class TestGraphIndexFormatFactory extends RandomizedTest {
         assertTrue(v7.supportsFeature(FeatureId.FUSED_ASH));
         assertTrue(v7.supportsFeature(FeatureId.PAGE_ALIGNMENT));
         assertTrue(v7.supportsFeature(FeatureId.INLINE_BYTE_VECTORS));
+        assertTrue(v7.supportsFeature(FeatureId.SEPARATED_BYTE_VECTORS));
+        assertTrue(v7.supportsFeature(FeatureId.SIMILARITY));
         assertEquals(EnumSet.allOf(FeatureId.class), v7.getSupportedFeatures());
     }
 

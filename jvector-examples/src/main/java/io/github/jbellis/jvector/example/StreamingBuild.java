@@ -22,47 +22,40 @@ import io.github.jbellis.jvector.graph.GraphIndexBuilder;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.OnHeapGraphIndex;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
-import io.github.jbellis.jvector.graph.RemappedRandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.StreamingASHIndex;
+import io.github.jbellis.jvector.graph.StreamingExactIndex;
+import io.github.jbellis.jvector.graph.StreamingPQIndex;
 import io.github.jbellis.jvector.graph.VectorMean;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
-import io.github.jbellis.jvector.quantization.MutablePQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.quantization.VectorCompressor;
-import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Supplier;
-import java.util.stream.IntStream;
 
 /**
  * Builds an in-memory index the way a streaming index is built: base vectors are added in arrival order, from
  * one thread per construction worker, to an index that keeps no copy of the vectors. How the index starts and
  * what each insert does depend on the construction compression:
  * <ul>
- *   <li>ASH: a {@link StreamingASHIndex}, which encodes each vector as it arrives. With {@code coldStartSize} zero
- *   it starts with the construction compressor's model, standing in for a model inherited from an earlier index (a
- *   training window can stand in for that index's data). Otherwise it starts cold: it builds with exact scores until
- *   its first model is ready, trained on its sample with {@code trainWhileStreaming}, else a random projection
- *   fixed after {@code coldStartSize} vectors.</li>
- *   <li>PQ: starts with the construction compressor's model; each arriving vector is encoded into mutable PQ codes
- *   and then added to the graph, as an index under construction in a database does.</li>
- *   <li>None: each arriving vector is added to the graph with exact scores.</li>
+ *   <li>ASH or PQ: a {@link StreamingASHIndex} or {@link StreamingPQIndex}, which encodes each vector as it arrives.
+ *   With {@code coldStartSize} zero it starts with the construction compressor's model, standing in for a model
+ *   inherited from an earlier index (a training window can stand in for that index's data). Otherwise it starts
+ *   cold: it builds with exact scores until {@code coldStartSize} vectors have arrived, then trains its model on a
+ *   sample of them in the background and switches to it; an index that never got that far trains its model at the
+ *   flush. The model is fixed for the life of the index.</li>
+ *   <li>None: a {@link StreamingExactIndex}, which adds each arriving vector to the graph with exact scores.</li>
  * </ul>
  * Searches then use the index's own codes, reranked from the dataset's vectors. An {@code onDisk} streaming build
  * uses {@link #stream} and then writes and reloads the index, as a flush does.
@@ -119,13 +112,8 @@ final class StreamingBuild implements IndexBuildStrategy {
             return null;
         }
 
-        /** True while the index trains a model while vectors arrive; see {@code trainWhileStreaming}. */
+        /** True while a cold index trains its model in the background. */
         default boolean isTraining() {
-            return false;
-        }
-
-        /** True while the index moves its codes to a newer model. */
-        default boolean isChangingModel() {
             return false;
         }
     }
@@ -143,7 +131,7 @@ final class StreamingBuild implements IndexBuildStrategy {
         var vectors = ds.getBaseRavv();
         int n = vectors.size();
         int dimension = ds.getDimension();
-        boolean train = Boolean.TRUE.equals(build.trainWhileStreaming);
+        boolean cold = build.coldStartSize != null && build.coldStartSize > 0;
         Index index = start(build, ds, params, model, keepMean);
 
         // Inserts come from their own threads, one per construction worker, as a database's writes do, so the
@@ -152,20 +140,17 @@ final class StreamingBuild implements IndexBuildStrategy {
         var next = new AtomicInteger();
         var failure = new AtomicReference<Throwable>();
         long start = System.nanoTime();
-        // Samples when training starts and ends and when the model change completes, in vectors and seconds.
+        // Samples when a cold index's training starts and ends, in vectors and seconds.
         var timeline = new StringBuilder();
-        var monitor = !train ? null : new Thread(() -> {
-            boolean wasTraining = false, wasChanging = false;
+        var monitor = !cold ? null : new Thread(() -> {
+            boolean wasTraining = false;
             while (!Thread.currentThread().isInterrupted()) {
-                boolean training = index.isTraining(), changing = index.isChangingModel();
+                boolean training = index.isTraining();
                 String at = String.format(Locale.ROOT, "%d vectors, %.2f s",
                         Math.min(next.get(), n), (System.nanoTime() - start) / 1e9);
                 if (training && !wasTraining) timeline.append("; training started at ").append(at);
                 if (!training && wasTraining) timeline.append("; training finished at ").append(at);
-                if (changing && !wasChanging) timeline.append("; model change started at ").append(at);
-                if (!changing && wasChanging) timeline.append("; model change finished at ").append(at);
                 wasTraining = training;
-                wasChanging = changing;
                 try {
                     Thread.sleep(50);
                 } catch (InterruptedException e) {
@@ -198,7 +183,8 @@ final class StreamingBuild implements IndexBuildStrategy {
         }
         if (failure.get() != null) throw new RuntimeException("Streaming insertion failed", failure.get());
         double insertS = (System.nanoTime() - start) / 1e9;
-        // The flush: an ASH index ends every vector on a trained model, as a written index needs.
+        // The flush: an ASH or PQ index that never reached its training count trains here, as a written index keeps
+        // its codes.
         long flushStart = System.nanoTime();
         index.prepareForFlush();
         double flushS = (System.nanoTime() - flushStart) / 1e9;
@@ -234,43 +220,49 @@ final class StreamingBuild implements IndexBuildStrategy {
                                Supplier<VectorCompressor<?>> model, boolean keepMean) {
         var vectors = ds.getBaseRavv();
         int dimension = ds.getDimension();
+        var similarity = ds.getSimilarityFunction();
         int coldStartSize = build.coldStartSize == null ? 0 : build.coldStartSize;
+        Function<BuildScoreProvider, GraphIndexBuilder> builders =
+                scores -> GraphBuilderFactory.forCompressed(scores, dimension, build);
         if (params instanceof CompressorParameters.ASHParameters) {
             var ash = (CompressorParameters.ASHParameters) params;
-            Function<BuildScoreProvider, GraphIndexBuilder> builders =
-                    scores -> GraphBuilderFactory.forCompressed(scores, dimension, build);
             var options = new StreamingASHIndex.Options();
-            options.reservoirSize = 20 * dimension;
-            if (coldStartSize > 0) options.coldStartSize = coldStartSize;
-            options.train = Boolean.TRUE.equals(build.trainWhileStreaming);
+            if (coldStartSize > 0) options.trainingCount = coldStartSize;
+            // The written index keeps the codes, so an index that never reached its training count trains at the flush.
+            options.finishModelAtFlush = true;
             StreamingASHIndex index = coldStartSize > 0
-                    ? StreamingASHIndex.coldStart(vectors, ds.getSimilarityFunction(), ash.encodedBits(),
+                    ? StreamingASHIndex.coldStart(vectors, similarity, ash.encodedBits(),
                             ash.bitsPerDimension(), builders, options)
                     : StreamingASHIndex.withModel(vectors, (AsymmetricHashing) model.get(), builders, options);
             return new ASHIndex(index, coldStartSize);
         }
-        if (build.refineAfter != null && build.refineAfter > 0 && !(params instanceof CompressorParameters.PQParameters)) {
-            throw new IllegalArgumentException("Only PQ streaming builds refine their model");
+        if (params instanceof CompressorParameters.PQParameters) {
+            var pq = (CompressorParameters.PQParameters) params;
+            var options = new StreamingPQIndex.Options();
+            options.globallyCenter = pq.isCentered();
+            options.anisotropicThreshold = pq.anisotropicThreshold();
+            if (coldStartSize > 0) options.trainingCount = coldStartSize;
+            options.finishModelAtFlush = true;
+            StreamingPQIndex index = coldStartSize > 0
+                    ? StreamingPQIndex.coldStart(vectors, similarity, pq.m(), pq.k(), builders, options)
+                    : StreamingPQIndex.withModel(vectors,
+                            new StreamingPQIndex.Model((ProductQuantization) model.get(), similarity), builders, options);
+            return new PQIndex(index, coldStartSize);
         }
-        if (coldStartSize > 0 || Boolean.TRUE.equals(build.trainWhileStreaming)) {
-            throw new IllegalArgumentException("Only ASH streaming builds start cold or train while streaming");
-        }
-        if (params == CompressorParameters.NONE) {
-            return new ArrivalIndex(vectors, null,
-                    GraphBuilderFactory.forFullPrecision(vectors, ds.getSimilarityFunction(), build), keepMean, build,
-                    ds.getSimilarityFunction());
-        }
-        var compressor = model.get();
-        if (!(compressor instanceof ProductQuantization)) {
+        if (params != CompressorParameters.NONE) {
             throw new IllegalArgumentException("Streaming builds support ASH, PQ or no construction compression");
         }
-        var codes = new MutablePQVectors((ProductQuantization) compressor);
-        var scores = GraphBuilderFactory.compressedScores(codes, ds.getSimilarityFunction(), null);
-        return new ArrivalIndex(vectors, codes, GraphBuilderFactory.forCompressed(scores, dimension, build), keepMean,
-                build, ds.getSimilarityFunction());
+        if (coldStartSize > 0) throw new IllegalArgumentException("Only ASH and PQ streaming builds start cold");
+        return new ExactIndex(StreamingExactIndex.forFloats(vectors, similarity, builders), vectors, keepMean);
     }
 
-    /** A {@link StreamingASHIndex}, which starts warm or cold and may train while vectors arrive. */
+    /** How a trained index started, for the console. */
+    private static String start(int coldStartSize, Object model) {
+        return (coldStartSize > 0 ? "a cold-start (after " + coldStartSize + " vectors)" : "an inherited")
+                + " model " + model;
+    }
+
+    /** A {@link StreamingASHIndex}, which starts warm or cold. */
     private static final class ASHIndex implements Index {
         private final StreamingASHIndex index;
         private final int coldStartSize;
@@ -289,128 +281,65 @@ final class StreamingBuild implements IndexBuildStrategy {
         @Override public VectorFloat<?> mean() { return index.mean(); }
         @Override public long ramBytesUsed() { return index.ramBytesUsed(); }
         @Override public boolean isTraining() { return index.isTraining(); }
-        @Override public boolean isChangingModel() { return index.isChangingModel(); }
-
-        @Override
-        public String start() {
-            return (coldStartSize > 0 ? "a cold-start (after " + coldStartSize + " vectors)" : "an inherited")
-                    + " model " + index.model();
-        }
+        @Override public String start() { return StreamingBuild.start(coldStartSize, index.model()); }
 
         @Override
         public String flushReport() {
-            return String.format(Locale.ROOT, "model %s trained at %d vectors; "
-                            + "%d zero codes for missing vectors; the first model held inserts for %.3f s",
-                    index.model(), index.vectorsAtLastTraining(), index.codes().reencodedMissing(),
-                    index.firstModelPauseNanos() / 1e9);
+            return String.format(Locale.ROOT, "model %s; publishing its codes held inserts for %.3f s",
+                    index.model(), index.publishPauseNanos() / 1e9);
         }
     }
 
-    /**
-     * An index whose model, if any, is chosen before the first vector arrives: each vector is encoded into the
-     * mutable codes on arrival, then added to the graph, which scores with those codes, or exactly without them.
-     * With {@code refineAfter}, the insert of that ordinal first refines the PQ model on the vectors before it, as a
-     * database compacting into an index fine-tunes an inherited codebook: inserts wait while the codes so far are
-     * re-encoded and the graph's edges rescored with the new model.
-     */
-    private static final class ArrivalIndex implements Index {
-        private final RandomAccessVectorValues source;
+    /** A {@link StreamingPQIndex}, which starts warm or cold. */
+    private static final class PQIndex implements Index {
+        private final StreamingPQIndex index;
+        private final int coldStartSize;
+
+        PQIndex(StreamingPQIndex index, int coldStartSize) {
+            this.index = index;
+            this.coldStartSize = coldStartSize;
+        }
+
+        @Override public void add(int ordinal) { index.add(ordinal); }
+        @Override public void prepareForFlush() { index.prepareForFlush(); }
+        @Override public GraphIndexBuilder builder() { return index.builder(); }
+        @Override public OnHeapGraphIndex graph() { return index.graph(); }
+        @Override public CompressedVectors codes() { return index.codes(); }
+        @Override public VectorFloat<?> mean() { return index.mean(); }
+        @Override public long ramBytesUsed() { return index.ramBytesUsed(); }
+        @Override public boolean isTraining() { return index.isTraining(); }
+        @Override public String start() { return StreamingBuild.start(coldStartSize, index.model()); }
+
+        @Override
+        public String flushReport() {
+            return String.format(Locale.ROOT, "model %s; publishing its codes held inserts for %.3f s",
+                    index.model(), index.publishPauseNanos() / 1e9);
+        }
+    }
+
+    /** A {@link StreamingExactIndex}, keeping the running mean of the vectors when NVQ needs it to write them. */
+    private static final class ExactIndex implements Index {
+        private final StreamingExactIndex<VectorFloat<?>> index;
         private final Supplier<RandomAccessVectorValues> vectors;
         private final VectorMean.Running mean;
-        private final BuildConfig build;
-        private final VectorSimilarityFunction similarity;
-        private final int refineAfter;
-        /** Held by inserts until the refinement, and exclusively by it; null without one. */
-        private final ReentrantReadWriteLock refineLock;
-        private volatile MutablePQVectors codes;
-        private volatile GraphIndexBuilder builder;
-        private volatile long refinePauseNanos = -1;
-        /** Set once the refinement has published its model, after which inserts no longer take the lock. */
-        private volatile boolean refined;
 
-        ArrivalIndex(RandomAccessVectorValues vectors, MutablePQVectors codes, GraphIndexBuilder builder,
-                     boolean keepMean, BuildConfig build, VectorSimilarityFunction similarity) {
-            this.source = vectors;
+        ExactIndex(StreamingExactIndex<VectorFloat<?>> index, RandomAccessVectorValues vectors, boolean keepMean) {
+            this.index = index;
             this.vectors = vectors.threadLocalSupplier();
-            this.codes = codes;
-            this.builder = builder;
             this.mean = keepMean ? new VectorMean.Running(vectors.dimension()) : null;
-            this.build = build;
-            this.similarity = similarity;
-            this.refineAfter = codes == null || build.refineAfter == null ? 0 : build.refineAfter;
-            this.refineLock = refineAfter > 0 ? new ReentrantReadWriteLock() : null;
         }
 
         @Override
         public void add(int ordinal) {
-            if (refineLock == null || refined) {
-                insert(ordinal);
-                return;
-            }
-            if (ordinal == refineAfter) refine();
-            refineLock.readLock().lock();
-            try {
-                insert(ordinal);
-            } finally {
-                refineLock.readLock().unlock();
-            }
+            if (mean != null) mean.accept(vectors.get().getVector(ordinal));
+            index.add(ordinal);
         }
 
-        private void insert(int ordinal) {
-            VectorFloat<?> v = vectors.get().getVector(ordinal);
-            if (mean != null) mean.accept(v);
-            if (codes != null) codes.encodeAndSet(ordinal, v);
-            builder.addGraphNode(ordinal, v);
-        }
-
-        /** Refines the model on the first {@code refineAfter} vectors, re-encodes the codes and rescores the graph. */
-        private void refine() {
-            var sample = new RemappedRandomAccessVectorValues(source, IntStream.range(0, refineAfter).toArray());
-            var pool = GraphBuilderFactory.constructionPool(build);
-            // As PQ training does: all on the construction pool with construction.workers, else the library defaults.
-            var parallel = GraphBuilderFactory.hasCustomWorkers(build) ? pool : ForkJoinPool.commonPool();
-            // Timed from the request, so the pause includes waiting for inserts in progress to finish.
-            long start = System.nanoTime();
-            refineLock.writeLock().lock();
-            try {
-                var pq = (ProductQuantization) codes.getCompressor();
-                var model = pq.refine(sample, 1, pq.getAnisotropicThreshold(), pool, parallel);
-                // Every ordinal taken so far gets a code from the new model, including any whose insert waits here.
-                var next = new MutablePQVectors(model);
-                int count = codes.count();
-                pool.submit(() -> IntStream.range(0, count).parallel()
-                        .forEach(i -> next.encodeAndSet(i, vectors.get().getVector(i)))).join();
-                codes = next;
-                var old = builder;
-                builder = GraphIndexBuilder.rescore(old, GraphBuilderFactory.compressedScores(next, similarity, null));
-                old.close();
-                refined = true;
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            } finally {
-                refinePauseNanos = System.nanoTime() - start;
-                refineLock.writeLock().unlock();
-            }
-        }
-
-        @Override public GraphIndexBuilder builder() { return builder; }
-        @Override public OnHeapGraphIndex graph() { return (OnHeapGraphIndex) builder.getGraph(); }
-        @Override public CompressedVectors codes() { return codes; }
+        @Override public GraphIndexBuilder builder() { return index.builder(); }
+        @Override public OnHeapGraphIndex graph() { return index.graph(); }
+        @Override public CompressedVectors codes() { return null; }
         @Override public VectorFloat<?> mean() { return mean == null ? null : mean.mean(); }
-
-        @Override
-        public long ramBytesUsed() {
-            return graph().ramBytesUsed() + (codes == null ? 0 : codes.ramBytesUsed());
-        }
-
-        @Override
-        public String start() {
-            if (codes == null) return "exact scores";
-            String refinement = refineAfter == 0 ? ""
-                    : refinePauseNanos < 0 ? " (not refined: fewer than " + refineAfter + " vectors)"
-                    : String.format(Locale.ROOT, " (refined after %d vectors; inserts waited %.2f s)",
-                            refineAfter, refinePauseNanos / 1e9);
-            return "an inherited model " + codes.getCompressor() + refinement;
-        }
+        @Override public long ramBytesUsed() { return index.ramBytesUsed(); }
+        @Override public String start() { return "exact scores"; }
     }
 }

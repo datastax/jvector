@@ -910,4 +910,155 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
         float bMag = Float.intBitsToFloat((int)(packed >>> 32));
         return new float[]{sum, bMag};
     }
+
+    // In place: the same kernels and structure as the heap methods above, with the stored vector passed by address.
+    // Single pairs call the native single-pair kernels (today's for little-endian vectors, their _be forms for
+    // big-endian ones). Bulk scoring goes pair by pair for short vectors on AVX-512, otherwise two stored targets per
+    // downcall (_x2 or _x2_be), with an odd last target scored singly. Targets of 0 or less are skipped, so a pair is
+    // the next two stored ones. As above, keep each segment (MemorySegment.ofArray, MemorySegment.ofAddress) inside
+    // the call expression.
+
+    @Override
+    public float squareDistance(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+        return bOrder == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.euclidean_f32_be(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,
+                                                 MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.euclidean_f32(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,
+                                              MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public float cosine(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+        return bOrder == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.cosine_f32_be(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,
+                                              MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.cosine_f32(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,
+                                           MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public float squareDistance(long a, long b, ByteOrder order, int length) {
+        // Two stored vectors: little-endian ones go to the plain kernel at their addresses.
+        return order == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.euclidean_f32_be_be(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.euclidean_f32(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public float cosine(long a, long b, ByteOrder order, int length) {
+        // Two stored vectors: little-endian ones go to the plain kernel at their addresses.
+        return order == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.cosine_f32_be_be(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.cosine_f32(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public float dotProduct(long a, long b, ByteOrder order, int length) {
+        // Two stored vectors: little-endian ones go to the plain kernel at their addresses.
+        return order == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.dot_product_f32_be_be(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.dot_product_f32(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public float dotProduct(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+        return bOrder == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.dot_product_f32_be(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,
+                                                   MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.dot_product_f32(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,
+                                                MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public void dotProduct(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+        float[] qa = array(q);
+        if (singlePair(qa.length)) {
+            for (int i = 0; i < count; i++) {
+                if (targets[i] > 0) results[i] = dotProduct(q, targets[i], targetOrder);
+            }
+            return;
+        }
+        boolean bigEndian = targetOrder == ByteOrder.BIG_ENDIAN;
+        int first = -1;
+        for (int i = 0; i < count; i++) {
+            if (targets[i] <= 0) continue;
+            if (first < 0) {
+                first = i;
+                continue;
+            }
+            unpack(bigEndian
+                    ? NativeSimdOps.dot_product_f32_x2_be(MemorySegment.ofArray(qa), MemorySegment.ofAddress(targets[first]),
+                            MemorySegment.ofAddress(targets[i]), qa.length)
+                    : NativeSimdOps.dot_product_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofAddress(targets[first]),
+                            MemorySegment.ofAddress(targets[i]), qa.length), results, first, i);
+            first = -1;
+        }
+        if (first >= 0) {
+            results[first] = dotProduct(q, targets[first], targetOrder);
+        }
+    }
+
+    @Override
+    public void cosine(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+        float[] qa = array(q);
+        if (singlePair(qa.length)) {
+            for (int i = 0; i < count; i++) {
+                if (targets[i] > 0) results[i] = cosine(q, targets[i], targetOrder);
+            }
+            return;
+        }
+        boolean bigEndian = targetOrder == ByteOrder.BIG_ENDIAN;
+        int first = -1;
+        for (int i = 0; i < count; i++) {
+            if (targets[i] <= 0) continue;
+            if (first < 0) {
+                first = i;
+                continue;
+            }
+            unpack(bigEndian
+                    ? NativeSimdOps.cosine_f32_x2_be(MemorySegment.ofArray(qa), MemorySegment.ofAddress(targets[first]),
+                            MemorySegment.ofAddress(targets[i]), qa.length)
+                    : NativeSimdOps.cosine_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofAddress(targets[first]),
+                            MemorySegment.ofAddress(targets[i]), qa.length), results, first, i);
+            first = -1;
+        }
+        if (first >= 0) {
+            results[first] = cosine(q, targets[first], targetOrder);
+        }
+    }
+
+    @Override
+    public void squareDistance(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+        float[] qa = array(q);
+        if (singlePair(qa.length)) {
+            for (int i = 0; i < count; i++) {
+                if (targets[i] > 0) results[i] = squareDistance(q, targets[i], targetOrder);
+            }
+            return;
+        }
+        boolean bigEndian = targetOrder == ByteOrder.BIG_ENDIAN;
+        int first = -1;
+        for (int i = 0; i < count; i++) {
+            if (targets[i] <= 0) continue;
+            if (first < 0) {
+                first = i;
+                continue;
+            }
+            unpack(bigEndian
+                    ? NativeSimdOps.euclidean_f32_x2_be(MemorySegment.ofArray(qa), MemorySegment.ofAddress(targets[first]),
+                            MemorySegment.ofAddress(targets[i]), qa.length)
+                    : NativeSimdOps.euclidean_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofAddress(targets[first]),
+                            MemorySegment.ofAddress(targets[i]), qa.length), results, first, i);
+            first = -1;
+        }
+        if (first >= 0) {
+            results[first] = squareDistance(q, targets[first], targetOrder);
+        }
+    }
+
+    /** As {@link #unpack(long, float[], int)}, for two targets that need not be adjacent. */
+    private static void unpack(long packed, float[] results, int first, int second) {
+        results[first] = Float.intBitsToFloat((int) packed);
+        results[second] = Float.intBitsToFloat((int) (packed >>> 32));
+    }
 }

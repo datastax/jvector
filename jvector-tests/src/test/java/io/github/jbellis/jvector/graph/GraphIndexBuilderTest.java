@@ -695,7 +695,7 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         providers.put("PQ", BuildScoreProvider.pqBuildScoreProvider(vsf, pq.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
         providers.put("ASH", BuildScoreProvider.ashBuildScoreProvider(ash.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
         var bq = io.github.jbellis.jvector.quantization.BinaryQuantization.compute(ravv);
-        providers.put("BQ", BuildScoreProvider.bqBuildScoreProvider(
+        providers.put("BQ", BuildScoreProvider.bqBuildScoreProvider(vsf,
                 (io.github.jbellis.jvector.quantization.BQVectors) bq.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
         int[] reversed = java.util.stream.IntStream.range(0, ravv.size()).map(i -> ravv.size() - 1 - i).toArray();
         providers.put("full precision, ordinal map", BuildScoreProvider.randomAccessScoreProvider(ravv, reversed, vsf));

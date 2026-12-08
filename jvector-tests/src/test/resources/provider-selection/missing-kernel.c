@@ -28,9 +28,18 @@ float dot_product_f32(const float *a, size_t ao, const float *b, size_t bo, size
 }
 void cosine_f32(void) {}
 void euclidean_f32(void) {}
+void cosine_f32_be(void) {}
+void dot_product_f32_be(void) {}
+void euclidean_f32_be(void) {}
+void cosine_f32_be_be(void) {}
+void dot_product_f32_be_be(void) {}
+void euclidean_f32_be_be(void) {}
 void cosine_f32_x2(void) {}
 void dot_product_f32_x2(void) {}
 void euclidean_f32_x2(void) {}
+void cosine_f32_x2_be(void) {}
+void dot_product_f32_x2_be(void) {}
+void euclidean_f32_x2_be(void) {}
 void add_in_place_f32(void) {}
 void add_scalar_in_place_f32(void) {}
 void sub_in_place_f32(void) {}

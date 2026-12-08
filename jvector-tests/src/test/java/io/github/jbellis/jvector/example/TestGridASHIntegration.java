@@ -305,54 +305,26 @@ public class TestGridASHIntegration {
     }
 
     @Test(timeout = 120_000)
-    public void streamingPQRefinesItsModelAndKeepsTheGraphNavigable() {
+    public void streamingPQStartsColdAndSwitchesToItsOwnModel() {
         var data = schema3Data();
         var vectors = data.getBaseRavv();
-        var pq = ProductQuantization.compute(vectors, 4, 32, false);
         var build = BuildConfig.builder().M(8).efConstruction(32).neighborOverflow(1.2f).alpha(1.2f)
                 .addHierarchy(false).refineFinalGraph(false).indexType("inMemory").streaming(true).workers(4)
-                .refineAfter(144).build();
-        var index = StreamingBuild.stream(build, data, new CompressorParameters.PQParameters(4, 32, false, -1.0f),
-                () -> pq, false);
-        assertTrue(index.start(), index.start().contains("refined after 144 vectors"));
+                .coldStartSize(144).build();
+        var params = new CompressorParameters.PQParameters(4, 32, false, -1.0f);
+        var index = StreamingBuild.stream(build, data, params, () -> {
+            throw new AssertionError("a cold index trains its own model");
+        }, false);
+        assertTrue(index.start(), index.start().contains("a cold-start (after 144 vectors)"));
         var codes = (PQVectors) index.codes();
-        var refined = (ProductQuantization) codes.getCompressor();
-        assertNotSame("the model was refined", pq, refined);
-        // Every vector, before and after the refinement, carries the refined model's code.
-        var expected = (PQVectors) refined.encodeAll(vectors);
+        var model = (ProductQuantization) codes.getCompressor();
+        assertEquals(4, model.getSubspaceCount());
+        assertEquals(32, model.getClusterCount());
+        // Every vector, added before the switch or after it, carries the trained model's code.
+        var expected = (PQVectors) model.encodeAll(vectors);
         for (int i = 0; i < vectors.size(); i++)
-            TestUtil.assertSameOrTiedPQCodes("code " + i, refined, vectors.getVector(i), expected.get(i), codes.get(i));
-        // Nodes placed before the refinement stay reachable: base vectors find themselves about as often as in the
-        // same build without a refinement, both those placed before it and those placed after.
-        var unrefined = StreamingBuild.stream(BuildConfig.builder().M(8).efConstruction(32).neighborOverflow(1.2f)
-                        .alpha(1.2f).addHierarchy(false).refineFinalGraph(false).indexType("inMemory").streaming(true)
-                        .workers(4).build(), data, new CompressorParameters.PQParameters(4, 32, false, -1.0f),
-                () -> pq, false);
-        int[] refinedFound = selfFound(index.graph(), data, 144);
-        int[] baselineFound = selfFound(unrefined.graph(), data, 144);
-        String found = "refined " + Arrays.toString(refinedFound) + " vs unrefined " + Arrays.toString(baselineFound);
-        for (int half = 0; half < 2; half++) assertTrue(found, refinedFound[half] >= baselineFound[half] - 15);
-
-        // The refinement keeps the model's anisotropic threshold.
-        var anisotropic = ProductQuantization.compute(vectors, 4, 32, false, 0.2f);
-        var refinedAnisotropic = StreamingBuild.stream(build, data, new CompressorParameters.PQParameters(4, 32, false, 0.2f),
-                () -> anisotropic, false);
-        var refinedModel = (ProductQuantization) refinedAnisotropic.codes().getCompressor();
-        assertNotSame("the model was refined", anisotropic, refinedModel);
-        assertEquals(0.2f, refinedModel.getAnisotropicThreshold(), 0f);
-    }
-
-    /** Base vectors among their own 10 nearest results, for ordinals before {@code split} and from it on. */
-    private static int[] selfFound(io.github.jbellis.jvector.graph.ImmutableGraphIndex graph, SimpleDataSet data,
-                                   int split) {
-        var vectors = data.getBaseRavv();
-        int[] found = new int[2];
-        for (int i = 0; i < vectors.size(); i++) {
-            var result = io.github.jbellis.jvector.graph.GraphSearcher.search(vectors.getVector(i), 10, vectors,
-                    data.getSimilarityFunction(), graph, Bits.ALL);
-            for (var node : result.getNodes()) if (node.node == i) found[i < split ? 0 : 1]++;
-        }
-        return found;
+            TestUtil.assertSameOrTiedPQCodes("code " + i, model, vectors.getVector(i), expected.get(i), codes.get(i));
+        assertEquals(vectors.size(), index.graph().size(0));
     }
 
     @Test
@@ -376,9 +348,8 @@ public class TestGridASHIntegration {
         String pq = "- type: PQ\n  parameters: {m: 4, k: 32}";
         for (String type : List.of("streamingWarm", "streamingWarmOnDisk")) {
             for (String construction : List.of(pq, "- type: None")) {
-                // PQ refines its model halfway, as a compaction that inherits a codebook does.
                 var config = schema3Config(type, "parallel", false, type.endsWith("OnDisk") ? "NVQ" : "FP32",
-                        construction, pq, construction.equals(pq) ? "  refineAfter: [144]\n" : "");
+                        construction, pq);
                 var out = new ByteArrayOutputStream();
                 var console = System.out;
                 System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
@@ -396,7 +367,7 @@ public class TestGridASHIntegration {
                 String label = type + " " + construction;
                 assertTrue(label + "\n" + text, text.contains("streamed 288 vectors"));
                 boolean streamedPQ = construction.equals(pq);
-                assertTrue(label + "\n" + text, text.contains(streamedPQ ? "refined after 144 vectors" : "with exact scores"));
+                assertTrue(label + "\n" + text, text.contains(streamedPQ ? "an inherited model" : "with exact scores"));
                 // A PQ index is searched with the codes it built; on disk, they are stored beside it and reloaded.
                 assertEquals(label + "\n" + text, streamedPQ, text.contains(type.endsWith("OnDisk")
                         ? "codes the index built as vectors arrived, loaded with the index"
@@ -407,33 +378,35 @@ public class TestGridASHIntegration {
 
     @Test
     public void streamingExamplesParse() throws Exception {
-        assertStreamingExample("streaming-pq", 2);
-        assertStreamingExample("streaming-fp", 1);
+        assertStreamingExample("streaming-ash", 0, 10240);
+        assertStreamingExample("streaming-pq", 0, 16384);
+        assertStreamingExample("streaming-fp");
     }
 
-    private static void assertStreamingExample(String folder, int buildPoints) throws Exception {
+    /** The example's build points are streaming, one per cold start size, or a single one that sets none. */
+    private static void assertStreamingExample(String folder, Integer... coldStartSizes) throws Exception {
         Path path = Path.of("jvector-examples", "yaml-configs", "index-parameters", folder, "cohere-english-v3-1M.yml");
         if (!Files.exists(path)) path = Path.of("..").resolve(path);
         var spec = GridSpec.fromConfig(MultiConfig.getConfig(path.toAbsolutePath().toString()));
-        assertEquals(folder, buildPoints, spec.buildPoints().size());
-        assertTrue(folder, spec.buildPoints().stream().allMatch(build -> build.streaming && build.coldStartSize == null));
+        var expected = coldStartSizes.length == 0 ? Collections.singletonList((Integer) null)
+                : Arrays.asList(coldStartSizes);
+        var actual = spec.buildPoints().stream().map(build -> build.coldStartSize)
+                .collect(java.util.stream.Collectors.toList());
+        assertEquals(folder, expected, actual);
+        assertTrue(folder, spec.buildPoints().stream().allMatch(build -> build.streaming));
     }
 
     @Test
-    public void streamingRejectsColdStartsOutsideASHAndUnsupportedCodecs() {
-        var pq = assertThrows(IllegalArgumentException.class, () -> schema3Config("streaming", null, false, "FP32",
-                "- type: PQ\n  parameters: {m: 4, k: 32}", "- type: None"));
-        assertTrue(pq.getMessage(), pq.getMessage().contains("Only ASH streaming builds start cold"));
+    public void streamingRejectsColdStartsOutsideASHAndPQAndUnsupportedCodecs() {
+        var exact = assertThrows(IllegalArgumentException.class, () -> schema3Config("streaming", null, false, "None",
+                "- type: None", "- type: None"));
+        assertTrue(exact.getMessage(), exact.getMessage().contains("Only ASH and PQ streaming builds start cold"));
         var bq = assertThrows(IllegalArgumentException.class, () -> schema3Config("streamingWarm", null, false, "FP32",
                 "- type: BQ", "- type: None"));
         assertTrue(bq.getMessage(), bq.getMessage().contains("requires a single ASH, PQ or None"));
-        String ash = "- type: ASH\n  parameters: {optimizer: ITQ, encodedBits: 72, bitsPerDimension: 2}";
-        var refineASH = assertThrows(IllegalArgumentException.class, () -> schema3Config("streaming", null, false,
-                "FP32", ash, ash, "  refineAfter: [64]\n"));
-        assertTrue(refineASH.getMessage(), refineASH.getMessage().contains("refineAfter requires PQ"));
         String pqCodes = "- type: PQ\n  parameters: {m: 4, k: 32}";
         var tooFew = assertThrows(IllegalArgumentException.class, () -> schema3Config("streamingWarm", null, false,
-                "FP32", pqCodes, pqCodes, "  refineAfter: [0, 16]\n"));
+                "FP32", pqCodes, pqCodes, "  coldStartSize: [0, 16]\n"));
         assertTrue(tooFew.getMessage(), tooFew.getMessage().contains("at least the PQ k (32)"));
     }
 
@@ -770,7 +743,8 @@ public class TestGridASHIntegration {
                                       String construction, String search, String settings) throws Exception {
         var path = temporary.newFile().toPath();
         // "streaming" streams into an in-memory index; "streamingOnDisk" also writes and reloads it, as a flush does.
-        // "streamingWarm" and "streamingWarmOnDisk" set no coldStartSize, as PQ and None streaming builds may.
+        // "streamingWarm" and "streamingWarmOnDisk" set no coldStartSize: one warm build, as None streaming builds
+        // need.
         boolean streaming = type.startsWith("streaming");
         boolean warmOnly = type.startsWith("streamingWarm");
         if (streaming) type = type.endsWith("OnDisk") ? "onDisk" : "inMemory";

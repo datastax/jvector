@@ -134,7 +134,8 @@ public class TestASHScoringDispatch {
     }
 
     private static void checkDiskGraph(ASHVectors encoded, VectorFloat<?>[] input) throws Exception {
-        var graph = new TestUtil.RandomlyConnectedGraphIndex(input.length, 37, new Random(9182));
+        var graph = new TestUtil.RandomlyConnectedGraphIndex(input.length, 37, new Random(9182))
+                .withSimilarity(VectorSimilarityFunction.DOT_PRODUCT);
         var path = Files.createTempFile("ash-simd-roundtrip-", ".index");
         try {
             var builder = new OnDiskGraphIndexWriter.Builder(graph, path)

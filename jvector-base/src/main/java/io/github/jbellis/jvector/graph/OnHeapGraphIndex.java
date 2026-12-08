@@ -37,6 +37,8 @@ import io.github.jbellis.jvector.util.PagedIntMap;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.util.SparseIntMap;
 import io.github.jbellis.jvector.util.ThreadSafeGrowableBitSet;
+import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import org.agrona.collections.IntArrayList;
 
 import java.io.DataOutput;
@@ -92,6 +94,11 @@ public class OnHeapGraphIndex implements MutableGraphIndex {
 
     private final boolean isHierarchical;
 
+    /** The index's similarity, or null when unknown; see {@link #similarityFunction}. */
+    private final VectorSimilarityFunction similarity;
+    /** The similarity of an index over int8 vectors, or null. */
+    private final ByteVectorSimilarityFunction byteSimilarity;
+
     /**
      * Dense node maps use {@link PagedIntMap}: slots never move, so updates are a single CAS with no
      * lock. A read-write-locked map ({@link io.github.jbellis.jvector.util.DenseIntMap}) made every
@@ -101,7 +108,11 @@ public class OnHeapGraphIndex implements MutableGraphIndex {
         return new PagedIntMap<>(initialCapacity);
     }
 
-    OnHeapGraphIndex(List<Integer> maxDegrees, int dimension, double overflowRatio, DiversityProvider diversityProvider, boolean isHierarchical) {
+    OnHeapGraphIndex(List<Integer> maxDegrees, int dimension, double overflowRatio, DiversityProvider diversityProvider,
+                     boolean isHierarchical, VectorSimilarityFunction similarity,
+                     ByteVectorSimilarityFunction byteSimilarity) {
+        this.similarity = similarity;
+        this.byteSimilarity = byteSimilarity;
         this.overflowRatio = overflowRatio;
         this.maxDegrees = new IntArrayList();
         this.dimension = dimension;
@@ -417,6 +428,16 @@ public class OnHeapGraphIndex implements MutableGraphIndex {
     }
 
     @Override
+    public VectorSimilarityFunction similarityFunction() {
+        return similarity;
+    }
+
+    @Override
+    public ByteVectorSimilarityFunction byteSimilarityFunction() {
+        return byteSimilarity;
+    }
+
+    @Override
     public void setAllMutationsCompleted() {
         allMutationsCompleted = true;
     }
@@ -634,6 +655,18 @@ public class OnHeapGraphIndex implements MutableGraphIndex {
     @Experimental
     @Deprecated
     public static OnHeapGraphIndex load(RandomAccessReader in, int dimension, double overflowRatio, DiversityProvider diversityProvider) throws IOException {
+        return load(in, dimension, overflowRatio, diversityProvider, null);
+    }
+
+    /**
+     * As {@link #load(RandomAccessReader, int, double, DiversityProvider)}, for a graph searched with
+     * {@code similarity}, which the saved graph does not record; null when unknown.
+     */
+    @Experimental
+    @Deprecated
+    public static OnHeapGraphIndex load(RandomAccessReader in, int dimension, double overflowRatio,
+                                        DiversityProvider diversityProvider, VectorSimilarityFunction similarity)
+            throws IOException {
         int magic = in.readInt(); // the magic number
         if (magic != OnHeapGraphIndex.MAGIC) {
             throw new IOException("Unsupported magic number: " + magic);
@@ -654,7 +687,8 @@ public class OnHeapGraphIndex implements MutableGraphIndex {
         int entryNode = in.readInt();
 
         boolean isHierarchical = layerCount > 1;
-        var graph = new OnHeapGraphIndex(layerDegrees, dimension, overflowRatio, diversityProvider, isHierarchical);
+        var graph = new OnHeapGraphIndex(layerDegrees, dimension, overflowRatio, diversityProvider, isHierarchical,
+                similarity, null);
 
         Map<Integer, Integer> nodeLevelMap = new HashMap<>();
 

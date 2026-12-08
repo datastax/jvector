@@ -17,6 +17,7 @@
 package io.github.jbellis.jvector.graph;
 
 import io.github.jbellis.jvector.annotations.Experimental;
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
@@ -193,6 +194,20 @@ public final class VectorMean {
                 partial.count++;
             }
         }
+
+        /** The heap the sums take: one per thread that has added a vector, each kept for the life of the mean. */
+        public long ramBytesUsed() {
+            long perPartial = PARTIAL_BYTES + RamUsageEstimator.sizeOfArray(dimension, Double.BYTES) + QUEUE_NODE_BYTES;
+            return RUNNING_BYTES + perPartial * partials.size();
+        }
+
+        private static final long RUNNING_BYTES = RamUsageEstimator.shallowSizeOfInstance(Running.class)
+                + RamUsageEstimator.shallowSizeOfInstance(ConcurrentLinkedQueue.class)
+                + RamUsageEstimator.shallowSizeOfInstance(ThreadLocal.class);
+        private static final long PARTIAL_BYTES = RamUsageEstimator.shallowSizeOfInstance(Partial.class);
+        // A queue node: an object header and two references (item, next).
+        private static final long QUEUE_NODE_BYTES = RamUsageEstimator.alignObjectSize(
+                RamUsageEstimator.NUM_BYTES_OBJECT_HEADER + 2L * RamUsageEstimator.NUM_BYTES_OBJECT_REF);
 
         /** Vectors added so far. */
         public long count() {

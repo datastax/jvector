@@ -112,7 +112,7 @@ public class TestBufferedGraphCompatibility {
                             for (int mode = 0; mode < 3; mode++) {
                                 var bsp = mode == 0 ? BuildScoreProvider.randomAccessScoreProvider(source, metric)
                                         : mode == 1 ? BuildScoreProvider.pqBuildScoreProvider(metric, pqv)
-                                        : BuildScoreProvider.bqBuildScoreProvider(bqv);
+                                        : BuildScoreProvider.bqBuildScoreProvider(metric, bqv);
                                 var residentBsp = mode == 0 ? BuildScoreProvider.randomAccessScoreProvider(resident, metric) : bsp;
                                 List<String> residentAdjacency;
                                 try (var reference = new GraphIndexBuilder(residentBsp, dimension, 8, 64, 1.2f, 1.2f,

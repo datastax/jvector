@@ -130,7 +130,7 @@ final class GraphBuilderFactory {
         if (encoded instanceof PQVectors) {
             bsp = BuildScoreProvider.pqBuildScoreProvider(similarity, (PQVectors) encoded);
         } else if (encoded instanceof BQVectors) {
-            bsp = BuildScoreProvider.bqBuildScoreProvider((BQVectors) encoded);
+            bsp = BuildScoreProvider.bqBuildScoreProvider(similarity, (BQVectors) encoded);
         } else if (encoded instanceof ASHVectors) {
             bsp = ASHConstructionScoring.create(similarity, (ASHVectors) encoded, raw, ashMode);
         } else {

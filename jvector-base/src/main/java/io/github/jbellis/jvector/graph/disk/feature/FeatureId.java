@@ -36,7 +36,9 @@ public enum FeatureId {
     SEPARATED_NVQ(SeparatedNVQ::load),
     FUSED_ASH(FusedASH::load),
     PAGE_ALIGNMENT(PageAlignment::load),
-    INLINE_BYTE_VECTORS(InlineByteVectors::load);
+    INLINE_BYTE_VECTORS(InlineByteVectors::load),
+    SEPARATED_BYTE_VECTORS(SeparatedByteVectors::load),
+    SIMILARITY(IndexSimilarity::load);
 
     private final BiFunction<CommonHeader, RandomAccessReader, Feature> loader;
 
@@ -46,6 +48,11 @@ public enum FeatureId {
 
     public Feature load(CommonHeader header, RandomAccessReader reader) {
         return loader.apply(header, reader);
+    }
+
+    /** Whether the feature is recorded only in the header, adding no bytes to node records. */
+    public boolean isHeaderOnly() {
+        return this == PAGE_ALIGNMENT || this == SIMILARITY;
     }
 
     public static EnumSet<FeatureId> deserialize(int bitflags) {

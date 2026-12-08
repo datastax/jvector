@@ -246,8 +246,6 @@ public class Grid {
     /** A streaming build's graph and codes depend on how it started and on its insert threads; empty otherwise. */
     private static String streamingIdentity(BuildConfig build) {
         return build.streaming ? ":streaming:cold" + Objects.requireNonNullElse(build.coldStartSize, 0)
-                + ":train" + Boolean.TRUE.equals(build.trainWhileStreaming)
-                + (build.refineAfter == null || build.refineAfter == 0 ? "" : ":refine" + build.refineAfter)
                 + ":inserts" + GraphBuilderFactory.constructionThreads(build) : "";
     }
 
