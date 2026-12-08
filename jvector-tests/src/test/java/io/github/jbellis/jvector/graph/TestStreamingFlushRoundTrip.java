@@ -726,7 +726,8 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
 
     /**
      * Versions 2 and 3 record no id upper bound, so every writer refuses a numbering with gaps there, before writing,
-     * and still writes a shuffled numbering without gaps.
+     * and still writes a shuffled numbering without gaps. The refusal is in the builder all writers share; it is
+     * checked here through builders whose output the test owns, so the output is closed when the build is refused.
      */
     @Test
     public void versionsBeforeFourRejectGaps() throws Exception {
@@ -741,12 +742,11 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
         try {
             for (int version : new int[]{2, 3}) {
                 String where = "v" + version + " ";
-                assertThrows(where + "random-access", IllegalArgumentException.class,
-                        new OnDiskGraphIndexWriter.Builder(graph, path).withVersion(version)
-                                .withMapper(withGaps).with(new InlineVectors(DIM))::build);
-                assertThrows(where + "parallel", IllegalArgumentException.class,
-                        new OnDiskParallelGraphIndexWriter.Builder(graph, path).withVersion(version)
-                                .withMapper(withGaps).with(new InlineVectors(DIM))::build);
+                try (var out = new BufferedRandomAccessWriter(path)) {
+                    assertThrows(where + "random-access", IllegalArgumentException.class,
+                            new OnDiskGraphIndexWriter.Builder(graph, out).withVersion(version)
+                                    .withMapper(withGaps).with(new InlineVectors(DIM))::build);
+                }
                 try (var out = new BufferedRandomAccessWriter(path)) {
                     assertThrows(where + "sequential", IllegalArgumentException.class,
                             new OnDiskSequentialGraphIndexWriter.Builder(graph, out).withVersion(version)
@@ -781,6 +781,7 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
             List<OrdinalMapper> mappers = List.of(numbering(Numbering.OWN_WITH_GAPS, nodes, SIZE - 1 + 40, 51),
                     numbering(Numbering.SHUFFLED_WITH_GAPS, nodes, SIZE - 1 + 40, 52));
             List<Path> paths = new ArrayList<>();
+            List<SimpleMappedReader.Supplier> readers = new ArrayList<>();
             List<OnDiskGraphIndex> sources = new ArrayList<>();
             List<io.github.jbellis.jvector.util.FixedBitSet> live = new ArrayList<>();
             try {
@@ -795,7 +796,9 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
                         states.put(FeatureId.FUSED_PQ, n -> new FusedPQ.State(graph.getView(), pq.codes(), n));
                         writer.write(states);
                     }
-                    var source = OnDiskGraphIndex.load(new SimpleMappedReader.Supplier(path));
+                    var supplier = new SimpleMappedReader.Supplier(path);
+                    readers.add(supplier);
+                    var source = OnDiskGraphIndex.load(supplier);
                     sources.add(source);
                     var bits = new io.github.jbellis.jvector.util.FixedBitSet(source.getIdUpperBound());
                     bits.set(0, source.getIdUpperBound()); // the gaps too
@@ -805,7 +808,8 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
                 paths.add(out);
                 var compactor = new io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexCompactor(sources, live, VSF, null);
                 compactor.compact(out);
-                try (var merged = OnDiskGraphIndex.load(new SimpleMappedReader.Supplier(out));
+                try (var mergedReaders = new SimpleMappedReader.Supplier(out);
+                     var merged = OnDiskGraphIndex.load(mergedReaders);
                      var view = merged.getView()) {
                     assertEquals(2 * nodes.length, merged.size(0));
                     assertEquals(2 * nodes.length, merged.getIdUpperBound());
@@ -824,6 +828,7 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
                 }
             } finally {
                 for (var source : sources) source.close();
+                for (var supplier : readers) supplier.close();
                 for (var path : paths) Files.deleteIfExists(path);
             }
         }
