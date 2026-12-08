@@ -152,6 +152,8 @@ class NativeBlasThreadsTest {
             for (var name : new String[] {"MKL_NUM_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS"}) {
                 builder.environment().remove(name);
             }
+            // MKL otherwise caps its threads at physical cores, below the count JVector sets on SMT hosts.
+            builder.environment().put("MKL_DYNAMIC", "FALSE");
             child = builder.start();
             assertTrue(child.waitFor(120, TimeUnit.SECONDS), "Training probe timed out");
             String log = Files.readString(output);
