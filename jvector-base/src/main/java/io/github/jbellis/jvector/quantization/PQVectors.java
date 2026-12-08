@@ -22,6 +22,7 @@ import io.github.jbellis.jvector.graph.BatchedVectorValues;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.VectorAccess;
 import io.github.jbellis.jvector.graph.disk.CompactionContext;
+import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.graph.disk.QuantizationCompactionStrategy;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
@@ -35,6 +36,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicReferenceArray;
@@ -261,6 +263,28 @@ public abstract class PQVectors implements CompressedVectors {
         out.writeInt(pq.getSubspaceCount());
         for (int i = 0; i < validChunkCount(); i++) {
             vectorTypeSupport.writeByteSequence(out, compressedDataChunks[i]);
+        }
+    }
+
+    /**
+     * Writes as {@link #write(IndexWriter, int)} does, with the code at ordinal {@code newToOld[i]} at position
+     * {@code i}, for an index whose ordinals were renumbered as it was written. An entry of
+     * {@link OrdinalMapper#OMITTED} marks a hole and gets the all-zero code.
+     */
+    public void write(IndexWriter out, int version, int[] newToOld) throws IOException {
+        pq.write(out, version);
+        int subspaces = pq.getSubspaceCount();
+        out.writeInt(newToOld.length);
+        out.writeInt(subspaces);
+        byte[] code = new byte[subspaces];
+        for (int old : newToOld) {
+            if (old == OrdinalMapper.OMITTED) {
+                Arrays.fill(code, (byte) 0);
+            } else {
+                var source = get(old);
+                for (int j = 0; j < subspaces; j++) code[j] = source.get(j);
+            }
+            out.write(code);
         }
     }
 

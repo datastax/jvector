@@ -35,6 +35,7 @@ import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
+import io.github.jbellis.jvector.graph.disk.feature.SeparatedByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedNVQ;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedVectors;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
@@ -775,6 +776,159 @@ public class TestOnDiskGraphIndex extends RandomizedTest {
                 .with(new InlineByteVectors(8))
                 .build());
         assertTrue(e.getMessage(), e.getMessage().startsWith("Feature INLINE_BYTE_VECTORS is not supported by version 6"));
+    }
+
+    /**
+     * Separated int8 vectors: written in one block outside the records at format version 7, read back by
+     * getByteVector and getByteVectorInto, with their largest length in the header. They are not a reranking source.
+     */
+    @Test
+    public void testSeparatedByteVectorsRoundTrip() throws IOException {
+        int n = 50, dim = 8;
+        var vectors = randomByteVectors(n, dim);
+        var rabvv   = new ListRandomAccessByteVectorValues(vectors, dim);
+        var bvsf    = ByteVectorSimilarityFunction.EUCLIDEAN;
+
+        var builder = GraphIndexBuilder.builder(rabvv, bvsf, 8)
+                .withBeamWidth(20)
+                .withNeighborOverflow(1.2f)
+                .withAlpha(1.2f)
+                .build();
+        var graph   = builder.build(rabvv);
+
+        var outputPath = testDirectory.resolve("separated_byte_vectors_roundtrip");
+        try (var writer = new OnDiskGraphIndexWriter.Builder(graph, outputPath)
+                .withVersion(7)
+                .with(new SeparatedByteVectors(dim, 0L))
+                .build())
+        {
+            writer.write(Feature.singleStateFactory(FeatureId.SEPARATED_BYTE_VECTORS,
+                    nodeId -> new InlineByteVectors.State(rabvv.getVector(nodeId))));
+        }
+
+        try (var rs = new SimpleMappedReader.Supplier(outputPath.toAbsolutePath());
+             var onDisk = OnDiskGraphIndex.load(rs);
+             var view   = onDisk.getView())
+        {
+            assertEquals(7, onDisk.version);
+            assertEquals(EnumSet.of(FeatureId.SEPARATED_BYTE_VECTORS), onDisk.getFeatureSet());
+            assertEquals(dim, onDisk.dimension);
+            TestUtil.assertGraphEquals(graph, onDisk);
+
+            double maxLength = 0;
+            var into = vts.createByteSequence(dim);
+            for (int i = 0; i < n; i++) {
+                var expected = rabvv.getVector(i);
+                assertTrue("byte mismatch at node " + i, expected.equalTo(view.getByteVector(i)));
+                view.getByteVectorInto(i, into);
+                assertTrue("byte mismatch at node " + i, expected.equalTo(into));
+                long squared = 0;
+                for (int d = 0; d < dim; d++) squared += expected.get(d) * expected.get(d);
+                maxLength = Math.max(maxLength, Math.sqrt(squared));
+            }
+            float stored = ((SeparatedByteVectors) onDisk.getFeatures().get(FeatureId.SEPARATED_BYTE_VECTORS)).maxVectorNorm();
+            assertEquals(maxLength, stored, maxLength * 1e-6);
+
+            // Separated vectors are read, not reranked from: both rerankers refuse them.
+            var query = rabvv.getVector(0);
+            assertThrows(UnsupportedOperationException.class, () -> view.byteVectorRerankerFor(query, bvsf));
+            var floatQuery = vts.createFloatVector(dim);
+            var e = assertThrows(UnsupportedOperationException.class,
+                    () -> view.rerankerFor(floatQuery, VectorSimilarityFunction.EUCLIDEAN));
+            assertEquals("No reranker available for this graph", e.getMessage());
+        }
+    }
+
+    /**
+     * Inline and separated int8 vectors together: getByteVector reads the inline copy, and the int8 reranker scores
+     * from it exactly as bvsf.compare does.
+     */
+    @Test
+    public void testSeparatedByteVectorsWithInlineReranking() throws IOException {
+        int n = 30, dim = 16;
+        var vectors = randomByteVectors(n, dim);
+        var rabvv   = new ListRandomAccessByteVectorValues(vectors, dim);
+        var bvsf    = ByteVectorSimilarityFunction.DOT_PRODUCT;
+
+        var builder = GraphIndexBuilder.builder(rabvv, bvsf, 8)
+                .withBeamWidth(20)
+                .withNeighborOverflow(1.2f)
+                .withAlpha(1.2f)
+                .build();
+        var graph   = builder.build(rabvv);
+
+        var outputPath = testDirectory.resolve("separated_and_inline_byte_vectors");
+        try (var writer = new OnDiskGraphIndexWriter.Builder(graph, outputPath)
+                .with(new InlineByteVectors(dim))
+                .with(new SeparatedByteVectors(dim, 0L))
+                .build())
+        {
+            var suppliers = new EnumMap<FeatureId, java.util.function.IntFunction<Feature.State>>(FeatureId.class);
+            suppliers.put(FeatureId.INLINE_BYTE_VECTORS, nodeId -> new InlineByteVectors.State(rabvv.getVector(nodeId)));
+            suppliers.put(FeatureId.SEPARATED_BYTE_VECTORS, nodeId -> new InlineByteVectors.State(rabvv.getVector(nodeId)));
+            writer.write(suppliers);
+        }
+
+        try (var rs = new SimpleMappedReader.Supplier(outputPath.toAbsolutePath());
+             var onDisk = OnDiskGraphIndex.load(rs);
+             var view   = onDisk.getView())
+        {
+            assertEquals(EnumSet.of(FeatureId.INLINE_BYTE_VECTORS, FeatureId.SEPARATED_BYTE_VECTORS), onDisk.getFeatureSet());
+            byte[] rawQ = new byte[dim];
+            getRandom().nextBytes(rawQ);
+            var query    = vts.createByteSequence(rawQ);
+            var reranker = view.byteVectorRerankerFor(query, bvsf);
+            for (int i = 0; i < n; i++) {
+                assertTrue("byte mismatch at node " + i, rabvv.getVector(i).equalTo(view.getByteVector(i)));
+                assertEquals(bvsf.compare(query, rabvv.getVector(i)), reranker.similarityTo(i), 1e-5f);
+            }
+            var result = new GraphSearcher(onDisk).search(new DefaultSearchScoreProvider(reranker), 5, Bits.ALL);
+            assertEquals(5, result.getNodes().length);
+        }
+    }
+
+    /** Separated int8 vectors arrive at version 7; every older format rejects them. */
+    @Test
+    public void testSeparatedByteVectorsRequireVersion7() {
+        var graph = new TestUtil.RandomlyConnectedGraphIndex(32, 4, getRandom());
+        for (int version = 2; version < 7; version++) {
+            int v = version;
+            var e = assertThrows(IllegalArgumentException.class, () -> new OnDiskGraphIndexWriter.Builder(graph,
+                    testDirectory.resolve("version_" + v + "_separated_byte_vectors"))
+                    .withVersion(v)
+                    .with(new SeparatedByteVectors(8, 0L))
+                    .build());
+            assertTrue(e.getMessage(), e.getMessage().startsWith("Feature SEPARATED_BYTE_VECTORS is not supported by version " + v));
+        }
+    }
+
+    /** A float query cannot score inline int8 vectors: rerankerFor refuses and names the int8 reranker. */
+    @Test
+    public void testRerankerForInt8GraphPointsToByteReranker() throws IOException {
+        int n = 20, dim = 8;
+        var vectors = randomByteVectors(n, dim);
+        var rabvv   = new ListRandomAccessByteVectorValues(vectors, dim);
+        var graph   = new TestUtil.RandomlyConnectedGraphIndex(n, 4, getRandom())
+                .withByteSimilarity(ByteVectorSimilarityFunction.EUCLIDEAN);
+
+        var outputPath = testDirectory.resolve("byte_vectors_float_reranker");
+        try (var writer = new OnDiskGraphIndexWriter.Builder(graph, outputPath)
+                .with(new InlineByteVectors(dim))
+                .build())
+        {
+            writer.write(Feature.singleStateFactory(FeatureId.INLINE_BYTE_VECTORS,
+                    nodeId -> new InlineByteVectors.State(rabvv.getVector(nodeId))));
+        }
+
+        try (var rs = new SimpleMappedReader.Supplier(outputPath.toAbsolutePath());
+             var onDisk = OnDiskGraphIndex.load(rs);
+             var view   = onDisk.getView())
+        {
+            var floatQuery = vts.createFloatVector(dim);
+            var e = assertThrows(UnsupportedOperationException.class,
+                    () -> view.rerankerFor(floatQuery, VectorSimilarityFunction.EUCLIDEAN));
+            assertTrue(e.getMessage(), e.getMessage().contains("byteVectorRerankerFor"));
+        }
     }
 
     /**

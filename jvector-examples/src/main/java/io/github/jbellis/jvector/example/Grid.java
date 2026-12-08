@@ -46,11 +46,13 @@ import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
+import io.github.jbellis.jvector.quantization.AffineInt8Quantization;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.ASHVectors;
 import io.github.jbellis.jvector.quantization.MutableASHVectors;
 import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
+import io.github.jbellis.jvector.graph.disk.feature.InlineAffineInt8Vectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.quantization.NVQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
@@ -246,8 +248,6 @@ public class Grid {
     /** A streaming build's graph and codes depend on how it started and on its insert threads; empty otherwise. */
     private static String streamingIdentity(BuildConfig build) {
         return build.streaming ? ":streaming:cold" + Objects.requireNonNullElse(build.coldStartSize, 0)
-                + ":train" + Boolean.TRUE.equals(build.trainWhileStreaming)
-                + (build.refineAfter == null || build.refineAfter == 0 ? "" : ":refine" + build.refineAfter)
                 + ":inserts" + GraphBuilderFactory.constructionThreads(build) : "";
     }
 
@@ -952,7 +952,8 @@ public class Grid {
                                                     ConstructionMetrics metrics, java.util.concurrent.ForkJoinPool pool) {
         if (compressor == null) return null;
         String quantType = compressor instanceof AsymmetricHashing ? "ASH"
-                : compressor instanceof ProductQuantization ? "PQ" : "BQ";
+                : compressor instanceof ProductQuantization ? "PQ"
+                : compressor instanceof AffineInt8Quantization ? "AINT8" : "BQ";
         return metrics.index(quantType).timeEncode(() -> compressor.encodeAll(vectors, pool));
     }
 
@@ -1218,6 +1219,10 @@ public class Grid {
                     var nvq = (NVQ) ((OnDiskGraphIndex) index).getFeatures().get(FeatureId.NVQ_VECTORS);
                     reranker = nvq.rerankerFor(query, similarity, diskView);
                 }
+            } else if ("AINT8".equals(rerankingType)) {
+                var aint8 = (InlineAffineInt8Vectors) ((OnDiskGraphIndex) index).getFeatures()
+                        .get(FeatureId.INLINE_AINT8_VECTORS);
+                reranker = aint8.rerankerFor(query, similarity, diskView);
             }
             return new DefaultSearchScoreProvider(score, reranker, adaptiveSimilarity());
         }
@@ -1258,6 +1263,7 @@ public class Grid {
         if (cp instanceof CompressorParameters.BQParameters) return "BQ";
         if (cp instanceof CompressorParameters.ASHParameters) return "ASH";
         if (cp instanceof CompressorParameters.NVQParameters) return "NVQ";
+        if (cp instanceof CompressorParameters.AINT8Parameters) return "AINT8";
         // Unknown/unsupported type for quant timing purposes
         return null;
     }

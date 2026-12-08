@@ -114,7 +114,7 @@ public class TestConcurrentBufferedGraphConstruction {
                             var source = new CheckedSource(file, resident, reads);
                             var scores = mode == 0 ? BuildScoreProvider.randomAccessScoreProvider(source, metric)
                                     : mode == 1 ? BuildScoreProvider.pqBuildScoreProvider(metric, pqv)
-                                    : BuildScoreProvider.bqBuildScoreProvider(bqv);
+                                    : BuildScoreProvider.bqBuildScoreProvider(metric, bqv);
                             try (var builder = new GraphIndexBuilder(scores, dimension, 8, 64, 1.2f, 1.2f,
                                     true, true, pool, pool)) {
                                 var graph = builder.build(source);

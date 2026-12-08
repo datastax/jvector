@@ -47,7 +47,7 @@ class PanamaNoBoxingTest {
 
     private static final Class<?>[] PANAMA_CLASSES = {PanamaVectorUtilSupport.class, PanamaASHKernels.class,
             PanamaASHProjection.class, PanamaASHProjection.Int8.class, PanamaASHProjection.Fp16.class,
-            Panama22VectorUtilSupport.class};
+            Panama22VectorUtilSupport.class, PanamaInPlaceKernels.class};
 
     private static final String VF = "Lio/github/jbellis/jvector/vector/types/VectorFloat;";
     private static final String BS = "Lio/github/jbellis/jvector/vector/types/ByteSequence;";
@@ -72,6 +72,16 @@ class PanamaNoBoxingTest {
             "pqDecodeCompare4", "pqDecodeCompare8", "pqDecodeCompare12", "pqDecodeCompare6", "pqDecodeCompareNarrow",
             "decodeDot4", "decodeDot8", "decodeDot12", "decodeDot6", "decodeDotNarrow",
             "rowDot", "rowSquareDistance",
+            "int8Dot512", "int8Dot256", "int8DotRows512", "int8DotRows256",
+            // Copies of the heap kernels above for vectors stored in native memory, one per byte order.
+            "dotProductPreferredLE", "dotProductPreferredBE", "dotProduct4LE", "dotProduct4BE",
+            "squareDistance4LE", "squareDistance4BE", "cosine4LE", "cosine4BE",
+            "dotProductLE(" + VF + "IJII)F", "dotProductBE(" + VF + "IJII)F",
+            "squareDistanceLE(" + VF + "IJII)F", "squareDistanceBE(" + VF + "IJII)F",
+            "cosineLE(" + VF + "IJII)F", "cosineBE(" + VF + "IJII)F", "cosineStoredLE(JIJII)F", "cosineStoredBE(JIJII)F",
+            // Both vectors stored: every diversity check of an in-place build scores a pair with these.
+            "dotProductStoredLE", "dotProductStoredBE", "dotProductPreferredStoredLE", "dotProductPreferredStoredBE",
+            "squareDistanceStoredLE", "squareDistanceStoredBE",
             // Not listed: pqDecode4/8/12/6/Narrow and decode4/8/12/6/Narrow decode one code and stay below the limit; they
             // take and return only arrays, segments and primitives, so inlining them cannot box a vector.
             // Not listed: the single-vector utilities stay below the limit by design (see PanamaVectorUtilSupport).

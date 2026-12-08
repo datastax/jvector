@@ -123,7 +123,7 @@ These come from how BenchYAML runs, and are stated in the output where they appl
 | On-heap graph | Retained heap of a 40,000-node graph | Within about 1% |
 | Open on-disk index | Retained heap of a loaded index | Within about 4% |
 | Model training, heap | Training measured directly at 8,192 vectors | Within about 4% (ASH), 1% (PQ) |
-| Native training memory | Pure-Java BLAS, no native provider (no native memory) | High by up to about 25 MB |
+| Native training memory | Pure-Java BLAS, no native provider (no native memory) | High by 20-70 MB, depending on the machine |
 
 The estimates cover jvector's own data. They do not include the JVM's own overhead (class metadata,
 compiled code, GC structures), so a process's resident memory is somewhat larger. Searcher scratch is
@@ -178,11 +178,12 @@ front (`-Xms` equal to `-Xmx`, `-XX:+AlwaysPreTouch`), so heap growth cannot cha
 reads the process's peak memory as the kernel tracks it (`VmHWM` on Linux, `phys_footprint_peak` on macOS)
 and subtracts the growth of the JVM's own native memory as Native Memory Tracking reports it, except NMT's
 "Other" category, where memory allocated through FFM and Unsafe appears. What remains is the library and its
-buffers, plus transient JVM arenas NMT cannot attribute to the run, so the figure is high by up to about
-25 MB.
+buffers, plus transient JVM arenas NMT cannot attribute to the run, so the figure is high by 20-70 MB,
+depending on the machine.
 
 The native measurement has been checked only with pure-Java BLAS and no native provider, where it reports
-10-26 MB of that floor on macOS and Linux, varying from run to run. Running the estimator on Linux with
+that floor: 10-33 MB on small Linux and macOS machines, varying from run to run, and 60-68 MB on a 64-CPU
+AVX-512 Linux runner. Running the estimator on Linux with
 OpenBLAS installed, or with the native provider, is the check that it measures a native library's buffers.
 
 ## Tests
@@ -195,13 +196,16 @@ mvn -pl jvector-examples -am test \
   -Dsurefire.failIfNoSpecifiedTests=false
 ```
 
+The floor check in `NativeTrainingProbeTest` depends on the machine, so it runs only when asked for: add
+`-Djvector.test.nativeTrainingFloor=true`.
+
 | Test | Checks |
 |---|---|
 | `DiskFootprintTest` | Graph file sizes against written files, for inline vectors, page alignment, fused PQ and fused ASH; expected layer sizes against a built graph |
 | `RamFootprintTest` | On-heap graph and on-disk index estimates against measured retained heap |
 | `ScratchProbeTest` | PQ scratch includes its lookup table; build scratch is what threads retain; searcher scratch grows with width |
 | `TrainingProbeTest` | Training heap extrapolation against direct measurement, for PQ and ASH |
-| `NativeTrainingProbeTest` | No native memory for PQ or pure-Java ASH; the measurement floor with pure-Java BLAS |
+| `NativeTrainingProbeTest` | No native memory for PQ or pure-Java ASH; the measurement floor with pure-Java BLAS (opt-in) |
 
 ## Source files
 

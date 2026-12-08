@@ -65,6 +65,15 @@ public abstract class AbstractLongHeap {
      */
     public abstract boolean push(long element);
 
+    /** The heap this heap takes: the object and its array, which grows to the most elements it has held. */
+    public long ramBytesUsed() {
+        return SHALLOW_BYTES + RamUsageEstimator.sizeOf(heap);
+    }
+
+    // The object: a header, the array reference and up to three int fields (size, a bounded heap's maximum).
+    private static final long SHALLOW_BYTES = RamUsageEstimator.alignObjectSize(
+            RamUsageEstimator.NUM_BYTES_OBJECT_HEADER + RamUsageEstimator.NUM_BYTES_OBJECT_REF + 3L * Integer.BYTES);
+
     /**
      * Adds elements from the given iterator to this heap until elementsSize elements have been added or the iterator
      * is exhausted. Then re-heapifies in O(n) time (Floyd's build-heap).

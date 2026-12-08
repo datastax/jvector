@@ -32,7 +32,10 @@ import io.github.jbellis.jvector.disk.ByteBufferIndexWriter;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedFeature;
+import io.github.jbellis.jvector.graph.disk.feature.IndexSimilarity;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
+import io.github.jbellis.jvector.graph.disk.feature.SeparatedVectors;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -53,6 +56,9 @@ final class CompactWriter implements AutoCloseable {
     private final int recordSize;
     private final long startOffset;
     private final InlineVectors inlineVectorFeature;
+    // The vectors' block outside the records when they are written separated, else null (with inlineVectorFeature null instead)
+    private final SeparatedVectors separatedVectorFeature;
+    private final long separatedBytes;
     private final int headerSize;
     private final Header header;
     private final FusedFeature fusedFeature;
@@ -82,6 +88,9 @@ final class CompactWriter implements AutoCloseable {
      * @param version the on-disk format version to write, one {@link GraphIndexFormatFactory} knows.
      *                Fused PQ needs a version that supports it (6), an output with upper layers one
      *                that supports multi-layer graphs (4 and above).
+     * @param separatedVectors whether the vectors are written in one block after the graph
+     *                ({@link FeatureId#SEPARATED_VECTORS}) instead of in each node record.
+     * @param similarity the similarity the output records, at versions that record one.
      */
     CompactWriter(Path outputPath,
                   int version,
@@ -92,7 +101,9 @@ final class CompactWriter implements AutoCloseable {
                   int entryNode,
                   int dimension,
                   List<Integer> layerDegrees,
-                  FusedFeature fusedFeature)
+                  FusedFeature fusedFeature,
+                  boolean separatedVectors,
+                  VectorSimilarityFunction similarity)
             throws IOException {
         this.fusedFeature = fusedFeature;
         this.fusedPQEnabled = fusedFeature != null;
@@ -108,6 +119,10 @@ final class CompactWriter implements AutoCloseable {
             throw new IllegalArgumentException(
                     "A graph with upper layers requires a format version that supports them; version " + version + " does not");
         }
+        if (separatedVectors && !format.supportsFeature(FeatureId.SEPARATED_VECTORS)) {
+            throw new IllegalArgumentException(
+                    "Separated vectors require a format version that supports them; version " + version + " does not");
+        }
         this.usesFooter = format.usesFooter();
         this.outputPath = outputPath;
         this.writer = new BufferedRandomAccessWriter(outputPath);
@@ -121,13 +136,25 @@ final class CompactWriter implements AutoCloseable {
         this.entryNodePqCode = null;
 
         Map<FeatureId, Feature> featureMap = new LinkedHashMap<>();
-        this.inlineVectorFeature = new InlineVectors(dimension);
-        featureMap.put(FeatureId.INLINE_VECTORS, inlineVectorFeature);
+        if (separatedVectors) {
+            this.inlineVectorFeature = null;
+            this.separatedVectorFeature = new SeparatedVectors(dimension, 0);
+            this.separatedBytes = (long) (maxOrdinal + 1) * separatedVectorFeature.featureSize();
+            featureMap.put(FeatureId.SEPARATED_VECTORS, separatedVectorFeature);
+        } else {
+            this.inlineVectorFeature = new InlineVectors(dimension);
+            this.separatedVectorFeature = null;
+            this.separatedBytes = 0;
+            featureMap.put(FeatureId.INLINE_VECTORS, inlineVectorFeature);
+        }
         if (fusedFeature != null) {
             featureMap.put(fusedFeature.id(), fusedFeature);
         }
+        if (format.supportsFeature(FeatureId.SIMILARITY)) {
+            featureMap.put(FeatureId.SIMILARITY, new IndexSimilarity(similarity));
+        }
 
-        int rsize = Integer.BYTES + inlineVectorFeature.featureSize() + Integer.BYTES + baseDegree * Integer.BYTES;
+        int rsize = Integer.BYTES + (separatedVectors ? 0 : inlineVectorFeature.featureSize()) + Integer.BYTES + baseDegree * Integer.BYTES;
         if (fusedFeature != null) {
             rsize += fusedFeature.featureSize();
         }
@@ -137,6 +164,10 @@ final class CompactWriter implements AutoCloseable {
         var commonHeader = new CommonHeader(version, dimension, entryNode, this.configuredLayerInfo, this.maxOrdinal + 1);
         this.header = new Header(commonHeader, featureMap);
         this.headerSize = header.size();
+        if (separatedVectors) {
+            // The block ends the graph, just before the footer; its place is fixed before any header is written.
+            separatedVectorFeature.setOffset(projectedOutputSize() - separatedBytes - (usesFooter ? headerSize + FOOTER_SIZE : 0));
+        }
 
         final int codeSize = fusedFeature != null ? fusedFeature.codeSize() : 1;
         this.bufferPerThread = ThreadLocal.withInitial(() -> {
@@ -227,6 +258,12 @@ final class CompactWriter implements AutoCloseable {
                 vectorTypeSupport.writeByteSequence(writer, entryNodePqCode);
             }
         }
+        if (separatedVectorFeature != null) {
+            // The level-0 pass wrote the vectors into their block (see writeInlineNodeRecord); step over it.
+            assert writer.position() == separatedVectorFeature.getOffset()
+                    : String.format("%d != %d", writer.position(), separatedVectorFeature.getOffset());
+            writer.seek(separatedVectorFeature.getOffset() + separatedBytes);
+        }
         if (!usesFooter) {
             // A header-based format: the header written at the start is the metadata, and it is not
             // written again, so it must not have changed since (see headerAtStart; null when writeHeader
@@ -305,6 +342,8 @@ final class CompactWriter implements AutoCloseable {
                 total += Integer.BYTES + pqSize;
             }
         }
+        // Separated vectors: one per ordinal slot, after everything above.
+        total += separatedBytes;
         // Footer trailer: header copy + headerOffset (long) + magic (int).
         if (usesFooter) {
             total += headerSize + FOOTER_SIZE;
@@ -337,6 +376,10 @@ final class CompactWriter implements AutoCloseable {
         writer.close();
     }
 
+    /**
+     * Builds the level-0 record of {@code ordinal}. With separated vectors the record holds no vector, and the
+     * result carries the vector's own write to its slot in the separated block ({@link WriteResult#separated}).
+     */
     public WriteResult writeInlineNodeRecord(int ordinal, VectorFloat<?> vec, SelectedVecCache selectedCache, ByteSequence<?> pqCode) throws IOException
     {
         var bwriter = new ByteBufferIndexWriter(bufferPerThread.get());
@@ -345,11 +388,24 @@ final class CompactWriter implements AutoCloseable {
         bwriter.reset();
         bwriter.writeInt(ordinal);
 
-        for(int i = 0; i < vec.length(); ++i) {
-            bwriter.writeFloat(vec.get(i));
+        WriteResult separated = null;
+        if (separatedVectorFeature == null) {
+            for(int i = 0; i < vec.length(); ++i) {
+                bwriter.writeFloat(vec.get(i));
+            }
+            // The footer's copy of the header, which loading reads, then stores the largest length written.
+            inlineVectorFeature.recordWritten(vec);
+        } else {
+            // Big-endian, as the record's floats and IndexWriter.writeFloat
+            ByteBuffer vectorData = ByteBuffer.allocate(separatedVectorFeature.featureSize());
+            for (int i = 0; i < vec.length(); ++i) {
+                vectorData.putFloat(vec.get(i));
+            }
+            vectorData.flip();
+            separatedVectorFeature.recordWritten(vec);
+            long vectorOffset = separatedVectorFeature.getOffset() + (long) ordinal * separatedVectorFeature.featureSize();
+            separated = new WriteResult(ordinal, vectorOffset, vectorData, null);
         }
-        // The footer's copy of the header, which loading reads, then stores the largest length written.
-        inlineVectorFeature.recordWritten(vec);
 
         // write fused PQ
         // since we build a graph in a streaming way,
@@ -397,7 +453,7 @@ final class CompactWriter implements AutoCloseable {
 
         ByteBuffer dataCopy = bwriter.cloneBuffer();
 
-        return new WriteResult(ordinal, fileOffset, dataCopy);
+        return new WriteResult(ordinal, fileOffset, dataCopy, separated);
     }
 
     static final class UpperLayerFeatureRecord {

@@ -77,7 +77,7 @@ and one index can hold far more vectors than would fit uncompressed:
   `-Dnative.onednn=true` option below also needs CMake 3.13 or newer. On Ubuntu,
   `bash build_native_lib.sh --auto-install-deps` (in `jvector-native/src/main/native/src`) installs them.
 - **macOS and other platforms** build without the native library and use the Panama Vector API on
-  Java 20 and newer. Everything below runs there except HelloASHWorldInt8 and HelloASHWorldFp16.
+  Java 21 and newer. Everything below runs there except HelloASHWorldInt8 and HelloASHWorldFp16.
 
 ### Using JVector in your project
 
@@ -275,7 +275,7 @@ datasets use fused ASH by default.
 
 On Java 22 and later, JVector prefers its native provider, built on
 [Google Highway](https://github.com/google/highway), when the native library is available. Native
-libraries are bundled for Linux x86-64 (SSE4.2 or newer) and Linux AArch64. Java 20 and 21 use the
+libraries are bundled for Linux x86-64 (SSE4.2 or newer) and Linux AArch64. Java 21 uses the
 Panama Vector API, and older runtimes use a scalar Java implementation.
 
 Highway lets each kernel be written once and compiled for every instruction-set tier; at startup
@@ -350,7 +350,7 @@ installs the toolchain and builds the library.
 Run the tests with:
 
 ```bash
-mvn test                                       # all modules, with the SIMD providers on JDK 20+
+mvn test                                       # all modules, with the SIMD providers on JDK 21+
 mvn -DskipScalar=false test                    # also run the scalar provider tests
 mvn -pl jvector-tests -am -Pjdk11 -DskipSIMD=true \
   -Djvm=/path/to/jdk-11/bin/java test           # scalar tests on a Java 11 runtime

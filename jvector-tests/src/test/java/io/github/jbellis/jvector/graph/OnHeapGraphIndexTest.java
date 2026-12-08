@@ -429,7 +429,7 @@ public class OnHeapGraphIndexTest extends RandomizedTest  {
     /** A node that creates several new layers at once gives each the degree of its own level. */
     @Test
     public void testNewLayersGetTheirOwnDegrees() {
-        var graph = new OnHeapGraphIndex(List.of(32, 16, 8), 4, 1.0, null, true);
+        var graph = new OnHeapGraphIndex(List.of(32, 16, 8), 4, 1.0, null, true, null, null);
         graph.addNode(3, 0);
         assertEquals(32, graph.layers[0].maxDegree);
         assertEquals(16, graph.layers[1].maxDegree);

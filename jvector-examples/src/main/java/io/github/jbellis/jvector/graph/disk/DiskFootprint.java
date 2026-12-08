@@ -20,8 +20,10 @@ import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
 import io.github.jbellis.jvector.graph.disk.feature.FusedFeature;
+import io.github.jbellis.jvector.graph.disk.feature.IndexSimilarity;
 import io.github.jbellis.jvector.graph.disk.feature.PageAlignment;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedFeature;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -103,6 +105,10 @@ public final class DiskFootprint {
                                    List<CommonHeader.LayerInfo> layers, int pageBytes) {
         var format = GraphIndexFormatFactory.forVersion(version);
         var all = new EnumMap<>(features);
+        // a version 7 index records its similarity in the header, the same size whichever it is
+        if (format.supportsFeature(FeatureId.SIMILARITY)) {
+            all.putIfAbsent(FeatureId.SIMILARITY, new IndexSimilarity(VectorSimilarityFunction.EUCLIDEAN));
+        }
         int inlineBytes = all.values().stream()
                 .filter(f -> !(f instanceof SeparatedFeature))
                 .mapToInt(Feature::featureSize).sum();

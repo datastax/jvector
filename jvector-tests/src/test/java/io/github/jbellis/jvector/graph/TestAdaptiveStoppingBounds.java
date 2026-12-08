@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Random;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -136,6 +137,47 @@ public class TestAdaptiveStoppingBounds {
                         expected.getNodes().length, actual.getNodes().length);
             }
             assertTrue("adaptive stopping never took effect", adaptiveTookEffect);
+        }
+    }
+
+    /**
+     * A search of an index that knows its similarity stops adaptively by it when the score provider asks to, a provider
+     * that names no similarity stops by the standard rule, and one that names another similarity is rejected.
+     */
+    @Test
+    public void adaptiveStoppingUsesTheIndexSimilarity() throws Exception {
+        var random = new Random(41);
+        List<VectorFloat<?>> base = new ArrayList<>();
+        for (int i = 0; i < N; i++) base.add(TestUtil.randomVector(random, DIM));
+        var vectors = new ListRandomAccessVectorValues(base, DIM);
+        var similarity = VectorSimilarityFunction.EUCLIDEAN;
+        ImmutableGraphIndex graph;
+        try (var builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(vectors, similarity),
+                DIM, 16, 64, 1.2f, 1.2f, false)) {
+            graph = builder.build(vectors);
+        }
+        assertEquals(similarity, graph.similarityFunction());
+        try (var standard = new GraphSearcher(graph); var adaptive = new GraphSearcher(graph)) {
+            standard.useAdaptiveTermination(false);
+            adaptive.useAdaptiveTermination(true, 1f);
+            int k = 10;
+            boolean adaptiveTookEffect = false;
+            for (int q = 0; q < QUERIES; q++) {
+                var query = TestUtil.randomVector(random, DIM);
+                var silent = DefaultSearchScoreProvider.exact(query, similarity, vectors);
+                var named = new DefaultSearchScoreProvider(silent.scoreFunction(), null, similarity);
+                int least = standard.search(silent, k, k, 0f, 0f, Bits.ALL).getExpandedCountBaseLayer();
+                assertEquals("query " + q + ": a provider naming no similarity stopped adaptively", least,
+                        adaptive.search(silent, k, k, 0f, 0f, Bits.ALL).getExpandedCountBaseLayer());
+                int expanded = adaptive.search(named, k, k, 0f, 0f, Bits.ALL).getExpandedCountBaseLayer();
+                adaptiveTookEffect |= expanded > least;
+            }
+            assertTrue("adaptive stopping never took effect", adaptiveTookEffect);
+            var other = VectorSimilarityFunction.DOT_PRODUCT;
+            var query = TestUtil.randomVector(random, DIM);
+            var mismatched = new DefaultSearchScoreProvider(
+                    DefaultSearchScoreProvider.exact(query, other, vectors).scoreFunction(), null, other);
+            assertThrows(IllegalArgumentException.class, () -> adaptive.search(mismatched, k, Bits.ALL));
         }
     }
 }

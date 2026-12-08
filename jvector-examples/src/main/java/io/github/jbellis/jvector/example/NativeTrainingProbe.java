@@ -51,7 +51,7 @@ import java.util.regex.Pattern;
  * therefore reports the growth of its peak memory, as the kernel tracks it, minus the growth of the JVM's
  * tracked memory except NMT's "Other", which holds memory allocated through FFM and Unsafe. What remains is
  * the library itself, its per-thread buffers, and native segments, plus the JVM's transient arenas that NMT
- * cannot attribute to the run: the result is high by up to about 25 MB.</p>
+ * cannot attribute to the run: the result is high by 20-70 MB, depending on the machine.</p>
  *
  * <p>PQ, NVQ and BQ train in Java and use no native libraries. Native memory does not grow with the training
  * sample (the LAPACK workspace is a Java array), so training is measured at up to {@value #SAMPLE} vectors.</p>
@@ -164,7 +164,7 @@ final class NativeTrainingProbe {
         long footprintPeak = memory(true);
         // GC structures and compiler arenas also peak tens of megabytes above where they end, but NMT's peaks
         // cover the JVM's whole life, not this run, so only the growth to the end is subtracted. The result is
-        // therefore high by up to those transient peaks: 10-26 MB with pure-Java BLAS, which uses none.
+        // therefore high by up to those transient peaks: 10-68 MB with pure-Java BLAS, which uses none.
         long trackedGrowth = jvmTrackedBytes() - trackedBefore;
         if (model == null) throw new IllegalStateException();
         System.out.println(RESULT + Math.max(0, footprintPeak - footprintBefore - trackedGrowth));
