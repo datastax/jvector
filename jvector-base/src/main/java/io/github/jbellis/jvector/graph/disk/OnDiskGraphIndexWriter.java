@@ -158,13 +158,22 @@ public class OnDiskGraphIndexWriter extends RandomAccessOnDiskGraphIndexWriter {
      */
     public static class Builder extends AbstractGraphIndexWriter.Builder<OnDiskGraphIndexWriter, RandomAccessWriter> {
         private long startOffset = 0L;
+        private final Path outPath;
 
+        /** Writes to {@code outPath}, which {@link #build} opens once it has checked the settings. */
         public Builder(ImmutableGraphIndex graphIndex, Path outPath) throws FileNotFoundException {
-            this(graphIndex, new BufferedRandomAccessWriter(outPath));
+            super(graphIndex, null);
+            this.outPath = outPath;
         }
 
         public Builder(ImmutableGraphIndex graphIndex, RandomAccessWriter out) {
             super(graphIndex, out);
+            this.outPath = null;
+        }
+
+        @Override
+        protected RandomAccessWriter openOutput() throws IOException {
+            return new BufferedRandomAccessWriter(outPath);
         }
 
         /**

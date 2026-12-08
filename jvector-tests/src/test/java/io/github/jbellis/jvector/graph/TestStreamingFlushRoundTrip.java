@@ -28,6 +28,7 @@ import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.OnDiskParallelGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.OnDiskSequentialGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
+import io.github.jbellis.jvector.graph.disk.RandomAccessOnDiskGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
@@ -76,6 +77,7 @@ import java.util.stream.IntStream;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -726,8 +728,7 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
 
     /**
      * Versions 2 and 3 record no id upper bound, so every writer refuses a numbering with gaps there, before writing,
-     * and still writes a shuffled numbering without gaps. The refusal is in the builder all writers share; it is
-     * checked here through builders whose output the test owns, so the output is closed when the build is refused.
+     * and still writes a shuffled numbering without gaps. A builder given a path opens no file when it refuses.
      */
     @Test
     public void versionsBeforeFourRejectGaps() throws Exception {
@@ -742,11 +743,17 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
         try {
             for (int version : new int[]{2, 3}) {
                 String where = "v" + version + " ";
-                try (var out = new BufferedRandomAccessWriter(path)) {
-                    assertThrows(where + "random-access", IllegalArgumentException.class,
-                            new OnDiskGraphIndexWriter.Builder(graph, out).withVersion(version)
-                                    .withMapper(withGaps).with(new InlineVectors(DIM))::build);
-                }
+                Path never = path.resolveSibling(path.getFileName() + ".never");
+                assertThrows(where + "random-access", IllegalArgumentException.class,
+                        new OnDiskGraphIndexWriter.Builder(graph, never).withVersion(version)
+                                .withMapper(withGaps).with(new InlineVectors(DIM))::build);
+                assertThrows(where + "parallel", IllegalArgumentException.class,
+                        new OnDiskParallelGraphIndexWriter.Builder(graph, never).withVersion(version)
+                                .withMapper(withGaps).with(new InlineVectors(DIM))::build);
+                assertThrows(where + "either", IllegalArgumentException.class,
+                        new RandomAccessOnDiskGraphIndexWriter.Builder(graph, never).withVersion(version)
+                                .withMapper(withGaps).with(new InlineVectors(DIM))::build);
+                assertFalse(where + "no file opened", Files.exists(never));
                 try (var out = new BufferedRandomAccessWriter(path)) {
                     assertThrows(where + "sequential", IllegalArgumentException.class,
                             new OnDiskSequentialGraphIndexWriter.Builder(graph, out).withVersion(version)

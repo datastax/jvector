@@ -223,7 +223,8 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
     public abstract static class Builder<K extends AbstractGraphIndexWriter<T>, T extends IndexWriter> {
         final ImmutableGraphIndex graphIndex;
         final EnumMap<FeatureId, Feature> features;
-        final T out;
+        // null until build() for a builder that opens its own output (see openOutput)
+        T out;
         OrdinalMapper ordinalMapper;
         int version;
         int pageAlignment;
@@ -239,6 +240,16 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
             this.out = out;
             this.features = new EnumMap<>(FeatureId.class);
             this.version = OnDiskGraphIndex.CURRENT_VERSION;
+        }
+
+        /**
+         * Opens the output of a builder constructed without one. {@link #build} calls it once the settings are
+         * checked, so a refused build opens no file.
+         * @return the output
+         * @throws IOException if the output cannot be opened
+         */
+        protected T openOutput() throws IOException {
+            throw new IllegalStateException("No output to write to");
         }
 
         /**
@@ -412,7 +423,22 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
                             pageAlignment);
                 }
             }
-            K writer = reallyBuild(dimension);
+            boolean opened = out == null;
+            if (opened) out = openOutput();
+            K writer;
+            try {
+                writer = reallyBuild(dimension);
+            } catch (RuntimeException e) {
+                if (opened) {
+                    try {
+                        out.close();
+                    } catch (IOException closing) {
+                        e.addSuppressed(closing);
+                    }
+                    out = null;
+                }
+                throw e;
+            }
             writer.alignmentNote = note;
             return writer;
         }
