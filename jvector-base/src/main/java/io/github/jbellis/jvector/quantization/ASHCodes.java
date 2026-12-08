@@ -18,6 +18,7 @@ package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
+import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.util.Accountable;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 
@@ -220,6 +221,27 @@ final class ASHCodes implements Accountable {
     /** Writes every vector in the same format as {@link AsymmetricHashing.QuantizedVector#write}. */
     void write(IndexWriter out) throws IOException {
         for (int i = 0; i < size; i++) {
+            AsymmetricHashing.writeFloat16(out, scales[i]);
+            AsymmetricHashing.writeFloat16(out, offsets[i]);
+            out.writeByte(landmarks[i]);
+            if (signWords != 0) {
+                long[] page = signPage(i);
+                for (int w = 0, at = signOffset(i); w < signWords; w++) out.writeLong(page[at + w]);
+            }
+            if (bodyBytes != 0) out.write(bodyPage(i), bodyOffset(i), bodyBytes);
+        }
+    }
+
+    /**
+     * Writes the vector at {@code newToOld[i]} for each {@code i}, in the format of {@link #write}; an entry of
+     * {@link OrdinalMapper#OMITTED} writes {@code gap} instead. The caller has checked the order.
+     */
+    void write(IndexWriter out, int[] newToOld, AsymmetricHashing.QuantizedVector gap) throws IOException {
+        for (int i : newToOld) {
+            if (i == OrdinalMapper.OMITTED) {
+                gap.write(out, quantizedDim, bitsPerDimension);
+                continue;
+            }
             AsymmetricHashing.writeFloat16(out, scales[i]);
             AsymmetricHashing.writeFloat16(out, offsets[i]);
             out.writeByte(landmarks[i]);

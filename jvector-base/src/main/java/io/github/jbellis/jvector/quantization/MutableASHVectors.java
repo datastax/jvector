@@ -642,7 +642,9 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     }
 
     /** Writes a {@link #snapshot(int[])} for an index whose ordinals were renumbered as it was written. */
+    @Override
     public void write(IndexWriter out, int version, int[] newToOld) throws IOException {
+        RenumberedOrder.check(newToOld, count());
         snapshot(newToOld).write(out, version);
     }
 

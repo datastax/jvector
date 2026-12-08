@@ -258,11 +258,32 @@ public abstract class PQVectors implements CompressedVectors {
         // pq codebooks
         pq.write(out, version);
 
-        // compressed vectors
-        out.writeInt(count());
-        out.writeInt(pq.getSubspaceCount());
-        for (int i = 0; i < validChunkCount(); i++) {
-            vectorTypeSupport.writeByteSequence(out, compressedDataChunks[i]);
+        // compressed vectors: exactly count() codes, so nothing follows them that the header does not count
+        int n = count();
+        int subspaces = pq.getSubspaceCount();
+        out.writeInt(n);
+        out.writeInt(subspaces);
+        long remaining = (long) n * subspaces;
+        for (int i = 0; i < validChunkCount() && remaining > 0; i++) {
+            ByteSequence<?> chunk = compressedDataChunks[i];
+            if (chunk.length() <= remaining) {
+                vectorTypeSupport.writeByteSequence(out, chunk);
+                remaining -= chunk.length();
+            } else {
+                // a growing collection's last chunk has room past its codes: write the codes only, in one call
+                writePrefix(out, chunk, (int) remaining);
+                remaining = 0;
+            }
+        }
+    }
+
+    /** Writes the first {@code length} bytes of {@code chunk} from its own storage, without copying them. */
+    private static void writePrefix(IndexWriter out, ByteSequence<?> chunk, int length) throws IOException {
+        Object backing = chunk.get();
+        if (backing instanceof byte[]) {
+            out.write((byte[]) backing, chunk.offset(), length);
+        } else {
+            vectorTypeSupport.writeByteSequence(out, chunk.slice(0, length));
         }
     }
 
@@ -271,21 +292,38 @@ public abstract class PQVectors implements CompressedVectors {
      * {@code i}, for an index whose ordinals were renumbered as it was written. An entry of
      * {@link OrdinalMapper#OMITTED} marks a hole and gets the all-zero code.
      */
+    @Override
     public void write(IndexWriter out, int version, int[] newToOld) throws IOException {
+        RenumberedOrder.check(newToOld, count());
         pq.write(out, version);
         int subspaces = pq.getSubspaceCount();
         out.writeInt(newToOld.length);
         out.writeInt(subspaces);
-        byte[] code = new byte[subspaces];
+        // Codes are gathered into about 1 MB and written a batch at a time, as the chunks of write(out, version) are,
+        // so an unbuffered writer is not called once per code.
+        int perBatch = Math.max(1, (1 << 20) / subspaces);
+        byte[] batch = new byte[Math.min(newToOld.length, perBatch) * subspaces];
+        int filled = 0;
         for (int old : newToOld) {
+            int at = filled * subspaces;
             if (old == OrdinalMapper.OMITTED) {
-                Arrays.fill(code, (byte) 0);
+                Arrays.fill(batch, at, at + subspaces, (byte) 0);
             } else {
-                var source = get(old);
-                for (int j = 0; j < subspaces; j++) code[j] = source.get(j);
+                ByteSequence<?> chunk = getChunk(old);
+                int offset = getOffsetInChunk(old);
+                Object backing = chunk.get();
+                if (backing instanceof byte[]) {
+                    System.arraycopy(backing, chunk.offset() + offset, batch, at, subspaces);
+                } else {
+                    for (int j = 0; j < subspaces; j++) batch[at + j] = chunk.get(offset + j);
+                }
             }
-            out.write(code);
+            if (++filled == perBatch) {
+                out.write(batch, 0, filled * subspaces);
+                filled = 0;
+            }
         }
+        if (filled > 0) out.write(batch, 0, filled * subspaces);
     }
 
     /**

@@ -19,6 +19,7 @@ package io.github.jbellis.jvector.quantization;
 import io.github.jbellis.jvector.annotations.Experimental;
 import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
+import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.graph.similarity.PreparedQuery;
 import io.github.jbellis.jvector.graph.similarity.QueryPreparer;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
@@ -239,6 +240,20 @@ public class ASHVectors implements CompressedVectors {
 
         // Write vectors, each in the AsymmetricHashing.QuantizedVector format
         codes.write(out);
+    }
+
+    /**
+     * Writes as {@link #write(IndexWriter, int)} does, with the vector at ordinal {@code newToOld[i]} at position
+     * {@code i}, for an index whose ordinals were renumbered as it was written. An entry of
+     * {@link OrdinalMapper#OMITTED} marks a gap and gets the code of the zero vector, as
+     * {@link MutableASHVectors#setZero} stores.
+     */
+    @Override
+    public void write(IndexWriter out, int version, int[] newToOld) throws IOException {
+        RenumberedOrder.check(newToOld, codes.size);
+        ash.write(out, version);
+        out.writeInt(newToOld.length);
+        codes.write(out, newToOld, AsymmetricHashing.QuantizedVector.createEmpty(ash.quantizedDim, ash.bitsPerDimension));
     }
 
     public static ASHVectors load(RandomAccessReader in) throws IOException {

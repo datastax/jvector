@@ -164,7 +164,7 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
             Int2IntHashMap oldToNewMap = new Int2IntHashMap(-1);
             int nextOrdinal = 0;
             for (int i = 0; i < view.getIdUpperBound(); i++) {
-                if (graph.containsNode(i)) {
+                if (view.contains(0, i)) {
                     oldToNewMap.put(i, nextOrdinal++);
                 }
             }
@@ -223,7 +223,8 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
     public abstract static class Builder<K extends AbstractGraphIndexWriter<T>, T extends IndexWriter> {
         final ImmutableGraphIndex graphIndex;
         final EnumMap<FeatureId, Feature> features;
-        final T out;
+        // null until build() for a builder that opens its own output (see openOutput)
+        T out;
         OrdinalMapper ordinalMapper;
         int version;
         int pageAlignment;
@@ -239,6 +240,16 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
             this.out = out;
             this.features = new EnumMap<>(FeatureId.class);
             this.version = OnDiskGraphIndex.CURRENT_VERSION;
+        }
+
+        /**
+         * Opens the output of a builder constructed without one. {@link #build} calls it once the settings are
+         * checked, so a refused build opens no file.
+         * @return the output
+         * @throws IOException if the output cannot be opened
+         */
+        protected T openOutput() throws IOException {
+            throw new IllegalStateException("No output to write to");
         }
 
         /**
@@ -375,6 +386,14 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
             if (ordinalMapper == null) {
                 ordinalMapper = new OrdinalMapper.MapMapper(sequentialRenumbering(graphIndex));
             }
+            // Versions before 4 record no id upper bound: a reader takes it to be the node count, so a gap would
+            // hide the nodes numbered past it.
+            if (version < 4 && ordinalMapper.maxOrdinal() + 1 > graphIndex.size(0)) {
+                throw new IllegalArgumentException(String.format(
+                        "Version %d cannot store gaps in the ordinal space: the mapper's ordinals [0..%d] exceed the"
+                        + " graph's %d nodes. Use version 4 or later, or a mapper without gaps",
+                        version, ordinalMapper.maxOrdinal(), graphIndex.size(0)));
+            }
             // Recomputed on every build, so a builder can be built again.
             features.remove(FeatureId.SIMILARITY);
             if (format.supportsFeature(FeatureId.SIMILARITY)) {
@@ -404,7 +423,22 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
                             pageAlignment);
                 }
             }
-            K writer = reallyBuild(dimension);
+            boolean opened = out == null;
+            if (opened) out = openOutput();
+            K writer;
+            try {
+                writer = reallyBuild(dimension);
+            } catch (RuntimeException e) {
+                if (opened) {
+                    try {
+                        out.close();
+                    } catch (IOException closing) {
+                        e.addSuppressed(closing);
+                    }
+                    out = null;
+                }
+                throw e;
+            }
             writer.alignmentNote = note;
             return writer;
         }

@@ -282,12 +282,14 @@ public final class AffineInt8Vectors implements MutableCompressedVectors<VectorF
      * {@code i}, for an index whose ordinals were renumbered as it was written. An entry of
      * {@link OrdinalMapper#OMITTED} marks a hole and gets the zero vector's row, as {@link #setZero} stores.
      */
+    @Override
     public void write(IndexWriter out, int version, int[] newToOld) throws IOException {
+        int n = count();
+        RenumberedOrder.check(newToOld, n);
         quantization.write(out, version);
         out.writeInt(newToOld.length);
         byte[] zero = null;
         byte[][] c = chunks;
-        int n = count();
         for (int old : newToOld) {
             if (old == OrdinalMapper.OMITTED) {
                 if (zero == null) {
@@ -296,7 +298,6 @@ public final class AffineInt8Vectors implements MutableCompressedVectors<VectorF
                 }
                 out.write(zero, 0, rowBytes);
             } else {
-                Objects.checkIndex(old, n);
                 out.write(c[old >>> CHUNK_SHIFT], (old & CHUNK_MASK) * rowBytes, rowBytes);
             }
         }

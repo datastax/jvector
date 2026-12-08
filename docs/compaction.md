@@ -47,6 +47,8 @@ The sources may be of any on-disk format version the reader supports (2 to 6); t
 
 Deleted nodes are excluded from the output by marking them as `false` in the corresponding `FixedBitSet`; they get no output ordinal (`ordinalMappers()` reports `OrdinalMapper.OMITTED` for them).
 
+A source written with gaps (ordinals with no node; see [Numbering nodes your own way](ordinal-mapping.md)) needs no special handling: the compactor drops its gaps even when the bitset marks them live.
+
 ```java
 // Example: every 5th node is deleted
 FixedBitSet live = new FixedBitSet(source.size());

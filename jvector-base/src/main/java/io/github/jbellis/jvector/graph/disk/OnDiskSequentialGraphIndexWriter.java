@@ -74,8 +74,8 @@ public class OnDiskSequentialGraphIndexWriter extends AbstractGraphIndexWriter<I
      * Note: There are several limitations you should be aware of when using:
      * <ul>
      * <li> This method doesn't persist (e.g. flush) the output streams.  The caller is responsible for doing so.
-     * <li> This method does not support writing to "holes" in the ordinal space.  If your ordinal mapper
-     *      maps a new ordinal to an old ordinal that does not exist in the graph, an exception will be thrown.
+     * <li> Gaps in the ordinal space ({@link OrdinalMapper#OMITTED}) are written as placeholder records, as the
+     *      other writers write them.
      * </ul>
      */
     @Override
