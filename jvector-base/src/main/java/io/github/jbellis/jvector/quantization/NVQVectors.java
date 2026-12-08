@@ -18,9 +18,11 @@ package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
+import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.io.IOException;
@@ -57,6 +59,30 @@ public class NVQVectors implements CompressedVectors {
         out.writeInt(compressedVectors.length);
         for (var v : compressedVectors) {
             v.write(out);
+        }
+    }
+
+    /**
+     * Writes as {@link #write(IndexWriter, int)} does, with the vector at ordinal {@code newToOld[i]} at position
+     * {@code i}, for an index whose ordinals were renumbered as it was written. An entry of
+     * {@link OrdinalMapper#OMITTED} marks a gap and gets the encoding of the zero vector.
+     */
+    @Override
+    public void write(IndexWriter out, int version, int[] newToOld) throws IOException {
+        RenumberedOrder.check(newToOld, compressedVectors.length);
+        nvq.write(out, version);
+        out.writeInt(newToOld.length);
+        NVQuantization.QuantizedVector gap = null;
+        for (int old : newToOld) {
+            if (old == OrdinalMapper.OMITTED) {
+                if (gap == null) {
+                    gap = nvq.encode(VectorizationProvider.getInstance().getVectorTypeSupport()
+                            .createFloatVector(nvq.globalMean.length()));
+                }
+                gap.write(out);
+            } else {
+                compressedVectors[old].write(out);
+            }
         }
     }
 

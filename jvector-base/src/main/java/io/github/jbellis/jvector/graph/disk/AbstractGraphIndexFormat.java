@@ -267,8 +267,13 @@ abstract class AbstractGraphIndexFormat implements GraphIndexFormat {
                 var originalOrdinal = ctx.ordinalMapper.newToOld(newOrdinal);
 
                 if (originalOrdinal == OrdinalMapper.OMITTED) {
-                    throw new IllegalStateException("Ordinal mapper mapped new ordinal " + newOrdinal
-                            + " to non-existing node. This behavior is not supported on OnDiskSequentialGraphIndexWriter. Use OnDiskGraphIndexWriter instead.");
+                    // a gap: the placeholder record the random-access writers write, id -1 and no neighbors
+                    out.writeInt(-1);
+                    for (var feature : ctx.inlineFeatures) writeZeros(out, feature.featureSize());
+                    out.writeInt(0);
+                    for (int n = 0; n < ctx.graph.getDegree(0); n++) out.writeInt(-1);
+                    writeZeros(out, ctx.l0Layout.paddingAfter(newOrdinal, ctx.ordinalMapper.maxOrdinal()));
+                    continue;
                 }
                 if (!ctx.graph.containsNode(originalOrdinal)) {
                     throw new IllegalStateException(String.format("Ordinal mapper mapped new ordinal %s to non-existing node %s", newOrdinal, originalOrdinal));

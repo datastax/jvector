@@ -2183,6 +2183,79 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
         }
     }
 
+    /**
+     * A caller may mark a source's gaps live (here every ordinal of the gapped source but its deleted nodes): the
+     * compactor drops the gaps' placeholder records, whole and per shard, so the output holds only real nodes.
+     */
+    @Test
+    public void testCompactSourceWithHolesMarkedLive() throws Exception {
+        VectorSimilarityFunction vsf = VectorSimilarityFunction.COSINE;
+        int n = 2000, stride = 5;
+        java.util.Random rnd = new java.util.Random(20261208);
+        List<VectorFloat<?>> holed = seededVectors(rnd, n, dimension), dense = seededVectors(rnd, n, dimension);
+        var ravv = new ListRandomAccessVectorValues(holed, dimension);
+        var builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(ravv, vsf), dimension, 16, 100, 1.2f, 1.2f, true, true, simdExecutor, parallelExecutor);
+        var graph = builder.build(ravv);
+        Path holedPath = testDirectory.resolve("holes_live_src");
+        Map<Integer, Integer> map = new HashMap<>();
+        for (int i = 0; i < n; i++) map.put(i, stride * i + 1); // a gap before every node, ordinal 0 included
+        try (var writer = new OnDiskGraphIndexWriter.Builder(graph, holedPath).with(new InlineVectors(dimension)).withMap(map).build()) {
+            var sup = new EnumMap<FeatureId, IntFunction<Feature.State>>(FeatureId.class);
+            sup.put(FeatureId.INLINE_VECTORS, ordinal -> new InlineVectors.State(ravv.getVector(ordinal)));
+            writer.write(sup);
+        }
+        Path densePath = buildPlainSourceGraph(dense, vsf, true, "holes_live_dense");
+        try (var rs0 = ReaderSupplierFactory.open(holedPath); var rs1 = ReaderSupplierFactory.open(densePath)) {
+            var g0 = OnDiskGraphIndex.load(rs0);
+            var g1 = OnDiskGraphIndex.load(rs1);
+            var live0 = new FixedBitSet(g0.getIdUpperBound());
+            live0.set(0, g0.getIdUpperBound());
+            for (int i = 0; i < n; i += 9) live0.clear(stride * i + 1); // deleted nodes
+            var live1 = new FixedBitSet(n);
+            live1.set(0, n);
+            int realLive0 = 0;
+            for (int i = 0; i < n; i++) if (i % 9 != 0) realLive0++;
+            int count = realLive0 + n;
+
+            Path out = testDirectory.resolve("holes_live_out");
+            var compactor = new OnDiskGraphIndexCompactor(List.of(g0, g1), List.of(live0, live1), vsf, null);
+            compactor.compact(out);
+            var mapper0 = compactor.ordinalMappers().get(0);
+            VectorFloat<?>[] expected = new VectorFloat<?>[count];
+            for (int ord = 0; ord < g0.getIdUpperBound(); ord++) {
+                int m = mapper0.oldToNew(ord);
+                boolean real = ord % stride == 1 && (ord / stride) % 9 != 0;
+                if (!real) { assertEquals("ordinal " + ord, OrdinalMapper.OMITTED, m); continue; }
+                assertTrue("ordinal " + m, m >= 0 && m < count);
+                expected[m] = holed.get(ord / stride);
+            }
+            for (int ord = 0; ord < n; ord++) expected[compactor.ordinalMappers().get(1).oldToNew(ord)] = dense.get(ord);
+            try (var rs = ReaderSupplierFactory.open(out)) {
+                var merged = OnDiskGraphIndex.load(rs);
+                assertEquals(count, merged.size(0));
+                assertEquals(count, merged.getIdUpperBound());
+                try (var view = merged.getView()) {
+                    var v = vectorTypeSupport.createFloatVector(dimension);
+                    for (int i = 0; i < count; i++) { view.getVectorInto(i, v, 0); assertVecEquals(expected[i], v, i); }
+                }
+            }
+
+            // per shard: the caller's shard bitsets cover the gaps too
+            var shard0 = live0.clone();
+            var shard1 = live1.clone();
+            Path shardOut = testDirectory.resolve("holes_live_shard");
+            var shardMappers = new OnDiskGraphIndexCompactor(List.of(g0, g1), List.of(live0, live1), vsf, null)
+                    .sharded().compactShard(List.of(shard0, shard1), shardOut);
+            for (int ord = 0; ord < g0.getIdUpperBound(); ord++) {
+                boolean real = ord % stride == 1 && (ord / stride) % 9 != 0;
+                if (!real) assertEquals("shard ordinal " + ord, OrdinalMapper.OMITTED, shardMappers.get(0).oldToNew(ord));
+            }
+            try (var rs = ReaderSupplierFactory.open(shardOut)) {
+                assertEquals(count, OnDiskGraphIndex.load(rs).size(0));
+            }
+        }
+    }
+
     private Path buildPlainSourceGraph(List<VectorFloat<?>> vecs, VectorSimilarityFunction vsf, boolean hierarchy, String name) throws IOException {
         var ravv = new ListRandomAccessVectorValues(vecs, dimension);
         var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, vsf);

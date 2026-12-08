@@ -485,6 +485,18 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
         return layerInfo.get(level).size;
     }
 
+    /** False for a gap: an ordinal below {@link #getIdUpperBound} written with no node. */
+    @Override
+    public boolean containsNode(int nodeId) {
+        if (nodeId < 0 || nodeId >= idUpperBound) return false;
+        if (idUpperBound == size(0)) return true;
+        try (var view = getView()) {
+            return view.contains(0, nodeId);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     @Override
     public int getDegree(int level) {
         return layerInfo.get(level).degree;
@@ -980,8 +992,21 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
 
         @Override
         public boolean contains(int level, int node) {
-            if (level == 0) return node < idUpperBound;
+            if (level == 0) {
+                if (node < 0 || node >= idUpperBound) return false;
+                // a gap's record holds id -1; an index without gaps has none to read for
+                return idUpperBound == layerInfo.get(0).size || isNodeRecord(node);
+            }
             return inMemoryNeighbors.get(level).containsKey(node);
+        }
+
+        private boolean isNodeRecord(int node) {
+            try {
+                reader.seek(baseNodeOffsetFor(node));
+                return reader.readInt() != -1;
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
 
         @Override

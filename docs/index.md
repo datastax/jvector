@@ -27,6 +27,7 @@ built concurrently and incrementally, and can be searched from disk with compres
 | Trade recall against speed | [Tuning construction and search](tuning.md) |
 | Plan memory and disk | [Memory and disk sizing](sizing.md) |
 | Serve an index bigger than memory | [Larger-than-memory indexes](larger-than-memory-indexes.md) |
+| Number nodes by your own ids, with gaps | [Numbering nodes your own way](ordinal-mapping.md) |
 | Measure an index on your data | [Running benchmarks](benchmarking.md) |
 | Look up a class or method | [API reference (Javadoc)](https://javadoc.io/doc/io.github.jbellis/jvector) |
 

@@ -330,7 +330,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
         this.sources = sources;
         this.sourceCompressed = (sourceCompressed == null || sourceCompressed.isEmpty()) ? null : sourceCompressed;
-        this.liveNodes = liveNodes;
+        this.liveNodes = withoutGaps(sources, liveNodes);
         this.numLiveNodesPerSource = new ArrayList<>(this.sources.size());
         for (int s = 0; s < this.sources.size(); s++) {
             int numLiveNodes = this.liveNodes.get(s).cardinality();
@@ -516,6 +516,26 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         if (sources.size() != liveNodes.size()) {
             throw new IllegalArgumentException("sources and liveNodes must have the same size");
         }
+    }
+
+    /**
+     * The live nodes of each source without its gaps: ordinals the source was written with no node for, which a
+     * caller's bitset may still mark live. A source with gaps gets a copy, cleared at its gaps; a source without
+     * any (its ordinal range is its node count) keeps the caller's bitset, and costs nothing here.
+     */
+    static List<FixedBitSet> withoutGaps(List<OnDiskGraphIndex> sources, List<FixedBitSet> liveNodes) {
+        List<FixedBitSet> result = null;
+        for (int s = 0; s < sources.size(); s++) {
+            OnDiskGraphIndex source = sources.get(s);
+            if (source.getIdUpperBound() == source.size(0)) continue;
+            var nodes = new FixedBitSet(source.getIdUpperBound());
+            for (var it = source.getNodes(0); it.hasNext(); ) nodes.set(it.nextInt());
+            FixedBitSet live = liveNodes.get(s).clone();
+            live.and(nodes);
+            if (result == null) result = new ArrayList<>(liveNodes);
+            result.set(s, live);
+        }
+        return result == null ? liveNodes : result;
     }
 
     /**
@@ -718,6 +738,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             if (shardLiveNodes.size() != sources.size()) {
                 throw new IllegalArgumentException("shardLiveNodes must have one bitset per source");
             }
+            shardLiveNodes = withoutGaps(sources, shardLiveNodes);
             for (int s = 0; s < sources.size(); s++) {
                 FixedBitSet all = liveNodes.get(s), mine = shardLiveNodes.get(s);
                 if (mine.length() != all.length()) {
