@@ -479,11 +479,12 @@ public class TestStreamingTrainedIndexes extends RandomizedTest {
                 var index = kind.cold(source, vsf, 1000, false, false);
                 long reported = 0;
                 int next = 0;
+                // Slow the background reads before training starts, so the fill cannot finish before it is held.
+                source.slow = true;
                 for (; next < 1000; next++) reported += index.add(next);
                 assertTrue(what, index.isTraining());
                 // Hold the fill once it starts: the index then counts the codes being filled in its heap.
                 long cold = index.heapBytesUsed();
-                source.slow = true;
                 while (index.heapBytesUsed() == cold && !index.hasModel()) Thread.onSpinWait();
                 source.held = true;
                 assertFalse(what + ": the codes were published before the fill could be held", index.hasModel());
