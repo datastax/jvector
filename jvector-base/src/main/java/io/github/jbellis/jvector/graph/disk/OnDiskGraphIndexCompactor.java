@@ -312,6 +312,17 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             List<FixedBitSet> liveNodes,
             VectorSimilarityFunction similarityFunction,
             ForkJoinPool executor) {
+        this(sources, sourceCompressed, liveNodes, similarityFunction, executor, false);
+    }
+
+    /** As above; a shard passes live nodes it has already cleared of gaps, so its sources are not read again. */
+    private OnDiskGraphIndexCompactor(
+            List<OnDiskGraphIndex> sources,
+            List<CompressedVectors> sourceCompressed,
+            List<FixedBitSet> liveNodes,
+            VectorSimilarityFunction similarityFunction,
+            ForkJoinPool executor,
+            boolean liveNodesHaveNoGaps) {
         checkBeforeCompact(sources, sourceCompressed, liveNodes, similarityFunction);
 
         if (executor != null) {
@@ -330,7 +341,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
         this.sources = sources;
         this.sourceCompressed = (sourceCompressed == null || sourceCompressed.isEmpty()) ? null : sourceCompressed;
-        this.liveNodes = withoutGaps(sources, liveNodes);
+        this.liveNodes = liveNodesHaveNoGaps ? liveNodes : withoutGaps(liveNodes, nodesOfSourcesWithGaps(sources));
         this.numLiveNodesPerSource = new ArrayList<>(this.sources.size());
         for (int s = 0; s < this.sources.size(); s++) {
             int numLiveNodes = this.liveNodes.get(s).cardinality();
@@ -519,23 +530,39 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     }
 
     /**
-     * The live nodes of each source without its gaps: ordinals the source was written with no node for, which a
-     * caller's bitset may still mark live. A source with gaps gets a copy, cleared at its gaps; a source without
-     * any (its ordinal range is its node count) keeps the caller's bitset, and costs nothing here.
+     * The ordinals each source with gaps holds a node at; gaps are ordinals the source was written with no node
+     * for, which a caller's bitset may still mark live. Null for a source without gaps (its ordinal range is its
+     * node count), and null in place of the list when no source has any, so such sources cost nothing here.
      */
-    static List<FixedBitSet> withoutGaps(List<OnDiskGraphIndex> sources, List<FixedBitSet> liveNodes) {
+    static List<FixedBitSet> nodesOfSourcesWithGaps(List<OnDiskGraphIndex> sources) {
         List<FixedBitSet> result = null;
         for (int s = 0; s < sources.size(); s++) {
             OnDiskGraphIndex source = sources.get(s);
             if (source.getIdUpperBound() == source.size(0)) continue;
             var nodes = new FixedBitSet(source.getIdUpperBound());
             for (var it = source.getNodes(0); it.hasNext(); ) nodes.set(it.nextInt());
+            if (result == null) result = new ArrayList<>(Collections.nCopies(sources.size(), null));
+            result.set(s, nodes);
+        }
+        return result;
+    }
+
+    /**
+     * The live nodes of each source without its gaps: a source with gaps gets a copy, cleared at its gaps; a
+     * source without any keeps the caller's bitset.
+     *
+     * @param nodes from {@link #nodesOfSourcesWithGaps}
+     */
+    static List<FixedBitSet> withoutGaps(List<FixedBitSet> liveNodes, List<FixedBitSet> nodes) {
+        if (nodes == null) return liveNodes;
+        List<FixedBitSet> result = new ArrayList<>(liveNodes);
+        for (int s = 0; s < nodes.size(); s++) {
+            if (nodes.get(s) == null) continue;
             FixedBitSet live = liveNodes.get(s).clone();
-            live.and(nodes);
-            if (result == null) result = new ArrayList<>(liveNodes);
+            live.and(nodes.get(s));
             result.set(s, live);
         }
-        return result == null ? liveNodes : result;
+        return result;
     }
 
     /**
@@ -702,6 +729,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     public final class ShardedCompaction {
         private final SharedTraining training = new SharedTraining();
         private int shardsCompacted;
+        // the nodes of the sources with gaps, read at the first shard and reused by every shard
+        private List<FixedBitSet> sourceNodes;
+        private boolean sourceNodesRead;
 
         private ShardedCompaction() {
         }
@@ -738,7 +768,11 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             if (shardLiveNodes.size() != sources.size()) {
                 throw new IllegalArgumentException("shardLiveNodes must have one bitset per source");
             }
-            shardLiveNodes = withoutGaps(sources, shardLiveNodes);
+            if (!sourceNodesRead) {
+                sourceNodes = nodesOfSourcesWithGaps(sources);
+                sourceNodesRead = true;
+            }
+            shardLiveNodes = withoutGaps(shardLiveNodes, sourceNodes);
             for (int s = 0; s < sources.size(); s++) {
                 FixedBitSet all = liveNodes.get(s), mine = shardLiveNodes.get(s);
                 if (mine.length() != all.length()) {
@@ -750,7 +784,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     }
                 }
             }
-            OnDiskGraphIndexCompactor shard = new OnDiskGraphIndexCompactor(sources, sourceCompressed, shardLiveNodes, similarityFunction, executor);
+            OnDiskGraphIndexCompactor shard = new OnDiskGraphIndexCompactor(sources, sourceCompressed, shardLiveNodes, similarityFunction, executor, true);
             shard.shared = training;
             shard.version = version;
             shard.walkPairBytes = walkPairBytes;

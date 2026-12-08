@@ -277,15 +277,14 @@ public abstract class PQVectors implements CompressedVectors {
         }
     }
 
+    /** Writes the first {@code length} bytes of {@code chunk} from its own storage, without copying them. */
     private static void writePrefix(IndexWriter out, ByteSequence<?> chunk, int length) throws IOException {
-        byte[] bytes = new byte[length];
         Object backing = chunk.get();
         if (backing instanceof byte[]) {
-            System.arraycopy(backing, chunk.offset(), bytes, 0, length);
+            out.write((byte[]) backing, chunk.offset(), length);
         } else {
-            for (int j = 0; j < length; j++) bytes[j] = chunk.get(j);
+            vectorTypeSupport.writeByteSequence(out, chunk.slice(0, length));
         }
-        out.write(bytes);
     }
 
     /**
