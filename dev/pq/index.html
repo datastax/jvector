@@ -1088,6 +1088,29 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1820,7 +1843,8 @@ see <a href="../compaction/">Compaction</a>.</p>
 <li><strong>Fused PQ:</strong> write the graph with <code>new FusedPQ(maxDegree, pq)</code> so each record carries its
   neighbors' codes; see <a href="../fused-and-separated/">Fused and separated layouts</a>.</li>
 <li><strong>Saving codes:</strong> <code>codes.write(out)</code> and <code>PQVectors.load(reader)</code> store and reload separate
-  codes. Formats before 3 cannot store an anisotropic threshold, so an anisotropic model needs
+  codes; <code>codes.write(out, version, newToOld)</code> writes them in a renumbered graph's order; see
+  <a href="../fused-and-separated/#traversal-codes-fused-or-separate">Fused and separated layouts</a>. Formats before 3 cannot store an anisotropic threshold, so an anisotropic model needs
   version 3 or above.</li>
 </ul>
 <h2 id="sizes">Sizes<a class="headerlink" href="#sizes" title="Permanent link">&para;</a></h2>

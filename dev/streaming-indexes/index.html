@@ -1070,6 +1070,29 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1750,6 +1773,10 @@ its encoding and its scoring kernels differ.</p>
 <td>ASH</td>
 <td><code>StreamingASHIndex</code></td>
 </tr>
+<tr>
+<td>Affine INT8 (AINT8)</td>
+<td><code>StreamingAffineInt8Index</code></td>
+</tr>
 </tbody>
 </table>
 <h2 id="how-an-index-is-built">How an index is built<a class="headerlink" href="#how-an-index-is-built" title="Permanent link">&para;</a></h2>
@@ -1811,6 +1838,12 @@ Hierarchical and flat graphs are both supported: the index builds with the calle
 <td>10 × the dimension</td>
 <td>the trained model (<code>model()</code>)</td>
 </tr>
+<tr>
+<td>AINT8</td>
+<td>the mean of the sample (of unit-length vectors for COSINE)</td>
+<td>1,024</td>
+<td>the running mean of every vector added, combined with the mean the index started from (<code>model()</code>)</td>
+</tr>
 </tbody>
 </table>
 <p>Why these counts: each is enough to train the model well, and no more, since the index scores
@@ -1822,6 +1855,9 @@ exactly until it is reached.</p>
 <li><strong>ASH</strong>: 10 times the dimension is the training size of the ASH paper (M. Tepper and T. Willke,
   <a href="https://arxiv.org/abs/2606.07870">arXiv:2606.07870</a>, Section 3): 10x oversampling, enough for the
   cross-covariance the projection is learned from to converge to its expected value.</li>
+<li><strong>AINT8</strong>: the mean of 1,024 vectors estimates each dimension's mean to about 1/32 of its
+  standard deviation. Centering only removes what the vectors share, and scores are correct for any
+  fixed mean, so more vectors would only delay the switch.</li>
 </ul>
 <p>Each count is set with the type's <code>Options.trainingCount</code>. A caller that restarts without a model
 starts its first index cold. With <code>finishModelAtFlush</code>, an index that never reached its count
@@ -1836,12 +1872,14 @@ with a random projection when it has no more vectors than projected dimensions.<
 <th>INT8</th>
 <th>PQ</th>
 <th>ASH</th>
+<th>AINT8</th>
 <th>BQ</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>Bulk build</td>
+<td>yes</td>
 <td>yes</td>
 <td>yes</td>
 <td>yes</td>
@@ -1855,9 +1893,11 @@ with a random projection when it has no more vectors than projected dimensions.<
 <td>yes</td>
 <td>yes</td>
 <td>yes</td>
+<td>yes</td>
 </tr>
 <tr>
 <td>Streaming index</td>
+<td>yes</td>
 <td>yes</td>
 <td>yes</td>
 <td>yes</td>
@@ -1870,6 +1910,7 @@ with a random projection when it has no more vectors than projected dimensions.<
 <td>yes</td>
 <td>n/a</td>
 <td>n/a</td>
+<td>yes</td>
 <td>n/a</td>
 </tr>
 <tr>
@@ -1878,6 +1919,7 @@ with a random projection when it has no more vectors than projected dimensions.<
 <td>yes</td>
 <td>n/a</td>
 <td>n/a</td>
+<td>yes (for reranking)</td>
 <td>n/a</td>
 </tr>
 <tr>
@@ -1886,6 +1928,7 @@ with a random projection when it has no more vectors than projected dimensions.<
 <td>yes</td>
 <td>n/a</td>
 <td>n/a</td>
+<td>no</td>
 <td>n/a</td>
 </tr>
 <tr>
@@ -1894,12 +1937,14 @@ with a random projection when it has no more vectors than projected dimensions.<
 <td>n/a</td>
 <td>yes</td>
 <td>yes</td>
+<td>never</td>
 <td>no</td>
 </tr>
 <tr>
 <td>Codes in RAM beside an on-disk graph</td>
 <td>n/a</td>
 <td>n/a</td>
+<td>yes</td>
 <td>yes</td>
 <td>yes</td>
 <td>yes</td>
@@ -1910,13 +1955,14 @@ with a random projection when it has no more vectors than projected dimensions.<
 <td>not yet</td>
 <td>yes</td>
 <td>yes (fused)</td>
+<td>not yet</td>
 <td>no</td>
 </tr>
 </tbody>
 </table>
-<p>On disk, inline FP and NVQ vectors rerank searches scored by codes (<code>rerankerFor</code>); INT8
+<p>On disk, inline FP, NVQ and AINT8 vectors rerank searches scored by codes (<code>rerankerFor</code>); INT8
 vectors rerank with an INT8 query (<code>byteVectorRerankerFor</code>). Separated vectors are not used for
-reranking. INT8 vectors, inline or separated, need on-disk format 7.</p>
+reranking. INT8 vectors, inline or separated, and inline AINT8 rows need on-disk format 7.</p>
 <p>The live type and the on-disk type are independent: a streaming index of any type may be written
 in any on-disk layout, encoded from the caller's vectors.</p>
 

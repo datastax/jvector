@@ -999,6 +999,29 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -2012,7 +2035,7 @@ Each <code>compression</code> list entry has a <code>type</code> and its own set
 <tr>
 <td><code>coldStartSize</code></td>
 <td>Integers ≥ 0</td>
-<td>Optional with <code>streaming: Yes</code> and ASH or PQ construction, swept; omitted means <code>[0]</code>. <code>0</code> starts the index with the construction compressor's model. A positive count starts it cold: it trains its own model once that many vectors have arrived (for PQ, at least the PQ <code>k</code>); see <a href="#streaming-builds">Streaming builds</a>. <code>None</code> streaming builds omit it or use <code>[0]</code>.</td>
+<td>Optional with <code>streaming: Yes</code> and ASH, PQ or AINT8 construction, swept; omitted means <code>[0]</code>. <code>0</code> starts the index with the construction compressor's model. A positive count starts it cold: it trains its own model once that many vectors have arrived (for PQ, at least the PQ <code>k</code>); see <a href="#streaming-builds">Streaming builds</a>. <code>None</code> streaming builds omit it or use <code>[0]</code>.</td>
 </tr>
 <tr>
 <td><code>writerMode</code></td>
@@ -2071,7 +2094,7 @@ Each <code>compression</code> list entry has a <code>type</code> and its own set
 </tr>
 <tr>
 <td><code>compression[].type</code></td>
-<td><code>None</code>, <code>ASH</code>, <code>PQ</code>, <code>BQ</code></td>
+<td><code>None</code>, <code>ASH</code>, <code>PQ</code>, <code>BQ</code>, <code>AINT8</code></td>
 <td>Selects the representation for construction scoring. <code>None</code> uses source vectors.</td>
 </tr>
 <tr>
@@ -2086,8 +2109,8 @@ Each <code>compression</code> list entry has a <code>type</code> and its own set
 </tr>
 <tr>
 <td><code>reranking.type</code></td>
-<td><code>None</code>, <code>FP32</code>, <code>NVQ</code></td>
-<td><code>FP32</code> rescores candidates with source vectors. <code>NVQ</code> rescores them with NVQ codes. <code>None</code> or omission skips reranking where the scorer and layout allow it.</td>
+<td><code>None</code>, <code>FP32</code>, <code>NVQ</code>, <code>AINT8</code></td>
+<td><code>FP32</code> rescores candidates with source vectors. <code>NVQ</code> rescores them with NVQ codes. <code>AINT8</code> (<code>onDisk</code> only) rescores them with Affine INT8 (AINT8) rows stored with each node, centered on the mean of 1,024 base vectors. <code>None</code> or omission skips reranking where the scorer and layout allow it.</td>
 </tr>
 </tbody>
 </table>
@@ -2095,17 +2118,17 @@ Each <code>compression</code> list entry has a <code>type</code> and its own set
 <p>A streaming case adds the base vectors one at a time, in file order, from one
 thread per construction worker, to an index that keeps no copy of the vectors,
 as a database's live index would. The case needs a single <code>compression</code>
-entry of type <code>ASH</code>, <code>PQ</code> or <code>None</code>. Each defines how the index starts and what
-an insert does. Searches of an <code>inMemory</code> ASH or PQ index use the codes it
+entry of type <code>ASH</code>, <code>PQ</code>, <code>AINT8</code> or <code>None</code>. Each defines how the index starts and what
+an insert does. Searches of an <code>inMemory</code> ASH, PQ or AINT8 index use the codes it
 built, whatever <code>search.compression</code> says, with the search case's query
 settings; a <code>None</code> index is searched with <code>search.compression</code>.</p>
 <ul>
-<li><strong>ASH or PQ, warm.</strong> With <code>coldStartSize: [0]</code> (or no <code>coldStartSize</code>) the
-  index starts with the construction compressor's model and encodes each
+<li><strong>ASH, PQ or AINT8, warm.</strong> With <code>coldStartSize: [0]</code> (or no <code>coldStartSize</code>) the
+  index starts with the construction compressor's model (for AINT8, its mean) and encodes each
   vector as it arrives. Train that model on a window with the ASH
   <code>trainingStart</code> and <code>trainingCount</code> parameters to stand in for a model handed
   on from an earlier index.</li>
-<li><strong>ASH or PQ, cold.</strong> With a positive <code>coldStartSize</code> the index starts as a
+<li><strong>ASH, PQ or AINT8, cold.</strong> With a positive <code>coldStartSize</code> the index starts as a
   graph scored exactly from the source vectors. Once that many vectors have
   arrived it trains its own model in the background on a sample of them,
   encodes every vector and switches to its codes without rebuilding the graph,
@@ -2115,17 +2138,17 @@ settings; a <code>None</code> index is searched with <code>search.compression</c
 <li><strong>The model is fixed</strong> for the life of the index; it is never retrained or
   refined.</li>
 <li><strong>The flush.</strong> At the end, the build readies the index as a flush does: an
-  ASH or PQ index that never reached its training count trains its model there,
+  ASH, PQ or AINT8 index that never reached its training count trains its model there,
   as a written index keeps its codes.</li>
 </ul>
 <p><code>inMemory</code> streaming indexes rerank from the source vectors, so <code>reranking</code> is
 <code>FP32</code> or <code>None</code>. <code>onDisk</code> streaming indexes are then written and reopened for
-search, with <code>fusedGraph: [No]</code>. An ASH or PQ index's codes are stored beside
+search, with <code>fusedGraph: [No]</code>. An ASH, PQ or AINT8 index's codes are stored beside
 it and searched after reloading; a <code>None</code> index is searched with
 <code>search.compression</code>, as other <code>onDisk</code> builds are. <code>NVQ</code> reranking is centered
 with the mean the index kept as vectors arrived, so writing reads each vector
 once. The console
-reports the insertion rate and the memory the index holds; for ASH and PQ, also
+reports the insertion rate and the memory the index holds; for ASH, PQ and AINT8, also
 how long publishing the codes held inserts, and for a cold index when its
 training started and finished. Build time covers insertion,
 the flush preparation and graph cleanup, plus writing for <code>onDisk</code>. With
@@ -2184,7 +2207,7 @@ reports thread counts per case in the CSV.</p>
 </tr>
 <tr>
 <td><code>compression[].type</code></td>
-<td><code>None</code>, <code>ASH</code>, <code>PQ</code>, <code>BQ</code></td>
+<td><code>None</code>, <code>ASH</code>, <code>PQ</code>, <code>BQ</code>, <code>AINT8</code></td>
 <td>Selects the traversal representation. <code>None</code> scores source vectors.</td>
 </tr>
 <tr>
@@ -2631,6 +2654,11 @@ D is the dataset dimension.</p>
 <td>BQ parameters</td>
 <td>Omitted</td>
 <td>Uses sign codes and Hamming scoring to approximate cosine similarity.</td>
+</tr>
+<tr>
+<td>AINT8 <code>meanSample</code></td>
+<td>Positive integer</td>
+<td>Affine INT8 (AINT8) rows are centered on the mean of this many evenly spaced base vectors, then each is quantized with its own offset and scale. Defaults to 1,024. AINT8 rows are never fused into the graph.</td>
 </tr>
 </tbody>
 </table>

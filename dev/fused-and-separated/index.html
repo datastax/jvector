@@ -1070,6 +1070,29 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1780,6 +1803,12 @@ edge, and traversal scores neighbors from memory without reading their codes fro
 indexes (<code>StreamingASHIndex</code>) already hold one code per vector, so they are usually flushed this
 way; BenchYAML's streaming cases write those codes beside the flushed index and load them when the
 index is opened.</p>
+<p>Separate codes are stored by ordinal, so they must follow the ordinals the graph is written with.
+After <code>cleanup()</code> removes deleted nodes, the writer numbers the remaining nodes 0..n−1. A streaming
+index's codes (<code>MutablePQVectors</code>, <code>MutableASHVectors</code>, <code>AffineInt8Vectors</code>) are written in that
+order, without encoding again, by <code>write(out, version, newToOld)</code>; codes for a newly trained model
+are encoded in it, <code>compressor.encodeAll(new RemappedRandomAccessVectorValues(vectors, newToOld))</code>.
+<a href="../aint8/#write-it-to-disk">Affine INT8 graphs</a> shows the whole flush.</p>
 <p>As a rough guide, fused codes add degree × code bytes to every record. At degree 32 with 128-byte
 codes that is 4 KB per node, more than the rest of a typical record; see
 <a href="../sizing/">Memory and disk sizing</a>.</p>
