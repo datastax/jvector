@@ -19,7 +19,9 @@ package io.github.jbellis.jvector.example;
 import io.github.jbellis.jvector.graph.ConcurrentNeighborMap;
 import io.github.jbellis.jvector.graph.disk.CommonHeader;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
+import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
 
 import java.util.List;
 import java.util.Map;
@@ -137,9 +139,11 @@ final class RamFootprint {
         }
         if (sourceCodeBytes > 0) {
             int nodes = layers.size() > 1 ? layers.get(1).size : 1;
-            // a small holder object and its code
-            long perSource = RamUsageEstimator.alignObjectSize(OH + 2L * REF)
-                    + RamUsageEstimator.alignObjectSize(OH + REF + AH) + RamUsageEstimator.alignObjectSize(AH + sourceCodeBytes);
+            // a holder and its code, as the running provider creates them: the native provider's codes are heap
+            // memory segments, about 80 bytes larger than the arrays of the others
+            long perSource = new FusedPQ.FusedPQInlineSource(
+                    VectorizationProvider.getInstance().getVectorTypeSupport().createByteSequence(sourceCodeBytes))
+                    .ramBytesUsed();
             bytes += agronaMapBytes(nodes) + nodes * perSource;
         }
         return bytes;

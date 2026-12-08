@@ -121,9 +121,9 @@ These come from how BenchYAML runs, and are stated in the output where they appl
 | Upper layers | A built graph | Expected sizes; random spread is a small share of the file |
 | Compressed vectors on disk | Files written by `CompressedVectors.write` | Exact (fixed model plus a code per vector) |
 | On-heap graph | Retained heap of a 40,000-node graph | Within about 1% |
-| Open on-disk index | Retained heap of a loaded index | Within about 3% |
+| Open on-disk index | Retained heap of a loaded index | Within about 4% |
 | Model training, heap | Training measured directly at 8,192 vectors | Within about 4% (ASH), 1% (PQ) |
-| Native training memory | Pure-Java BLAS (no native memory) | High by up to about 15-20 MB |
+| Native training memory | Pure-Java BLAS, no native provider (no native memory) | High by up to about 25 MB |
 
 The estimates cover jvector's own data. They do not include the JVM's own overhead (class metadata,
 compiled code, GC structures), so a process's resident memory is somewhat larger. Searcher scratch is
@@ -168,20 +168,22 @@ fixed model plus one code per vector.
 ### Native training memory
 
 ASH trains with BLAS and LAPACK through netlib, which uses a native library when the system has one (Linux
-only: netlib ships its native shim only for Linux) and pure Java otherwise. Pure Java uses no native memory,
-and the estimator reports 0 without measuring. PQ, NVQ and BQ always train in Java.
+only: netlib ships its native shim only for Linux) and pure Java otherwise. With JVector's native provider
+(Linux, Java 22 and newer), ASH models also prepare native projections, whatever netlib runs. Without either,
+training uses no native memory, and the estimator reports 0 without measuring. PQ, NVQ and BQ always train in
+Java. On systems other than Linux and macOS the estimator cannot read peak memory and reports 0.
 
 With a native library, `NativeTrainingProbe` trains once in a child JVM whose heap is fixed and touched up
 front (`-Xms` equal to `-Xmx`, `-XX:+AlwaysPreTouch`), so heap growth cannot change the process's memory. It
 reads the process's peak memory as the kernel tracks it (`VmHWM` on Linux, `phys_footprint_peak` on macOS)
 and subtracts the growth of the JVM's own native memory as Native Memory Tracking reports it, except NMT's
 "Other" category, where memory allocated through FFM and Unsafe appears. What remains is the library and its
-buffers, plus transient JVM arenas NMT cannot attribute to the run, so the figure is high by about
-15-20 MB.
+buffers, plus transient JVM arenas NMT cannot attribute to the run, so the figure is high by up to about
+25 MB.
 
-The native measurement has been checked only with pure-Java BLAS, where it reports about 10 MB of that
-floor. Running the estimator on Linux with OpenBLAS installed is the check that it measures a native
-library's buffers.
+The native measurement has been checked only with pure-Java BLAS and no native provider, where it reports
+10-26 MB of that floor on macOS and Linux, varying from run to run. Running the estimator on Linux with
+OpenBLAS installed, or with the native provider, is the check that it measures a native library's buffers.
 
 ## Tests
 

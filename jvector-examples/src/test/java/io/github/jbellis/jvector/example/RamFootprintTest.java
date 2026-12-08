@@ -117,6 +117,9 @@ public class RamFootprintTest {
 
         long estimated = RamFootprint.onDiskIndexBytes(features, layers, pq.compressedVectorSize());
         try (var readers = ReaderSupplierFactory.open(path)) {
+            // The first load initializes classes whose static state stays on the heap (about 70 KB), so it is not
+            // measured.
+            OnDiskGraphIndex.load(readers).close();
             long before = retainedHeap();
             var index = OnDiskGraphIndex.load(readers);
             long measured = retainedHeap() - before;

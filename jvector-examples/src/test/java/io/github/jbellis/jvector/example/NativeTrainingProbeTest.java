@@ -37,7 +37,7 @@ public class NativeTrainingProbeTest {
                 new CompressorParameters.PQParameters(64, 256, false, -1f), 1_000_000, 512, SIMILARITY));
     }
 
-    /** Without a native BLAS, ASH training uses none either, and the child JVM is not started. */
+    /** Without a native library, ASH training uses no native memory either, and the child JVM is not started. */
     @Test
     public void pureJavaBlasUsesNoNativeMemory() {
         Assume.assumeFalse(NativeTrainingProbe.usesNativeLibrary());
@@ -45,12 +45,13 @@ public class NativeTrainingProbeTest {
     }
 
     /**
-     * The child's measurement with pure-Java BLAS, which uses no native memory, shows only what the JVM's
-     * transient arenas add: it must stay under the floor the estimate documents.
+     * The child's measurement with pure-Java BLAS and no native provider, which use no native memory, shows only
+     * what the JVM's transient arenas add: it must stay under the floor the estimate documents.
      */
     @Test
     public void measurementFloorWithPureJavaBlas() {
         Assume.assumeFalse(NativeTrainingProbe.usesNativeLibrary());
+        Assume.assumeTrue(NativeTrainingProbe.canMeasure());
         long bytes = NativeTrainingProbe.measure(ASH, 4096, 512, SIMILARITY);
         System.out.printf("native training with pure-Java BLAS: %,d bytes%n", bytes);
         assertTrue(bytes + " bytes", bytes < 40L << 20);

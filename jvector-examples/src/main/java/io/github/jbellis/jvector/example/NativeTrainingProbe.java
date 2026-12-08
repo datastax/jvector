@@ -42,7 +42,8 @@ import java.util.regex.Pattern;
  * Measures the native memory ASH training uses outside the Java heap.
  *
  * <p>ASH trains with BLAS and LAPACK through netlib, which uses a native library (OpenBLAS, MKL) when one is
- * installed and pure Java otherwise. Pure Java uses no native memory, so nothing is measured. With a native
+ * installed and pure Java otherwise; with JVector's native provider, its models also prepare native projections.
+ * Without either, training uses no native memory, so nothing is measured. With a native
  * library, training runs in a child JVM whose heap is fixed and touched up front ({@code -Xms} equal to
  * {@code -Xmx}, {@code -XX:+AlwaysPreTouch}), so heap growth cannot change its resident set. The resident set
  * still grows by the JVM's own native memory (compiled code, compiler arenas, class metadata, thread stacks),
@@ -50,7 +51,7 @@ import java.util.regex.Pattern;
  * therefore reports the growth of its peak memory, as the kernel tracks it, minus the growth of the JVM's
  * tracked memory except NMT's "Other", which holds memory allocated through FFM and Unsafe. What remains is
  * the library itself, its per-thread buffers, and native segments, plus the JVM's transient arenas that NMT
- * cannot attribute to the run: the result is high by about 15-20 MB.</p>
+ * cannot attribute to the run: the result is high by up to about 25 MB.</p>
  *
  * <p>PQ, NVQ and BQ train in Java and use no native libraries. Native memory does not grow with the training
  * sample (the LAPACK workspace is a Java array), so training is measured at up to {@value #SAMPLE} vectors.</p>
@@ -67,15 +68,27 @@ final class NativeTrainingProbe {
         return BLAS.getInstance().getClass().getSimpleName() + "/" + LAPACK.getInstance().getClass().getSimpleName();
     }
 
-    /** Whether netlib runs a native library; when it does not, training uses no native memory. */
+    /**
+     * Whether training uses a native library: netlib's (OpenBLAS, MKL), or JVector's native provider, whose ASH
+     * models prepare native projections. When neither runs, training uses no native memory.
+     */
     static boolean usesNativeLibrary() {
         return BLAS.getInstance().getClass().getSimpleName().startsWith("JNI")
-                || LAPACK.getInstance().getClass().getSimpleName().startsWith("JNI");
+                || LAPACK.getInstance().getClass().getSimpleName().startsWith("JNI")
+                || VectorizationProvider.getInstance().getClass().getSimpleName().equals("NativeVectorizationProvider");
     }
 
-    /** Native memory of training {@code params} for vectors of {@code dimension}; 0 for models without any. */
+    /** Whether this system's peak memory can be read: on Linux ({@code /proc}) and macOS ({@code footprint}). */
+    static boolean canMeasure() {
+        return Files.exists(Path.of("/proc/self/status")) || System.getProperty("os.name", "").startsWith("Mac");
+    }
+
+    /**
+     * Native memory of training {@code params} for vectors of {@code dimension}; 0 for models without any, and on
+     * systems where it cannot be measured (see {@link #canMeasure}).
+     */
     long nativeTrainingBytes(CompressorParameters params, int count, int dimension, VectorSimilarityFunction similarity) {
-        if (!(params instanceof CompressorParameters.ASHParameters) || !usesNativeLibrary()) return 0;
+        if (!(params instanceof CompressorParameters.ASHParameters) || !usesNativeLibrary() || !canMeasure()) return 0;
         var ash = (CompressorParameters.ASHParameters) params;
         int n = Math.min(SAMPLE, params.trainingVectorCount(count, dimension));
         var args = List.of(String.valueOf(dimension), similarity.name(), String.valueOf(n),
@@ -151,7 +164,7 @@ final class NativeTrainingProbe {
         long footprintPeak = memory(true);
         // GC structures and compiler arenas also peak tens of megabytes above where they end, but NMT's peaks
         // cover the JVM's whole life, not this run, so only the growth to the end is subtracted. The result is
-        // therefore high by up to those transient peaks: about 15-20 MB with pure-Java BLAS, which uses none.
+        // therefore high by up to those transient peaks: 10-26 MB with pure-Java BLAS, which uses none.
         long trackedGrowth = jvmTrackedBytes() - trackedBefore;
         if (model == null) throw new IllegalStateException();
         System.out.println(RESULT + Math.max(0, footprintPeak - footprintBefore - trackedGrowth));
