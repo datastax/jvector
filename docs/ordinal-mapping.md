@@ -41,4 +41,5 @@ by every writer, every vector feature and layout, and the compactor, at on-disk 
 - What a gap's vector or code slot holds is unspecified, since nothing scores it.
 - The compactor drops gaps, even when the caller's live-node bits mark them live; the merged output has none.
 
-Indexes written without gaps are unchanged.
+Versions 2 and 3 record no id upper bound, so a reader would lose the nodes numbered past the node count; every
+writer rejects a mapper with gaps at those versions. Indexes written without gaps are unchanged.

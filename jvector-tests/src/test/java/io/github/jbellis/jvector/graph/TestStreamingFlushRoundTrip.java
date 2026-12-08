@@ -725,6 +725,42 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
     }
 
     /**
+     * Versions 2 and 3 record no id upper bound, so every writer refuses a numbering with gaps there, before writing,
+     * and still writes a shuffled numbering without gaps.
+     */
+    @Test
+    public void versionsBeforeFourRejectGaps() throws Exception {
+        var data = TestStreamingTrainedIndexes.vectors(SIZE, 29);
+        var vectors = new ListRandomAccessVectorValues(data, DIM);
+        var graph = (OnHeapGraphIndex) new GraphIndexBuilder(vectors, VSF, 16, 100, 1.2f, 1.2f, false).build(vectors);
+        int[] nodes = IntStream.range(0, SIZE).toArray();
+        int[] gapped = IntStream.range(0, SIZE).map(i -> 2 * i).toArray();
+        var withGaps = shuffled(nodes, gapped, 2 * (SIZE - 1), 30);
+        var dense = shuffled(nodes, nodes.clone(), SIZE - 1, 31);
+        Path path = Files.createTempFile("pre-v4-gaps", ".graph");
+        try {
+            for (int version : new int[]{2, 3}) {
+                String where = "v" + version + " ";
+                assertThrows(where + "random-access", IllegalArgumentException.class,
+                        new OnDiskGraphIndexWriter.Builder(graph, path).withVersion(version)
+                                .withMapper(withGaps).with(new InlineVectors(DIM))::build);
+                assertThrows(where + "parallel", IllegalArgumentException.class,
+                        new OnDiskParallelGraphIndexWriter.Builder(graph, path).withVersion(version)
+                                .withMapper(withGaps).with(new InlineVectors(DIM))::build);
+                try (var out = new BufferedRandomAccessWriter(path)) {
+                    assertThrows(where + "sequential", IllegalArgumentException.class,
+                            new OnDiskSequentialGraphIndexWriter.Builder(graph, out).withVersion(version)
+                                    .withMapper(withGaps).with(new InlineVectors(DIM))::build);
+                    assertEquals(where + "sequential wrote nothing", 0, out.position());
+                }
+                everyWriterWritesTheNumbering("dense v" + version, graph, version, vectors, dense);
+            }
+        } finally {
+            Files.deleteIfExists(path);
+        }
+    }
+
+    /**
      * Fused PQ graphs written with gaps compact into one graph of their real nodes, even when the live-node bits
      * mark the gaps live, and each output node keeps its vector.
      */

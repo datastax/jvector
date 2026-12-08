@@ -375,6 +375,14 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
             if (ordinalMapper == null) {
                 ordinalMapper = new OrdinalMapper.MapMapper(sequentialRenumbering(graphIndex));
             }
+            // Versions before 4 record no id upper bound: a reader takes it to be the node count, so a gap would
+            // hide the nodes numbered past it.
+            if (version < 4 && ordinalMapper.maxOrdinal() + 1 > graphIndex.size(0)) {
+                throw new IllegalArgumentException(String.format(
+                        "Version %d cannot store gaps in the ordinal space: the mapper's ordinals [0..%d] exceed the"
+                        + " graph's %d nodes. Use version 4 or later, or a mapper without gaps",
+                        version, ordinalMapper.maxOrdinal(), graphIndex.size(0)));
+            }
             // Recomputed on every build, so a builder can be built again.
             features.remove(FeatureId.SIMILARITY);
             if (format.supportsFeature(FeatureId.SIMILARITY)) {

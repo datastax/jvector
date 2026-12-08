@@ -29,7 +29,8 @@ import java.util.Map;
  * <p>
  * <b>Gaps.</b> An ordinal in {@code [0, maxOrdinal()]} that {@link #newToOld} maps to {@link #OMITTED} is a gap:
  * it is written as a placeholder record with no node. Every writer, every on-disk format from version 4, every
- * vector feature and the compactor support gaps. A gap costs searches nothing: no edge points to it and it is
+ * vector feature and the compactor support gaps; at versions 2 and 3, which record no id upper bound, writers
+ * reject them. A gap costs searches nothing: no edge points to it and it is
  * never an entry point, so a search never reaches it. It is not a node ({@code containsNode} and
  * {@code View.contains} are false for it), it is never a result, and the compactor drops it even if the caller's
  * live-node bits include it. What a gap's vector slot holds is unspecified.
