@@ -140,7 +140,7 @@ public final class RemappedPQVectors extends PQVectors {
     }
 
     private void checkMappedOrdinalInRange(int ordinal, int oldOrdinal) {
-        if (oldOrdinal < 0 && oldOrdinal != OrdinalMapper.OMITTED || oldOrdinal > source.count())
+        if (oldOrdinal < 0 && oldOrdinal != OrdinalMapper.OMITTED || oldOrdinal >= source.count())
             throw new ArrayIndexOutOfBoundsException(
                     "Mapped vector " + ordinal + " to " + oldOrdinal +
                     " which is out of range for source vector count " + source.count());
