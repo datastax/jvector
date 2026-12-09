@@ -1,0 +1,2869 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Java library for approximate nearest neighbor vector search with graph indexes.">
+      
+      
+      
+        <link rel="canonical" href="https://datastax.github.io/jvector/dev/release%20notes/4.1.0-rc.2/4.1.0-rc.2/">
+      
+      
+      
+      
+      <link rel="icon" href="../../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.6.14">
+    
+    
+      
+        <title>JVector Release Notes - JVector</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../../assets/stylesheets/main.342714a4.min.css">
+      
+        
+        <link rel="stylesheet" href="../../../assets/stylesheets/palette.06af60db.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#jvector-release-notes" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../../.." title="JVector" class="md-header__button md-logo" aria-label="JVector" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            JVector
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              JVector Release Notes
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/datastax/jvector" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.7.2 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2024 Fonticons, Inc.--><path d="M439.55 236.05 244 40.45a28.87 28.87 0 0 0-40.81 0l-40.66 40.63 51.52 51.52c27.06-9.14 52.68 16.77 43.39 43.68l49.66 49.66c34.23-11.8 61.18 31 35.47 56.69-26.49 26.49-70.21-2.87-56-37.34L240.22 199v121.85c25.3 12.54 22.26 41.85 9.08 55a34.34 34.34 0 0 1-48.55 0c-17.57-17.6-11.07-46.91 11.25-56v-123c-20.8-8.51-24.6-30.74-18.64-45L142.57 101 8.45 235.14a28.86 28.86 0 0 0 0 40.81l195.61 195.6a28.86 28.86 0 0 0 40.8 0l194.69-194.69a28.86 28.86 0 0 0 0-40.81"/></svg>
+  </div>
+  <div class="md-source__repository">
+    datastax/jvector
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../../.." title="JVector" class="md-nav__button md-logo" aria-label="JVector" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    JVector
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/datastax/jvector" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.7.2 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2024 Fonticons, Inc.--><path d="M439.55 236.05 244 40.45a28.87 28.87 0 0 0-40.81 0l-40.66 40.63 51.52 51.52c27.06-9.14 52.68 16.77 43.39 43.68l49.66 49.66c34.23-11.8 61.18 31 35.47 56.69-26.49 26.49-70.21-2.87-56-37.34L240.22 199v121.85c25.3 12.54 22.26 41.85 9.08 55a34.34 34.34 0 0 1-48.55 0c-17.57-17.6-11.07-46.91 11.25-56v-123c-20.8-8.51-24.6-30.74-18.64-45L142.57 101 8.45 235.14a28.86 28.86 0 0 0 0 40.81l195.61 195.6a28.86 28.86 0 0 0 40.8 0l194.69-194.69a28.86 28.86 0 0 0 0-40.81"/></svg>
+  </div>
+  <div class="md-source__repository">
+    datastax/jvector
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Home
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    Getting started
+    
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            Getting started
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../getting-started/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Quick start
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../building-and-installing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Building and installing
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../tutorials/1-intro-tutorial/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Tutorial 1: Introduction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../tutorials/2-disk-tutorial/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Tutorial 2: On-disk indexes
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../tutorials/3-larger-than-memory-tutorial/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Tutorial 3: Larger than memory
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    Guides
+    
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            Guides
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../choosing-an-index/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Choosing an index
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../graph-construction/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Graph construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../fused-and-separated/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Fused and separated layouts
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../tuning/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Tuning construction and search
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../search-lifetime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query tables and search lifetime
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../sizing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Memory and disk sizing
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../larger-than-memory-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Larger-than-memory indexes
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../compaction/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Compaction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../batched-vector-access/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Batched input vector access
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../deferred-batch-writer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Deferred batch serialization
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    Quantizers
+    
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            Quantizers
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../pq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Product quantization (PQ)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_4_2" id="__nav_4_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    ASH (experimental)
+    
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_4_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4_2">
+            <span class="md-nav__icon md-icon"></span>
+            ASH (experimental)
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../ash-configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Configuration and defaults
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../ash-projection-precision/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query-projection precision
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../ash-query-integration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Integrating ASH queries
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../ash-performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Performance
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../nvq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    NVQ (reranking)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../bq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Binary quantization (BQ)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    Benchmarking
+    
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            Benchmarking
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../benchmarking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Running benchmarks
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../benchyaml-guide/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    BenchYAML guide
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../ash-pq-benchmark/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Reproducing ASH versus PQ
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../vector-prefetch-benchmark/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Vector prefetching benchmark
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    Design notes
+    
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            Design notes
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../ash-query-batching-design/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    ASH query batching
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../native-ash-preparation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Native ASH projection
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../ash-pca-native-svd/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    ASH PCA correctness
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../legacy/jvector-step-by-step/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    JVector step by step (legacy)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    Reference
+    
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            Reference
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://javadoc.io/doc/io.github.jbellis/jvector" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    API reference (Javadoc)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://github.com/datastax/jvector/blob/main/UPGRADING.md" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Upgrading
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://github.com/datastax/jvector/blob/main/CHANGELOG.md" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Changelog
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_7_4" id="__nav_7_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    Release notes
+    
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_7_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7_4">
+            <span class="md-nav__icon md-icon"></span>
+            Release notes
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    About release notes
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../4.0.2/4.0.2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    4.0.2
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../4.0.1/4.0.1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    4.0.1
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../4.0.0-RC.9/4.0.0-RC.9/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    4.0.0-RC.9
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../4.0.0-RC.8/4.0.0-RC.8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    4.0.0-RC.8
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#version-410-rc1-410-rc2" class="md-nav__link">
+    <span class="md-ellipsis">
+      Version: 4.1.0-rc.1 - 4.1.0-rc.2
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#new-features" class="md-nav__link">
+    <span class="md-ellipsis">
+      New Features
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="New Features">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#streaming-benchyaml-builds-with-pq-or-full-precision" class="md-nav__link">
+    <span class="md-ellipsis">
+      Streaming BenchYAML Builds with PQ or Full Precision
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#affine-int8-aint8-graphs-reranked-with-full-precision" class="md-nav__link">
+    <span class="md-ellipsis">
+      Affine INT8 (AINT8) Graphs Reranked with Full Precision
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#streaming-indexes-for-every-vector-type-scored-in-place" class="md-nav__link">
+    <span class="md-ellipsis">
+      Streaming Indexes for Every Vector Type, Scored in Place
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gaps-in-the-ordinal-space-everywhere" class="md-nav__link">
+    <span class="md-ellipsis">
+      Gaps in the Ordinal Space Everywhere
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#performance-improvements" class="md-nav__link">
+    <span class="md-ellipsis">
+      Performance Improvements
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Performance Improvements">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#pq-training-no-longer-copies-the-training-set-to-center-it" class="md-nav__link">
+    <span class="md-ellipsis">
+      PQ Training No Longer Copies the Training Set to Center It
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#faster-in-memory-graph-search" class="md-nav__link">
+    <span class="md-ellipsis">
+      Faster In-Memory Graph Search
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#faster-pq-query-setup-for-cosine-and-dot_product" class="md-nav__link">
+    <span class="md-ellipsis">
+      Faster PQ Query Setup for COSINE and DOT_PRODUCT
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#faster-exact-score-search-and-build" class="md-nav__link">
+    <span class="md-ellipsis">
+      Faster Exact-Score Search and Build
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#faster-ash-scoring-at-3-and-5-to-9-bits-with-panama" class="md-nav__link">
+    <span class="md-ellipsis">
+      Faster ASH Scoring at 3 and 5 to 9 Bits with Panama
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#avoid-false-sharing-between-concurrent-graph-searches" class="md-nav__link">
+    <span class="md-ellipsis">
+      Avoid False Sharing Between Concurrent Graph Searches
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#cheaper-closest-centroid-assertion-with-ea" class="md-nav__link">
+    <span class="md-ellipsis">
+      Cheaper Closest-Centroid Assertion With -ea
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#native-provider-no-longer-slows-down-on-small-vectors-and-pq-subspaces" class="md-nav__link">
+    <span class="md-ellipsis">
+      Native Provider No Longer Slows Down on Small Vectors and PQ Subspaces
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#faster-pq-query-tables-for-subvectors-two-or-three-simd-vectors-wide" class="md-nav__link">
+    <span class="md-ellipsis">
+      Faster PQ Query Tables for Subvectors Two or Three SIMD Vectors Wide
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#steadier-panama-pq-training-and-encoding" class="md-nav__link">
+    <span class="md-ellipsis">
+      Steadier Panama PQ Training and Encoding
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#faster-pq-graph-builds-at-every-subspace-width" class="md-nav__link">
+    <span class="md-ellipsis">
+      Faster PQ Graph Builds at Every Subspace Width
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#panama-kernels-no-longer-fall-into-a-slow-mode" class="md-nav__link">
+    <span class="md-ellipsis">
+      Panama Kernels No Longer Fall into a Slow Mode
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#faster-pq-training" class="md-nav__link">
+    <span class="md-ellipsis">
+      Faster PQ Training
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#faster-ash-with-the-panama-provider" class="md-nav__link">
+    <span class="md-ellipsis">
+      Faster ASH with the Panama Provider
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#faster-steadier-pq-graph-construction" class="md-nav__link">
+    <span class="md-ellipsis">
+      Faster, Steadier PQ Graph Construction
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#pq-cosine-queries-no-longer-copy-the-query" class="md-nav__link">
+    <span class="md-ellipsis">
+      PQ Cosine Queries No Longer Copy the Query
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#faster-native-bulk-scoring" class="md-nav__link">
+    <span class="md-ellipsis">
+      Faster Native Bulk Scoring
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#resumed-searches-skip-nodes-already-expanded" class="md-nav__link">
+    <span class="md-ellipsis">
+      Resumed Searches Skip Nodes Already Expanded
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#pq-models-keep-one-copy-of-their-codebooks" class="md-nav__link">
+    <span class="md-ellipsis">
+      PQ Models Keep One Copy of Their Codebooks
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#pq-query-tables-follow-open-searches" class="md-nav__link">
+    <span class="md-ellipsis">
+      PQ Query Tables Follow Open Searches
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#faster-repair-when-pruning-strands-many-nodes" class="md-nav__link">
+    <span class="md-ellipsis">
+      Faster Repair When Pruning Strands Many Nodes
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#bug-fixes-and-issue-resolutions" class="md-nav__link">
+    <span class="md-ellipsis">
+      Bug Fixes and Issue Resolutions
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Bug Fixes and Issue Resolutions">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#fused-search-with-a-score-function-from-another-view" class="md-nav__link">
+    <span class="md-ellipsis">
+      Fused Search with a Score Function from Another View
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#resumed-searches-return-nodes-tied-at-the-cutoff" class="md-nav__link">
+    <span class="md-ellipsis">
+      Resumed Searches Return Nodes Tied at the Cutoff
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#searches-resumes-and-compaction-keep-negative-dot_product-scores" class="md-nav__link">
+    <span class="md-ellipsis">
+      Searches, Resumes and Compaction Keep Negative DOT_PRODUCT Scores
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#close-all-thread-local-vector-copies-after-a-cleanup-failure" class="md-nav__link">
+    <span class="md-ellipsis">
+      Close all thread-local vector copies after a cleanup failure
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#concurrent-inserts-into-mutable-bq-vectors" class="md-nav__link">
+    <span class="md-ellipsis">
+      Concurrent Inserts into Mutable BQ Vectors
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#pq-refinement-and-compaction-keep-the-anisotropic-threshold" class="md-nav__link">
+    <span class="md-ellipsis">
+      PQ Refinement and Compaction Keep the Anisotropic Threshold
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#binary-quantization-reconstruction-error-at-the-least-squares-scale" class="md-nav__link">
+    <span class="md-ellipsis">
+      Binary Quantization Reconstruction Error at the Least-Squares Scale
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#alpha-loosens-the-diversity-check-for-negative-dot_product-scores" class="md-nav__link">
+    <span class="md-ellipsis">
+      Alpha Loosens the Diversity Check for Negative DOT_PRODUCT Scores
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unreachable-nodes-are-reconnected-after-cleanup" class="md-nav__link">
+    <span class="md-ellipsis">
+      Unreachable Nodes Are Reconnected After cleanup()
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#panama-kernels-no-longer-fall-back-to-allocating-code-in-some-jvms" class="md-nav__link">
+    <span class="md-ellipsis">
+      Panama Kernels No Longer Fall Back to Allocating Code in Some JVMs
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#inserts-stay-connected-when-the-entry-node-is-deleted" class="md-nav__link">
+    <span class="md-ellipsis">
+      Inserts Stay Connected When the Entry Node Is Deleted
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#graph-builders-count-their-per-thread-scratch" class="md-nav__link">
+    <span class="md-ellipsis">
+      Graph Builders Count Their Per-Thread Scratch
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#1-bit-ash-scoring-no-longer-slows-down-after-other-quantization-runs" class="md-nav__link">
+    <span class="md-ellipsis">
+      1-bit ASH Scoring No Longer Slows Down After Other Quantization Runs
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-panama-vector-api-is-used-from-java-21" class="md-nav__link">
+    <span class="md-ellipsis">
+      The Panama Vector API Is Used from Java 21
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bytesequence-copies-reads-and-writes-of-slices" class="md-nav__link">
+    <span class="md-ellipsis">
+      ByteSequence Copies, Reads and Writes of Slices
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#streaming-indexes-no-longer-over-report-heap-while-their-codes-are-filled" class="md-nav__link">
+    <span class="md-ellipsis">
+      Streaming Indexes No Longer Over-Report Heap While Their Codes Are Filled
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#refused-graph-writes-no-longer-leave-their-file-open" class="md-nav__link">
+    <span class="md-ellipsis">
+      Refused Graph Writes No Longer Leave Their File Open
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#blas-thread-limit-works-with-openmp-openblas-tests-and-ci-cover-each-blas-library" class="md-nav__link">
+    <span class="md-ellipsis">
+      BLAS Thread Limit Works with OpenMP OpenBLAS; Tests and CI Cover Each BLAS Library
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#documentation-and-tutorials" class="md-nav__link">
+    <span class="md-ellipsis">
+      Documentation and Tutorials
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Documentation and Tutorials">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#note-that-rambytesused-can-grow-after-load" class="md-nav__link">
+    <span class="md-ellipsis">
+      Note That ramBytesUsed() Can Grow After Load
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#testing-enhancements" class="md-nav__link">
+    <span class="md-ellipsis">
+      Testing Enhancements
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Testing Enhancements">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#steadier-ash-on-disk-recall-test" class="md-nav__link">
+    <span class="md-ellipsis">
+      Steadier ASH On-Disk Recall Test
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#exact-reconstruction-error-checks-for-pq-bq-and-nvq" class="md-nav__link">
+    <span class="md-ellipsis">
+      Exact Reconstruction-Error Checks for PQ, BQ and NVQ
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#tie-aware-pq-encoding-tests" class="md-nav__link">
+    <span class="md-ellipsis">
+      Tie-Aware PQ Encoding Tests
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#seed-independent-aint8-recall-and-in-place-training-tests" class="md-nav__link">
+    <span class="md-ellipsis">
+      Seed-Independent AINT8 Recall and In-Place Training Tests
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+    <a href="https://github.com/datastax/jvector/edit/main/docs/release notes/4.1.0-rc.2/4.1.0-rc.2.md" title="Edit this page" class="md-content__button md-icon">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
+    </a>
+  
+  
+
+
+<h1 id="jvector-release-notes">JVector Release Notes<a class="headerlink" href="#jvector-release-notes" title="Permanent link">&para;</a></h1>
+<h2 id="version-410-rc1-410-rc2">Version: 4.1.0-rc.1 - 4.1.0-rc.2<a class="headerlink" href="#version-410-rc1-410-rc2" title="Permanent link">&para;</a></h2>
+<hr />
+<h2 id="new-features">New Features<a class="headerlink" href="#new-features" title="Permanent link">&para;</a></h2>
+<h3 id="streaming-benchyaml-builds-with-pq-or-full-precision">Streaming BenchYAML Builds with PQ or Full Precision<a class="headerlink" href="#streaming-benchyaml-builds-with-pq-or-full-precision" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/852">#852</a></p>
+<p><strong>Description</strong></p>
+<p>BenchYAML's streaming builds (<code>construction.streaming: Yes</code>), which add vectors as they arrive the way a live index is
+built, now work with PQ and with no construction compression, not only ASH. A PQ index trains its model first, then
+encodes each arriving vector into mutable PQ codes and adds it to the graph; with <code>refineAfter</code>, it fine-tunes the
+codebook once mid-build, re-encodes the codes so far and rescores the graph's edges. A full-precision index adds each
+vector with exact scores. A streamed PQ index keeps its codes beside it on disk and in the saved-index cache, as a
+streamed ASH index does.</p>
+<p><strong>How to Enable</strong></p>
+<p>Set <code>construction.streaming: Yes</code> with a single <code>PQ</code> or <code>None</code> construction compression; add <code>refineAfter: [N]</code> for
+PQ. See the <code>streaming-pq</code> and <code>streaming-fp</code> examples in <code>jvector-examples/yaml-configs/index-parameters</code>.</p>
+<p><strong>Notes</strong></p>
+<p>Streaming times are comparable only with other streaming runs: insert order and threads differ from batch builds.
+Cold starts remain ASH-only, and BQ streaming is not supported.
+With <code>construction.workers</code> set, PQ training and the refine use that many threads.</p>
+<hr />
+<h3 id="affine-int8-aint8-graphs-reranked-with-full-precision">Affine INT8 (AINT8) Graphs Reranked with Full Precision<a class="headerlink" href="#affine-int8-aint8-graphs-reranked-with-full-precision" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/871">#871</a></p>
+<p><strong>Description</strong></p>
+<p>Graphs can now be built and searched with Affine INT8 (AINT8) copies of the vectors, reranking the best candidates of
+each search with exact scores. <code>AffineInt8Quantization</code> centers vectors on a fixed mean and quantizes each with its
+own offset and scale, so every vector uses the full range of 8-bit codes; scores are integer dot products plus a few
+terms stored with each vector (after B. Jacob et al., CVPR 2018). <code>AffineInt8Vectors</code> holds one row per vector, grows
+as vectors are added from many threads, and scores a node's neighbors in one batched call.
+<code>StreamingAffineInt8Index</code> is a streaming index like <code>StreamingPQIndex</code> and <code>StreamingASHIndex</code>: it starts as a graph
+over the caller's vectors, fixes its mean once at its training count, gives every vector its row and switches to AINT8
+scores without rebuilding the graph, and hands the running mean of its vectors, with its similarity, to the next
+index. On disk, AINT8 rows can be kept beside the graph to score its searches, or stored inline
+(<code>InlineAffineInt8Vectors</code>, format 7) to rerank PQ or ASH codes. DOT_PRODUCT, COSINE and EUCLIDEAN are supported, on
+the native and Panama providers.</p>
+<p><strong>How to Enable</strong></p>
+<p>Create a <code>StreamingAffineInt8Index</code> over your vectors (<code>coldStart</code> or <code>withModel</code>), or an <code>AffineInt8Vectors</code> with
+<code>buildScoreProvider()</code> for a <code>GraphIndexBuilder</code>. See <a href="../../../aint8/">Affine INT8 graphs</a>. BenchYAML builds and
+searches with AINT8 rows through <code>compression</code> type <code>AINT8</code>, in batch and streaming builds (see the <code>in-memory-aint8</code>
+and <code>streaming-aint8</code> examples), and reranks on-disk searches with inline rows through <code>reranking</code> type <code>AINT8</code>.</p>
+<p><strong>Notes</strong></p>
+<p>AINT8 is experimental: its API and its on-disk rows may change between releases.</p>
+<p>Scores read a quarter of the bytes of full-precision scores, so builds are faster where memory traffic limits them.
+New kernels: <code>VectorUtil.int8DotProducts</code> (a gathered batch of rows) and <code>VectorUtil.int8DotProduct</code> (one pair at
+offsets); the native VNNI kernel computes the unsigned-by-signed bias once per query.</p>
+<hr />
+<h3 id="streaming-indexes-for-every-vector-type-scored-in-place">Streaming Indexes for Every Vector Type, Scored in Place<a class="headerlink" href="#streaming-indexes-for-every-vector-type-scored-in-place" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/872">#872</a></p>
+<p><strong>Description</strong></p>
+<p>Full precision, int8, PQ and ASH can each be built and searched while vectors arrive, from any number of threads, with one scheme: <code>StreamingExactIndex</code> (full precision and int8), <code>StreamingPQIndex</code> and <code>StreamingASHIndex</code>, behind the <code>StreamingIndex</code> interface. An index holds no copy of the vectors; the caller supplies them by ordinal. A cold index is a graph scored exactly from those vectors. A trained type (PQ, ASH) trains its model once, in the background, when the index reaches its training count, encodes every node and switches to scoring with the codes, reranked exactly, without rebuilding the graph; inserts never wait. Trainings run one at a time on one background thread that spreads each over the physical-core pool, so an index waiting its turn holds no thread. A failed training is retried once more vectors arrive (one training count, doubling up to eight) and reported by <code>trainingFailure()</code>. The model is fixed for the life of the index and can start the next index, which then has no cold phase and takes the model's similarity as its own. Flushing never trains unless <code>finishModelAtFlush</code> is set.</p>
+<p>A source that implements <code>InPlaceVectorValues</code> reports where each vector is stored and in which byte order, and is scored there by the Panama and native providers, with no copy: by build score functions, rerankers and batch scoring, and by graph construction's diversity checks, which read both of their vectors in place. Int8 vectors can be stored separated from the node records (<code>FeatureId.SEPARATED_BYTE_VECTORS</code>, format 7), and the compactor accepts sources whose float vectors are stored separated.</p>
+<p>The similarity is a property of every index: a graph knows the one it was built with, a version 7 index records it in its header (<code>FeatureId.SIMILARITY</code>), an index written before version 7 can be given it when opened (<code>OnDiskGraphIndex.load(readers, similarity)</code>), and every score of the index uses it; rerankers and searches reject another, and have overloads without one; adaptive stopping uses it.</p>
+<p><strong>How to Enable</strong></p>
+<p>Create an index with <code>coldStart</code> (or <code>withModel</code> to start from a trained model), call <code>add</code>, <code>markDeleted</code> and <code>search</code> from any threads (a deleted vector must stay readable until graph cleanup removes its node, since inserts and searches pass through it), and write its graph with the existing writers. Implement <code>InPlaceVectorValues</code> on a vector source to score it in place. See <a href="../../../streaming-indexes/">Streaming index construction</a>. BenchYAML streams with these indexes, warm or cold, for ASH, PQ and full precision (<code>streaming-ash</code>, <code>streaming-pq</code> and <code>streaming-fp</code> examples).</p>
+<p><strong>Notes</strong></p>
+<p><code>StreamingASHIndex</code> no longer retrains or changes models within an index, and <code>MutableASHVectors</code> holds codes of one model; see UPGRADING. The compactor does not compact int8 indexes yet. <code>StreamingASHIndex.coldStart</code> rejects code sizes and optimizers that training would reject.</p>
+<hr />
+<h3 id="gaps-in-the-ordinal-space-everywhere">Gaps in the Ordinal Space Everywhere<a class="headerlink" href="#gaps-in-the-ordinal-space-everywhere" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/884">#884</a></p>
+<p><strong>Description</strong></p>
+<p>Callers that number nodes by their own ids, such as row ids, get search results and filters in those ids with no
+translation table, but their numbering can leave ordinals with no node (gaps): rows without a vector, or duplicate
+rows they track themselves. Every writer, vector feature, layout and the compactor now handle gaps the same way, at
+on-disk versions 4 and above. The sequential writer accepts gaps instead of rejecting them. A gap is never a node:
+<code>containsNode</code> and <code>View.contains</code> are false for it, and the compactor drops gaps even when the caller's live-node
+bits mark them live, instead of merging their placeholder records as nodes. Every vector type (PQ, BQ, NVQ, ASH and
+AINT8, live or immutable) writes its codes in a renumbered order with gaps through
+<code>CompressedVectors.write(out, version, newToOld)</code>, which checks the whole order before writing anything, so a bad
+ordinal leaves no partial output; PQ's writes its codes in batches. Gaps cost searches nothing, and indexes without
+gaps are written byte for byte as before.</p>
+<p><strong>How to Enable</strong></p>
+<p>Write with an <code>OrdinalMapper</code> or <code>withMap(...)</code> whose <code>newToOld</code> returns <code>OrdinalMapper.OMITTED</code> at the gaps. See
+<a href="../../../ordinal-mapping/">Numbering nodes your own way</a>.</p>
+<p><strong>Notes</strong></p>
+<p>Addresses #746 for on-disk versions 4 and later. At versions 2 and 3, which cannot store gaps, every writer now
+rejects a mapper with gaps instead of writing a file that loses nodes on load. Also fixes <code>MutablePQVectors.write</code>, which wrote the unused room
+of its last chunk after the codes, bytes the header does not count; it now writes exactly its codes. Files written
+before the fix keep that padding and still load.</p>
+<hr />
+<h2 id="performance-improvements">Performance Improvements<a class="headerlink" href="#performance-improvements" title="Permanent link">&para;</a></h2>
+<h3 id="pq-training-no-longer-copies-the-training-set-to-center-it">PQ Training No Longer Copies the Training Set to Center It<a class="headerlink" href="#pq-training-no-longer-copies-the-training-set-to-center-it" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/808">#808</a></p>
+<p><strong>Description</strong></p>
+<p><code>ProductQuantization.compute</code> and <code>refine</code> with <code>globallyCenter = true</code> subtracted the global centroid from every
+training vector, building a second full-size copy of the training set that stayed alive for the whole k-means run.
+They now subtract the centroid's coordinates as each subspace is copied into the k-means blocks, for unweighted and
+anisotropic training alike. The values k-means sees are bit-identical, the caller's vectors are never modified, and no
+centered copy is allocated. Anisotropic training also clusters straight from the blocks now, without first copying
+each point of a subspace into a vector of its own. See <a href="https://github.com/datastax/jvector/issues/807">#807</a>.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<p><strong>Notes</strong></p>
+<p>With 128,000 training vectors of 1,024 dimensions, 256 subspaces and 256 clusters, training now completes in a 700 MB
+heap, where it needed 1,100 MB before; the live heap it adds to the training set fell from 587 MB to 79 MB. With
+1,536 dimensions and 192 subspaces, training added 923 MB before and 155 MB now, and 1,235 MB before and 186 MB now
+with an anisotropic threshold of 0.2. Bytes allocated per training run fell by 38-58%. Training time is unchanged or
+lower on Ice Lake (8 and 32 cores) and GNR (48 cores), with the native and Panama providers, and refinement time is
+unchanged or lower, by up to 35%. Encoding still allocates a short-lived centered vector for each vector encoded one at
+a time.</p>
+<hr />
+<h3 id="faster-in-memory-graph-search">Faster In-Memory Graph Search<a class="headerlink" href="#faster-in-memory-graph-search" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/810">#810</a></p>
+<p><strong>Description</strong></p>
+<p><code>GraphSearcher</code> handled each scored neighbor in a callback that the graph view called once per neighbor. Search was
+fast only when the JIT inlined that callback into the view, which depended on the order in which the two were
+compiled, so speed varied between runs and code changes. The view now only collects each expansion's neighbors and
+scores, and <code>GraphSearcher</code> handles them in its own loop. Searches over in-memory vectors are up to about 35% faster
+with small vectors (about 17% at 128 dimensions); the gain shrinks as dimensions grow and is within noise at 3,072
+dimensions and on compressed or on-disk paths. A search also allocates less, because the <code>visited::add</code> marker is now
+created once per searcher instead of once per expanded node (see <a href="https://github.com/datastax/jvector/issues/809">#809</a>).
+Results are unchanged.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="faster-pq-query-setup-for-cosine-and-dot_product">Faster PQ Query Setup for COSINE and DOT_PRODUCT<a class="headerlink" href="#faster-pq-query-setup-for-cosine-and-dot_product" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/816">#816</a></p>
+<p><strong>Description</strong></p>
+<p>With the Panama vector provider, building the per-query PQ lookup table for <code>COSINE</code> and <code>DOT_PRODUCT</code> called a
+dot-product routine too large for the JIT to inline for every centroid, even when a PQ subvector was exactly one SIMD
+vector wide (4 floats on 128-bit hardware, 8 on AVX2, 16 on AVX-512). That case is now handled directly, with unchanged
+results. The native provider and other subvector sizes are unaffected. See
+<a href="https://github.com/datastax/jvector/issues/815">#815</a>.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<p><strong>Notes</strong></p>
+<p>Building the table for a 1024-dimension index dropped from 281 to 24 microseconds on Apple silicon (4-float subvectors)
+and from 97 to 30 microseconds on AVX-512 (16-float subvectors, JDK 25).</p>
+<hr />
+<h3 id="faster-exact-score-search-and-build">Faster Exact-Score Search and Build<a class="headerlink" href="#faster-exact-score-search-and-build" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/819">#819</a></p>
+<p><strong>Description</strong></p>
+<p>Exact search and graph builds now score a node's unvisited neighbors in one bulk call, four vectors per pass with the
+Panama provider, which overlaps their memory loads. This applies to every vector source, including custom ones; the
+on-disk graph reads into vectors it reuses instead of building one per read. Scores can differ from one-at-a-time
+scoring only in their last bits, as pairwise scores already can between JIT tiers.</p>
+<p>New API:</p>
+<ul>
+<li><code>RandomAccessVectorValues.similarityTo(query, vsf, nodes, count, results)</code>, with a default that suits any source.</li>
+<li><code>VectorSimilarityFunction.compare(q, targets, count, results)</code>, with matching bulk methods on <code>VectorUtil</code> and
+  <code>VectorUtilSupport</code>.</li>
+</ul>
+<p><strong>How to Enable</strong></p>
+<p>Nothing to do.</p>
+<hr />
+<h3 id="faster-ash-scoring-at-3-and-5-to-9-bits-with-panama">Faster ASH Scoring at 3 and 5 to 9 Bits with Panama<a class="headerlink" href="#faster-ash-scoring-at-3-and-5-to-9-bits-with-panama" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/831">#831</a></p>
+<p><strong>Description</strong></p>
+<p>With the Panama provider, 3 and 5 to 9-bit ASH codes are now decoded in SIMD registers instead of scalar
+Java, in single-vector scoring, fused upper layers and fused base-layer neighborhoods. On JDK 22, Ice
+Lake, these paths are 8 to 25 times faster. Symmetric scoring at these widths, which graph construction
+uses, is also decoded in registers, with either provider, and is 13 to 18 times faster, with the same
+scores as before. The 2 and 4-bit Panama kernel on JDK 22 also decodes in registers instead of gathering
+query elements, about 3.7 times faster for single vectors. Scores are unchanged within each kernel's
+existing tolerance, and every similarity (<code>DOT_PRODUCT</code>, <code>COSINE</code>, <code>EUCLIDEAN</code>) is now tested at every
+ASH setting.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="avoid-false-sharing-between-concurrent-graph-searches">Avoid False Sharing Between Concurrent Graph Searches<a class="headerlink" href="#avoid-false-sharing-between-concurrent-graph-searches" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/833">#833</a></p>
+<p><strong>Description</strong></p>
+<p>With several searchers running concurrently, some JVMs ran graph search about 15% slower for their whole lifetime.
+For every scored neighbor, <code>GraphSearcher</code> read shared objects (<code>Bits.ALL</code> and the no-op score tracker) and wrote
+its own visit counter. When one searcher was placed on the same cache line as a shared object, its writes slowed
+every other searcher. The search now checks for an accept-all filter and a no-op tracker once per layer, and
+counts visits locally, adding them once per layer. Results and visit counts are unchanged.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="cheaper-closest-centroid-assertion-with-ea">Cheaper Closest-Centroid Assertion With <code>-ea</code><a class="headerlink" href="#cheaper-closest-centroid-assertion-with-ea" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/834">#834</a></p>
+<p><strong>Description</strong></p>
+<p>With assertions enabled, <code>VectorUtil.tryClosestCentroid</code> rescanned every centroid after each
+call, which slowed PQ encoding up to 5x with the native provider. It now checks only the
+selected distance, and centroids are checked where k-means uses them for the closest-centroid
+search. Runs without <code>-ea</code> are unchanged.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="native-provider-no-longer-slows-down-on-small-vectors-and-pq-subspaces">Native Provider No Longer Slows Down on Small Vectors and PQ Subspaces<a class="headerlink" href="#native-provider-no-longer-slows-down-on-small-vectors-and-pq-subspaces" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/836">#836</a></p>
+<p><strong>Description</strong></p>
+<p>The native provider made many tiny native calls on small vectors and PQ subspaces, where each call
+costs more than the math it does. Building a 128-dimension graph with PQ in 2-float subspaces ran
+about 2x slower on native than on Panama.</p>
+<ul>
+<li>PQ diversity scoring now compares two codes straight from the codebooks, in one pass per
+  comparison, for both in-progress and saved PQ vectors. It replaces the per-subspace calls and the
+  centroid-pair table (except for subspaces of 16 floats or more; see 850), which held <code>subspaces × 256 × 257 / 2</code>
+  floats (17 MB at 128 subspaces) and was slow on Panama. Otherwise it reads one copy of the codebooks,
+  made on first use and released when the build's <code>cleanup()</code> or <code>close()</code> runs; for odd or mixed subspace widths
+  the copy is padded to one width, up to about twice the codebooks. PQ query tables read a second, transposed copy
+  that stays with the model for search (see 850). Both count in the model's <code>ramBytesUsed()</code>.</li>
+<li>k-means++ initialization computes distances in Java for subspace sizes the native update doesn't
+  handle.</li>
+<li>Native f32 similarity calls no longer create and cache a view for each freshly read vector, and
+  native vectors cache their view without locking.</li>
+</ul>
+<p>Native builds are now as fast as Panama or faster, with no dimension threshold.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="faster-pq-query-tables-for-subvectors-two-or-three-simd-vectors-wide">Faster PQ Query Tables for Subvectors Two or Three SIMD Vectors Wide<a class="headerlink" href="#faster-pq-query-tables-for-subvectors-two-or-three-simd-vectors-wide" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/842">#842</a></p>
+<p><strong>Description</strong></p>
+<p>With the Panama provider, a dot product over a slice two or three SIMD vectors wide, such as a PQ subvector, called a
+method too large for the JIT to inline. Such slices now take a small path the JIT inlines, with the same results up to
+float rounding. This extends <a href="https://github.com/datastax/jvector/pull/816">#816</a>, which covered slices exactly one
+vector wide, to 8- or 12-float subvectors on 128-bit SIMD, 16 or 24 on AVX2 and 32 or 48 on AVX-512. <code>DOT_PRODUCT</code> and
+<code>COSINE</code> tables gain; <code>EUCLIDEAN</code> tables already used a routine small enough to inline and are unchanged, as are longer
+vectors. The native provider builds each table in one native call and is not affected.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<p><strong>Notes</strong></p>
+<p>Building the PQ table for a 1024-dimension query took 13-50% less time with 32-float subvectors at 512-bit width on Ice
+Lake (8 cores) and GNR (48 cores), JDK 22 and 25, and 62% less with 16-float subvectors at 256-bit width. End to end on
+a 1M-vector dataset, single-thread PQ search ran 19% faster at 512-bit width and 3.1 times as fast at 256-bit width.
+Subvectors with a partial last vector of four or more floats on AVX2 or AVX-512 (for example 12 floats on AVX2 or 24 on
+AVX-512) now finish on narrower vectors instead of one float at a time: their tables took 18-40% less time. On Graviton4
+(ARM), PQ search with 7- and 8-float subvectors ran 26-29% faster with 8 search cores. Recall was unchanged.</p>
+<hr />
+<h3 id="steadier-panama-pq-training-and-encoding">Steadier Panama PQ Training and Encoding<a class="headerlink" href="#steadier-panama-pq-training-and-encoding" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/843">#843</a></p>
+<p><strong>Description</strong></p>
+<p>With the Panama provider on JDK 22, PQ training and encoding could run 3-15x slower in some JVMs, because the
+small-vector distance loops were sometimes compiled in a way that allocated on every distance. The Panama provider
+now runs these loops in their own methods, as the native provider does. PQ training and encoding are also 7-10%
+faster with Panama on JDK 22 and 25.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="faster-pq-graph-builds-at-every-subspace-width">Faster PQ Graph Builds at Every Subspace Width<a class="headerlink" href="#faster-pq-graph-builds-at-every-subspace-width" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/850">#850</a></p>
+<p><strong>Description</strong></p>
+<p>The native and Panama providers score PQ code pairs the same way: from a copy of the codebooks padded with zeros, so
+odd and mixed subspace widths run as fast as even ones, in one native call or one allocation-free Java loop per pair.
+Subspaces of 16 floats or more use a centroid-pair table, which is faster there; it is kept with the PQ vectors
+being built, counted in their <code>ramBytesUsed()</code>, and released when the build's <code>cleanup()</code> or <code>close()</code> runs. Builds running at the same time on one PQ model
+share the model's padded copy (see 836): one build's release makes the others recreate it, which costs time, not
+accuracy. Concurrent builds must not share one set of PQ vectors. Saved and in-progress codes both gain.
+PQ query tables are now built in one call per query from a transposed copy of the codebooks, with the query centered
+inside the kernel, on both providers.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required. To choose yourself, set <code>jvector.pq.pairScoring</code> to <code>table</code> or <code>direct</code> (default
+<code>auto</code>), or change <code>PqPairScoring</code> on <code>GraphIndexBuilderConfig</code> at runtime (JMX); it applies to PQ models created or
+loaded afterwards. An invalid property value logs a warning and uses <code>auto</code>; JMX rejects it.</p>
+<p><strong>Notes</strong></p>
+<p>On cohere-english-v3-1M (128 subspaces of 8 floats), native on-disk builds on GNR (48 cores) took 25-31 s against
+40-52 s without this change. Fixes <a href="https://github.com/datastax/jvector/issues/845">#845</a>.</p>
+<h3 id="panama-kernels-no-longer-fall-into-a-slow-mode">Panama Kernels No Longer Fall into a Slow Mode<a class="headerlink" href="#panama-kernels-no-longer-fall-into-a-slow-mode" title="Permanent link">&para;</a></h3>
+<p><strong>Description</strong></p>
+<p>With the Panama provider, some JVMs left Vector API operations as calls that put every vector on the heap, so the same
+build or search ran up to about 2x slower in one JVM than in the next. The PQ query table, PQ code-pair scoring, NVQ
+scores, exact dot products and squared distances, and INT8 dot products now keep their vectors in registers: each kernel
+does its whole job in one method compiled on its own, names its vector species directly, calls <code>lanewise</code> at its own
+call sites, and states a vector's exact class where a store needs it, so a process that mixes vector sizes is far less
+likely to change how the kernels compile. Scores are unchanged, except that the one-call PQ query table
+adds its terms in a different order, so some entries differ in their last bits on both providers. Tables are built
+per query and never stored, and only results already tied within float rounding can swap, so recall is unaffected.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<h3 id="faster-pq-training">Faster PQ Training<a class="headerlink" href="#faster-pq-training" title="Permanent link">&para;</a></h3>
+<p><strong>Description</strong></p>
+<p>PQ training and bulk encoding now work on blocks of points, one dimension per row, so every subspace width runs the
+same code. On GNR (48 cores) with Panama, a 261-subspace PQ trained in 1.7 s instead of 4.6 s, and anisotropic training
+ran 25-60x faster.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<h3 id="faster-ash-with-the-panama-provider">Faster ASH with the Panama Provider<a class="headerlink" href="#faster-ash-with-the-panama-provider" title="Permanent link">&para;</a></h3>
+<p><strong>Description</strong></p>
+<p>The Panama provider now scores ASH the way the native provider does: whole fused neighborhoods in one call (nibble
+codes and INT8 field blocks), all rows of a symmetric comparison in one call, query projection for a whole batch of
+queued queries in one call, and INT8 and FP16 query projection on request. On mpnet 1M with 2-bit codes, Panama
+queries ran 49-102% faster and builds 9% faster on GNR (48 cores). The native provider remains faster and is
+recommended for ASH.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required. On JDK 21 and later, <code>jvector.ash.queryProjection=int8</code> or <code>fp16</code> selects those
+projections on Panama; <code>auto</code> keeps FP32 there.</p>
+<hr />
+<h3 id="faster-steadier-pq-graph-construction">Faster, Steadier PQ Graph Construction<a class="headerlink" href="#faster-steadier-pq-graph-construction" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/858">#858</a></p>
+<p><strong>Description</strong></p>
+<p>Building a graph over PQ-compressed vectors prunes each node's neighbors for diversity, scoring each candidate against
+up to a few dozen selected neighbors. Each score used to read both codes' centroids from the codebooks, and its speed
+depended on where the codebooks landed in memory, so the same build could run at one of two speeds from one JVM to the
+next. Diversity scoring now decodes each candidate and neighbor once per prune into rows of dense floats and compares
+rows, in 64-byte-aligned off-heap memory on JDK 22 and later (JDK 20 and 21 use heap rows). On cohere-english-v3 (1M vectors), complete construction
+is 8% faster with the native provider and 15% faster with the Java Vector API provider on GNR (48 cores), and 25%
+faster with the native provider on Ice Lake (32 cores); build times no longer vary with memory placement. It covers dot
+product, cosine and Euclidean similarity when the widest subspace is 3 to 8 floats, including mixed widths, or every
+subspace is 12 floats; other layouts are unchanged.
+Recall is unchanged; a few near-ties per million prunes may resolve differently.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<p><strong>Notes</strong></p>
+<p>Each building thread keeps one scratch area for decoded rows (about 0.25–1.5 MB), off-heap on JDK 22 and later. All
+indexes and layouts it builds share it, it is released when the builds that use it are cleaned up or closed, and it is
+not counted in <code>ramBytesUsed</code>. Diversity scoring allocates nothing per comparison.</p>
+<p>Builds that run at the same time may share a PQ model but not one set of PQ vectors. When builds on one model overlap
+and one finishes first, the other keeps its copy of the padded codebooks (about 1–5 MB) until it ends, while the model
+may make a new one; that extra copy is not counted in the model's <code>ramBytesUsed</code>.</p>
+<hr />
+<h3 id="pq-cosine-queries-no-longer-copy-the-query">PQ Cosine Queries No Longer Copy the Query<a class="headerlink" href="#pq-cosine-queries-no-longer-copy-the-query" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/862">#862</a></p>
+<p><strong>Description</strong></p>
+<p>PQ searches with COSINE similarity no longer make a centered copy of each query. As with DOT_PRODUCT and EUCLIDEAN,
+the query is centered inside the kernel that builds its score table, and its magnitude is computed without a copy.
+This removes a per-query allocation, which in some JVMs also included vector operations left uncompiled when the
+search was called from deep in a caller's stack.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="faster-native-bulk-scoring">Faster Native Bulk Scoring<a class="headerlink" href="#faster-native-bulk-scoring" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/866">#866</a></p>
+<p><strong>Description</strong></p>
+<p>The native provider now scores bulk similarity calls (<code>VectorSimilarityFunction.compare(q, targets, count, results)</code>,
+used by exact search and graph builds since #819) two targets per native call instead of one. The new kernels share
+the loads of the query between the two targets and return exactly the scores of the single-pair kernels, so search
+results and built graphs are unchanged. The call allocates nothing, and the fused kernels run on every x86 tier,
+AVX2 included. On AVX-512, vectors of 128 dimensions or fewer keep one target per call, where native already matched
+Panama.</p>
+<p>On a Xeon Platinum 8375C, against the previous native provider with identical recall, search throughput was:</p>
+<table>
+<thead>
+<tr>
+<th>Dataset</th>
+<th>AVX-512</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>sift-128, euclidean</td>
+<td>unchanged (one target per call)</td>
+</tr>
+<tr>
+<td>mpnet 768-d, 1M, dot product</td>
+<td>+3.5% to +6.6%</td>
+</tr>
+<tr>
+<td>Cohere 1024-d, 1M, dot product</td>
+<td>+5.5% to +10.3%</td>
+</tr>
+<tr>
+<td>cap 1536-d, 1M, dot product</td>
+<td>+5.0% to +11.2%</td>
+</tr>
+<tr>
+<td>Cohere 1024-d, 100k, cosine</td>
+<td>+11%</td>
+</tr>
+</tbody>
+</table>
+<p>Native search remains 4–12% behind Panama at 768 dimensions and above, and level with it for sift-128 on AVX-512. Related:
+<a href="https://github.com/datastax/jvector/issues/771">#771</a>, <a href="https://github.com/datastax/jvector/issues/821">#821</a>.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="resumed-searches-skip-nodes-already-expanded">Resumed Searches Skip Nodes Already Expanded<a class="headerlink" href="#resumed-searches-skip-nodes-already-expanded" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/867">#867</a></p>
+<p><strong>Description</strong></p>
+<p><code>GraphSearcher.resume()</code> re-expanded the nodes the previous call had evicted, re-reading their neighbor lists although all their neighbors were already visited. On an on-disk graph it now skips those expansions. Results are unchanged; resumes do less work, most when <code>rerankK</code> is well above the number of results requested, as in Cassandra. <code>SearchResult</code> expansion counts for resumes drop accordingly.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required. A custom <code>ImmutableGraphIndex.View</code> whose neighbor lists cannot change can opt in by returning true from <code>neighborsAreFixed()</code>.</p>
+<hr />
+<h3 id="pq-models-keep-one-copy-of-their-codebooks">PQ Models Keep One Copy of Their Codebooks<a class="headerlink" href="#pq-models-keep-one-copy-of-their-codebooks" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/869">#869</a></p>
+<p><strong>Description</strong></p>
+<p>A PQ model that served searches kept two copies of its codebooks: the original layout and the transposed copy its
+query tables read. It now keeps only the transposed copy, which saves 256 × dimensions floats per searched model
+(1.5 MB at 1,536 dimensions, about 450 MB for 300 such models). Encoding reads the transposed copy directly with a new
+nearest-centroid kernel on the Panama, native and scalar providers, so <code>encodeTo</code> is also faster: on a 1M-vector,
+384-dimension dataset on Ice Lake (32 cores), 1.6–12x faster on one thread and about 2.1–2.4x faster on all cores.
+Bulk encoding, query tables, scans and graph builds are as fast as before or faster. Codes and the file format are
+unchanged.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<p><strong>Notes</strong></p>
+<p><code>ProductQuantization.getCodebookVector(m)</code> now returns a new copy of that subspace's codebook on each call. Outside a
+graph build, <code>ProductQuantization.decode</code> reads the transposed copy: 5–20% slower with 4-dimension subspaces (16x) on
+the Panama and scalar providers (native is even or faster), and 1.6x (Panama) to 2.2x (native) slower with 8-dimension
+subspaces (32x). Builds, compaction and searches do not call it. <code>write</code> transposes the codebooks once, well under 1 ms
+per model. See <a href="https://github.com/datastax/jvector/blob/main/UPGRADING.md">UPGRADING.md</a>.</p>
+<p><code>PQVectors.scoreFunctionFor</code> also reads the transposed copy outside builds; <code>-Djvector.pq.rowMajorScoreFunction=true</code>
+restores contiguous centroid reads at the cost of a second codebook copy per model. Use <code>precomputedScoreFunctionFor</code>
+for more than a few scores per query.</p>
+<hr />
+<h3 id="pq-query-tables-follow-open-searches">PQ Query Tables Follow Open Searches<a class="headerlink" href="#pq-query-tables-follow-open-searches" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/870">#870</a></p>
+<p><strong>Description</strong></p>
+<p>PQ query tables (subspaces × 256 floats, 192 KB at 192 subspaces) were kept per model and per thread, so each thread
+held one for every index it had ever searched until the thread exited. A score function now borrows its table, and
+any fused-PQ neighbor codes, when it is created and gives them back when its search ends. Each thread keeps its free
+buffers for reuse, so a warm thread allocates nothing per query, and the tables held match the most searches each
+thread has had open at once. With 300 indexes at 1,536 dimensions, 32 search threads and queries that read 20
+indexes, that is about 120 MB instead of about 1.8 GB. NVQ reranking now uses one per-thread vector for all indexes
+of the same shape.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required for code that closes its <code>GraphSearcher</code> or reuses it.</p>
+<p>A search ends at the new <code>GraphSearcher.endSearch()</code>, at the searcher's next search with another score provider, or at
+<code>close()</code>, and its score functions must not be used afterwards. That was never supported: since 0.9.3 a score function
+kept past its search could silently return wrong scores once another query on the same index ran on that thread. A
+search or resume started with one now throws <code>IllegalStateException</code>.</p>
+<p>Code that keeps a search open for <code>resume()</code> should call <code>endSearch()</code> when done, and code that uses a PQ score
+function outside a <code>GraphSearcher</code> should call <code>ScoreFunction.release()</code>, or each call allocates a new table.</p>
+<p><strong>Notes</strong></p>
+<p>See <a href="../../../search-lifetime/">Query tables and search lifetime</a> for before-and-after examples, and
+<a href="https://github.com/datastax/jvector/blob/main/UPGRADING.md">UPGRADING.md</a>.</p>
+<hr />
+<h3 id="faster-repair-when-pruning-strands-many-nodes">Faster Repair When Pruning Strands Many Nodes<a class="headerlink" href="#faster-repair-when-pruning-strands-many-nodes" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/874">#874</a></p>
+<p><strong>Description</strong></p>
+<p>When pruning strands many nodes, most of the repair in <code>GraphIndexBuilder.cleanup()</code> went to deciding, one orphan at a
+time on one thread, which edge each node taking a new edge gives up. Those decisions only read the graph, so they now
+run in parallel with the repair's searches. Edges are still added one orphan at a time, and a decision is used only
+while the node it was made for has taken no other edge, so the repair keeps its guarantees: every node reachable, the
+maximum degree kept, and no edge removed that another node needs to stay reachable. On a 1M-vector graph with PQ build
+scores and 16,223 unreachable nodes, the repair fell from 8-13 s to about 3 s on Granite Rapids (48 cores), with the
+same number of repaired nodes found by a search for their own vector and the same recall.</p>
+<p>On JDK 24 and later, the common <code>ForkJoinPool</code>, which <code>GraphIndexBuilder</code> uses by default, clears its threads'
+<code>ThreadLocal</code>s between tasks, so PQ scoring rebuilt its per-thread query tables and decode vectors again and again
+(about 800 MB per repair in the case above on JDK 25). They are now held per thread by the PQ model and the PQ build
+score provider, in the new <code>io.github.jbellis.jvector.util.ThreadScratch</code>, which keeps a thread's value across tasks
+and drops the values of threads that have exited.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required. The repair can still be turned off with <code>-Djvector.reconnectOrphans=false</code>.</p>
+<hr />
+<h2 id="bug-fixes-and-issue-resolutions">Bug Fixes and Issue Resolutions<a class="headerlink" href="#bug-fixes-and-issue-resolutions" title="Permanent link">&para;</a></h2>
+<h3 id="fused-search-with-a-score-function-from-another-view">Fused Search with a Score Function from Another View<a class="headerlink" href="#fused-search-with-a-score-function-from-another-view" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/831">#831</a></p>
+<p><strong>Description</strong></p>
+<p>A fused score function (ASH or PQ) created from one <code>OnDiskGraphIndex</code> view and searched with another
+could pair a node's neighbor scores with another node's neighbor list, changing search results. The
+searching view now loads the node's own neighbors. Batch scoring no longer throws <code>NullPointerException</code>
+in graph builds over 1-bit or non-SIMD streaming ASH vectors, or with <code>ASHVectors.blockScorerFor(query)</code>.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="resumed-searches-return-nodes-tied-at-the-cutoff">Resumed Searches Return Nodes Tied at the Cutoff<a class="headerlink" href="#resumed-searches-return-nodes-tied-at-the-cutoff" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/846">#846</a></p>
+<p><strong>Description</strong></p>
+<p>When a search's <code>rerankK</code> results were full, a node that scored exactly the same as the worst result was neither
+kept in the results nor saved for <code>GraphSearcher.resume()</code>, so no later resume could return it. Exact ties are common
+with duplicate vectors, with COSINE and vectors that point the same way, and with quantized scores, so resuming
+until no results remain could silently miss nodes. Such nodes are now saved, and a resume returns them. With adaptive
+stopping enabled, nodes expanded below the cutoff are saved the same way. Results of <code>search()</code> itself are unchanged.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<p><strong>Notes</strong></p>
+<p>Fixes <a href="https://github.com/datastax/jvector/issues/844">#844</a>.</p>
+<hr />
+<h3 id="searches-resumes-and-compaction-keep-negative-dot_product-scores">Searches, Resumes and Compaction Keep Negative DOT_PRODUCT Scores<a class="headerlink" href="#searches-resumes-and-compaction-keep-negative-dot_product-scores" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/848">#848</a></p>
+<p><strong>Description</strong></p>
+<p>DOT_PRODUCT scores are <code>(1 + dot) / 2</code>, negative for vectors that are not unit length when the dot product is below -1. <code>GraphSearcher.resume(additionalK, rerankK)</code>, the rerank floor of <code>GraphSearcher.search(scoreProvider, topK, threshold, acceptOrds)</code>, the static <code>GraphSearcher.search(queryVector, topK, rerankK, ...)</code> and the searches in <code>OnDiskGraphIndexCompactor</code> used 0 and dropped such nodes: resumes never returned them, searches with a reranker returned one result, and compaction could leave a node without edges to its best matches. They now use negative infinity, as the graph builder and the hierarchy descent already did. <code>resume(additionalK, rerankK)</code> also now applies the threshold of the search it continues, for every similarity function: resuming a threshold search no longer returns nodes below the threshold. With exact scoring, COSINE, EUCLIDEAN and unit-length DOT_PRODUCT top-k searches are unaffected; with compressed scoring (PQ or ASH), results can change slightly where approximate scores fall below 0. The docs, tutorials, examples and benchmark harnesses now pass <code>Float.NEGATIVE_INFINITY</code> when no threshold is wanted.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="close-all-thread-local-vector-copies-after-a-cleanup-failure">Close all thread-local vector copies after a cleanup failure<a class="headerlink" href="#close-all-thread-local-vector-copies-after-a-cleanup-failure" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/849">#849</a></p>
+<p><strong>Description</strong></p>
+<p>When one vector copy threw during cleanup, the supplier skipped the remaining copies and kept its cache. Closing the supplier now attempts to close every cached copy and clears the cache. If any copy throws an <code>Error</code>, the supplier rethrows the first <code>Error</code>. Otherwise, it rethrows the first exception. It retains other failures as suppressed exceptions.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<p><strong>Notes</strong></p>
+<p>The supplier creates fresh copies on reuse. If only cleanup fails, the graph build propagates unchecked failures directly and wraps a checked exception in <code>RuntimeException</code>. If a graph build and its cleanup both fail, the build failure remains primary and the cleanup failure is suppressed. See <a href="https://github.com/datastax/jvector/issues/764">#764, section 2</a>.</p>
+<hr />
+<h3 id="concurrent-inserts-into-mutable-bq-vectors">Concurrent Inserts into Mutable BQ Vectors<a class="headerlink" href="#concurrent-inserts-into-mutable-bq-vectors" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/851">#851</a></p>
+<p><strong>Description</strong></p>
+<p><code>MutableBQVectors</code> could lose codes or undercount when several threads called <code>encodeAndSet</code> or <code>setZero</code> at
+once. Inserts are now thread-safe, as in <code>MutablePQVectors</code>. <code>setZero</code> now stores a code of the right length
+(it was 8× too long), and invalid ordinals throw <code>IllegalArgumentException</code>.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="pq-refinement-and-compaction-keep-the-anisotropic-threshold">PQ Refinement and Compaction Keep the Anisotropic Threshold<a class="headerlink" href="#pq-refinement-and-compaction-keep-the-anisotropic-threshold" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/856">#856</a></p>
+<p><strong>Description</strong></p>
+<p><code>ProductQuantization.refine(ravv)</code> and the PQ retrain during compaction refined every model unweighted, so a PQ
+trained with an anisotropic threshold became an unweighted one. Both now keep the model's threshold, and
+<code>ProductQuantization.getAnisotropicThreshold()</code> returns it. Unweighted models, the default, are unaffected.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<p><strong>Notes</strong></p>
+<p>Refining or compacting an anisotropic model runs anisotropic k-means rounds, so it takes longer than before.
+Compacting an anisotropic PQ sidecar to an output version below 3 now fails before any work, since those
+formats cannot store the threshold; it used to write an unweighted sidecar.</p>
+<hr />
+<h3 id="binary-quantization-reconstruction-error-at-the-least-squares-scale">Binary Quantization Reconstruction Error at the Least-Squares Scale<a class="headerlink" href="#binary-quantization-reconstruction-error-at-the-least-squares-scale" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/857">#857</a></p>
+<p><strong>Description</strong></p>
+<p><code>BinaryQuantization.reconstructionError</code> compared the original vector with 0/1 bits, so it measured
+the gap to an unscaled code rather than what the stored signs lose. It now scales each sign by the
+mean absolute component of the vector, the least-squares scale for a sign-only code, and reports the
+error at the best scale for the stored signs. Reported BQ errors drop a lot (from about 0.38 to about
+0.01 for 32-dimensional unit vectors), so they can't be compared with numbers from earlier releases.
+The scale isn't stored, so this is a best case and isn't comparable with the decoded error PQ and NVQ
+report. Fixes #855.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="alpha-loosens-the-diversity-check-for-negative-dot_product-scores">Alpha Loosens the Diversity Check for Negative DOT_PRODUCT Scores<a class="headerlink" href="#alpha-loosens-the-diversity-check-for-negative-dot_product-scores" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/860">#860</a></p>
+<p><strong>Description</strong></p>
+<p>DOT_PRODUCT scores are <code>(1 + dot) / 2</code>, negative for vectors that are not unit length when the dot product is below -1. The neighbor diversity check pruned a candidate when a selected neighbor's similarity to it exceeded <code>score * alpha</code>; for a negative score that threshold is lower than the score, so alpha above 1 made the check stricter and had no effect on such candidates. Graph construction and compaction now divide a negative score by alpha, so alpha loosens the check for every score, as in Vamana's RobustPrune. EUCLIDEAN, COSINE and unit-length DOT_PRODUCT graphs are unchanged.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="unreachable-nodes-are-reconnected-after-cleanup">Unreachable Nodes Are Reconnected After cleanup()<a class="headerlink" href="#unreachable-nodes-are-reconnected-after-cleanup" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/863">#863</a></p>
+<p><strong>Description</strong></p>
+<p>Pruning during a build can drop a node's last incoming edge, leaving it unreachable from the entry node, so no
+search can return it. <code>GraphIndexBuilder.cleanup()</code> now finds such nodes in every layer and gives each new
+incoming edges, and edges back out, without removing any edge another node needs to stay reachable, without
+exceeding the maximum degree, and without moving any node between layers. It works for every build score type,
+flat and hierarchical. At 1M vectors it adds about 0.2–0.6 s to <code>cleanup()</code> at the default overflow, and more
+when pruning strands many nodes.</p>
+<p><strong>How to Enable</strong></p>
+<p>Enabled by default. To turn it off, set <code>-Djvector.reconnectOrphans=false</code>, or call
+<code>GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)</code> before creating a builder. This setting is
+experimental.</p>
+<p><strong>Notes</strong></p>
+<p>Fixes <a href="https://github.com/datastax/jvector/issues/804">#804</a>.</p>
+<hr />
+<h3 id="panama-kernels-no-longer-fall-back-to-allocating-code-in-some-jvms">Panama Kernels No Longer Fall Back to Allocating Code in Some JVMs<a class="headerlink" href="#panama-kernels-no-longer-fall-back-to-allocating-code-in-some-jvms" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/869">#869</a></p>
+<p><strong>Description</strong></p>
+<p>Several Panama (Vector API) kernels passed scalars to vector operations or converted vectors without naming the
+result shape. Those calls run through methods that every vector shape shares, and some JVMs compiled them into
+their slow, allocating Java fallback, so the same build could run fast in one JVM and slow in the next. PQ search,
+NVQ encoding and reranking, PQ pair tables, anisotropic k-means and the ASH kernels now use vector constants and
+named conversion shapes, so they compile to vector instructions in every JVM. Exact float cosine and ASH encoding
+no longer fall back either. Results are unchanged. On a
+1M-vector, 768-dimension dataset (fused PQ graph, NVQ reranking) on Ice Lake (32 cores), index writes no longer
+slow down in some JVMs (6.3–6.5 s in every JVM, against up to 65 s before), and allocation in vector code
+during the index write and searches falls by about 99%.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="inserts-stay-connected-when-the-entry-node-is-deleted">Inserts Stay Connected When the Entry Node Is Deleted<a class="headerlink" href="#inserts-stay-connected-when-the-entry-node-is-deleted" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/872">#872</a></p>
+<p><strong>Description</strong></p>
+<p>An insert's descent through the upper layers of a hierarchical graph accepted only live nodes, while searches pass through deleted ones. Deleting the graph's entry node while inserts continued could leave every later insert without neighbors when the entry was alone on its top layer. Inserts now pass through deleted nodes in the upper layers, as searches do, until cleanup removes them.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<h3 id="graph-builders-count-their-per-thread-scratch">Graph Builders Count Their Per-Thread Scratch<a class="headerlink" href="#graph-builders-count-their-per-thread-scratch" title="Permanent link">&para;</a></h3>
+<p><strong>Description</strong></p>
+<p><code>GraphIndexBuilder.ramBytesUsed()</code> now includes each inserting thread's searcher and neighbor arrays, which the builder keeps for its life. Streaming indexes also count their running mean, codes being encoded before they are published, and each searching thread's searcher, and their searches give back a search's scratch when it returns. Callers that budget memory by these values see somewhat higher, accurate figures.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<h3 id="1-bit-ash-scoring-no-longer-slows-down-after-other-quantization-runs">1-bit ASH Scoring No Longer Slows Down After Other Quantization Runs<a class="headerlink" href="#1-bit-ash-scoring-no-longer-slows-down-after-other-quantization-runs" title="Permanent link">&para;</a></h3>
+<p><strong>Description</strong></p>
+<p>When 1-bit ASH scoring was first compiled after other vector work (such as a PQ build) in the same JVM, its masked additions put every vector on the heap: the kernel ran up to 35 times slower and allocated heavily, with the Panama provider and also with the native provider, which uses the same kernel. The kernels now state their vectors' and masks' exact types, so they compile to vector instructions in every JVM.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<h3 id="the-panama-vector-api-is-used-from-java-21">The Panama Vector API Is Used from Java 21<a class="headerlink" href="#the-panama-vector-api-is-used-from-java-21" title="Permanent link">&para;</a></h3>
+<p><strong>Description</strong></p>
+<p>Java 20's compiler miscompiles some Vector API operations: a gather in fused-PQ cosine scoring could read a garbage address and crash the JVM. JVector now selects the Panama provider from Java 21, and Java 20 uses the scalar provider. Java 21 and newer are unchanged.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="bytesequence-copies-reads-and-writes-of-slices">ByteSequence Copies, Reads and Writes of Slices<a class="headerlink" href="#bytesequence-copies-reads-and-writes-of-slices" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/882">#882</a></p>
+<p><strong>Description</strong></p>
+<p><code>ByteSequence.copyFrom</code>, <code>VectorTypeSupport.readByteSequence</code> and <code>VectorTypeSupport.writeByteSequence</code> now handle
+slices and partial ranges. A partial copy with the native provider, a copy from a slice into an array sequence, and
+reading into or writing an array slice (for example through <code>OnDiskGraphIndex.View.getByteVectorInto</code>) no longer
+throw, and a copy can no longer read or write past the end of an array slice.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="streaming-indexes-no-longer-over-report-heap-while-their-codes-are-filled">Streaming Indexes No Longer Over-Report Heap While Their Codes Are Filled<a class="headerlink" href="#streaming-indexes-no-longer-over-report-heap-while-their-codes-are-filled" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/883">#883</a></p>
+<p><strong>Description</strong></p>
+<p>After training, a PQ, ASH or AINT8 streaming index fills in the codes of the nodes already in its graph in the background. A memory recount during that window charged all of the storage the codes had allocated, including room that later inserts fill and report again, so the index could report more heap than it holds for the rest of its life: up to about one chunk of 1,024 codes, about 0.8 MB for 768-dimension AINT8 vectors. During the fill the index now charges the model and one code per graph node, as it does once the codes are published. Reports were only ever too high, so this was not an out-of-memory risk.</p>
+<p><strong>Notes</strong></p>
+<p>No API change; the insert path is unchanged.</p>
+<hr />
+<h3 id="refused-graph-writes-no-longer-leave-their-file-open">Refused Graph Writes No Longer Leave Their File Open<a class="headerlink" href="#refused-graph-writes-no-longer-leave-their-file-open" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/884">#884</a></p>
+<p><strong>Description</strong></p>
+<p>A graph writer builder given a path (<code>OnDiskGraphIndexWriter.Builder</code>, <code>OnDiskParallelGraphIndexWriter.Builder</code> and <code>RandomAccessOnDiskGraphIndexWriter.Builder</code>) opened its file when constructed, so when <code>build()</code> refused the settings (a feature the version does not support, page alignment, a similarity mismatch, gaps below version 4) the file stayed open with nothing able to close it. These builders now open their file in <code>build()</code>, once the settings are checked, and close it if the writer is refused, so a refused build opens no file and the builder can be built again. A file that cannot be opened is now reported by <code>build()</code> instead of the constructor. Builders given a <code>RandomAccessWriter</code> are unchanged.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h3 id="blas-thread-limit-works-with-openmp-openblas-tests-and-ci-cover-each-blas-library">BLAS Thread Limit Works with OpenMP OpenBLAS; Tests and CI Cover Each BLAS Library<a class="headerlink" href="#blas-thread-limit-works-with-openmp-openblas-tests-and-ci-cover-each-blas-library" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/885">#885</a></p>
+<p><strong>Description</strong></p>
+<p>With OpenBLAS built with OpenMP (for example Ubuntu's <code>libopenblas0-openmp</code>), ASH training's BLAS thread limit had no effect: before version 0.3.34 such a build resets its thread count to the calling thread's OpenMP count on every call, so training without an executor ran on every core. The native provider now sets the calling thread's OpenMP count with that build, as it sets MKL's per-thread count.</p>
+<p>Streaming indexes recount their memory four times per doubling up to 4,096 vectors, so the heap reported by <code>add()</code> no longer briefly falls below what the index holds.</p>
+<p><code>NativeBlasThreadsTest</code> checked that ASH training without an executor uses one BLAS thread by counting the native threads started during training. OpenBLAS starts its whole idle thread pool when the library loads, so the test failed on hosts whose system BLAS is OpenBLAS even though training ran on one thread. The test now loads the library first and counts the native threads that use CPU during training, and it runs on machines with 4 or more CPUs instead of 16.</p>
+<p>CI ran without a native BLAS, so ASH training was tested only with netlib's Java fallback. A new Unit Test CI job runs the full suite with the native provider against OpenBLAS (pthread and OpenMP builds) and MKL, and checks that the BLAS thread tests ran.</p>
+<p><code>TestStreamingTrainedIndexes.aWarmIndexStartsWithTheModelAndNeverTrains</code> compared streamed and one-pass recall over 40 queries, so its 0.05 margin was two queries and concurrent builds sometimes missed it. It now measures recall over 200 queries and checks exact results on the first 40, as before; the margin is unchanged.</p>
+<p><strong>Notes</strong></p>
+<p>Users of OpenBLAS built with OpenMP get the intended BLAS thread count during ASH training; other configurations are unchanged.</p>
+<hr />
+<h2 id="documentation-and-tutorials">Documentation and Tutorials<a class="headerlink" href="#documentation-and-tutorials" title="Permanent link">&para;</a></h2>
+<h3 id="note-that-rambytesused-can-grow-after-load">Note That <code>ramBytesUsed()</code> Can Grow After Load<a class="headerlink" href="#note-that-rambytesused-can-grow-after-load" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/832">#832</a></p>
+<p><strong>Description</strong></p>
+<p>Document that <code>ramBytesUsed()</code> counts caches created after loading, such as the PQ
+cosine table, so its value can grow while an index is open. A caller that adds
+the value when it opens an index must subtract that same value at close, not a
+fresh read. See <a href="../../../retained-memory-accounting/">retained memory accounting</a>.</p>
+<p><strong>How to Enable</strong></p>
+<p>No configuration is required.</p>
+<hr />
+<h2 id="testing-enhancements">Testing Enhancements<a class="headerlink" href="#testing-enhancements" title="Permanent link">&para;</a></h2>
+<h3 id="steadier-ash-on-disk-recall-test">Steadier ASH On-Disk Recall Test<a class="headerlink" href="#steadier-ash-on-disk-recall-test" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/853">#853</a></p>
+<p><strong>Description</strong></p>
+<p><code>TestASHMetricMatrix</code> checks on-disk search recall with 75 queries instead of 6. With 6 queries the check failed
+now and then: landmark k-means picks different landmarks on each run, and so few queries made recall swing with
+them. No recall bar changed. Each query's exact top 10 is now computed once, which keeps the added test time small.</p>
+<p><strong>Notes</strong></p>
+<p>Tests only; no client impact.</p>
+<hr />
+<h3 id="exact-reconstruction-error-checks-for-pq-bq-and-nvq">Exact Reconstruction-Error Checks for PQ, BQ and NVQ<a class="headerlink" href="#exact-reconstruction-error-checks-for-pq-bq-and-nvq" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/854">#854</a></p>
+<p><strong>Description</strong></p>
+<p><code>TestReconstructionError</code> compared errors on two random samples and required their ratio to stay near 1. A wrong
+error value cancels out of that ratio, so the test could not catch one, and the limits failed now and then on
+random seeds. The NVQ test also called the BQ helper. Each compressor's error is now recomputed from its stored
+codes and must match within float rounding. For PQ the test also checks that each code is the nearest centroid
+when no anisotropic weighting is used. The checks no longer depend on the random seed, and the NVQ check runs on
+every vectorization provider and ISA.</p>
+<p><strong>Notes</strong></p>
+<p>Tests only; no client impact.</p>
+<hr />
+<h3 id="tie-aware-pq-encoding-tests">Tie-Aware PQ Encoding Tests<a class="headerlink" href="#tie-aware-pq-encoding-tests" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/865">#865</a></p>
+<p><strong>Description</strong></p>
+<p>Bulk encoding of in-memory vectors and one-at-a-time encoding can pick different centroids when two are equally
+near within float rounding. Several PQ tests required identical codes and failed now and then. They now accept
+a different code only where both centroids are nearest within rounding, check each store's scores against its
+own codes, and compare scores from identical codes within one rounding step.</p>
+<p><strong>Notes</strong></p>
+<p>Tests only; no client impact.</p>
+<hr />
+<h3 id="seed-independent-aint8-recall-and-in-place-training-tests">Seed-Independent AINT8 Recall and In-Place Training Tests<a class="headerlink" href="#seed-independent-aint8-recall-and-in-place-training-tests" title="Permanent link">&para;</a></h3>
+<p><strong>PR:</strong> <a href="https://github.com/datastax/jvector/pull/881">#881</a></p>
+<p><strong>Description</strong></p>
+<p><code>TestAffineInt8Vectors.testBulkBuildFindsTheNearestNeighbors</code> required recall@10 of at least 0.9 on random vectors. On some seeds a graph built and searched with exact scores also stays below 0.9, so the test failed now and then regardless of AINT8. It now builds both graphs on one thread and requires AINT8 recall within 0.05 of the exact-score graph's, over 100 queries instead of 30. <code>StreamingInPlaceTest</code> checked that a trained index was still training right after reaching its training count; background training can finish first on a fast machine, so the check now also accepts a trained model.</p>
+<p><strong>Notes</strong></p>
+<p>Tests only; no client impact.</p>
+<hr />
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      <script id="__config" type="application/json">{"base": "../../..", "features": ["navigation.sections", "navigation.top", "navigation.footer", "search.suggest", "search.highlight", "content.code.copy", "content.action.edit"], "search": "../../../assets/javascripts/workers/search.d50fe291.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": ["latest", "dev"], "provider": "mike"}}</script>
+    
+    
+      <script src="../../../assets/javascripts/bundle.13a4f30d.min.js"></script>
+      
+    
+  </body>
+</html>
