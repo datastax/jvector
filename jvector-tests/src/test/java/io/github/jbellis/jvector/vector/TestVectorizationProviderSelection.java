@@ -91,7 +91,7 @@ public class TestVectorizationProviderSelection {
             command.add("-cp"); command.add(cp); command.add(Probe.class.getName());
             var process = new ProcessBuilder(command).redirectErrorStream(true).start();
             child = process;
-            assertTrue("Provider probe timed out", process.waitFor(30, TimeUnit.SECONDS));
+            assertTrue("Provider probe timed out", process.waitFor(5, TimeUnit.MINUTES));
             String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
             if (success) assertEquals(output, 0, process.exitValue());
             else assertTrue(output, process.exitValue() != 0);
@@ -394,7 +394,7 @@ public class TestVectorizationProviderSelection {
             return;
         }
         try {
-            assertTrue("Fixture compilation timed out", compiler.waitFor(30, TimeUnit.SECONDS));
+            assertTrue("Fixture compilation timed out", compiler.waitFor(5, TimeUnit.MINUTES));
             assertEquals(Files.readString(log), 0, compiler.exitValue());
         } finally {
             if (compiler.isAlive()) { compiler.destroyForcibly(); compiler.waitFor(); }

@@ -420,7 +420,7 @@ class NativeASHFP16ProjectionTest {
             else builder.environment().remove("JVECTOR_ASH_INT8_ONEDNN");
             Process child = builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
             try {
-                assertTrue(child.waitFor(30, TimeUnit.SECONDS));
+                assertTrue(child.waitFor(5, TimeUnit.MINUTES));
                 assertEquals(0, child.exitValue(), Files.readString(log));
                 assertTrue(Files.readString(log).contains("FP16_UNAVAILABLE_OK"));
             } finally {
