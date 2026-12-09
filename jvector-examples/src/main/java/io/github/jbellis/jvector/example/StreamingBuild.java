@@ -229,7 +229,13 @@ final class StreamingBuild implements IndexBuildStrategy {
                 scores -> GraphBuilderFactory.forCompressed(scores, dimension, build);
         if (params instanceof CompressorParameters.ASHParameters) {
             var ash = (CompressorParameters.ASHParameters) params;
+            // A cold index trains a single-landmark model, so a config asking for more would be mislabeled.
+            if (coldStartSize > 0 && ash.landmarkCount() != 1) {
+                throw new IllegalArgumentException("A cold-start ASH streaming build trains a model with one landmark:"
+                        + " use landmarkCount 1, or coldStartSize 0");
+            }
             var options = new StreamingASHIndex.Options();
+            options.optimizer = ash.optimizer();
             if (coldStartSize > 0) options.trainingCount = coldStartSize;
             // The written index keeps the codes, so an index that never reached its training count trains at the flush.
             options.finishModelAtFlush = true;

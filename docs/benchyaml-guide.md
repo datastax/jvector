@@ -81,7 +81,8 @@ settings; a `None` index is searched with `search.compression`.
   arrived it trains its own model in the background on a sample of them,
   encodes every vector and switches to its codes without rebuilding the graph,
   while vectors keep arriving. Trainings of different indexes run one at a
-  time.
+  time. An ASH cold start trains with the entry's `optimizer` and always one
+  landmark, so it requires `landmarkCount: 1` (or no `landmarkCount`).
 - **None.** Each vector is added to the graph with exact scores.
 - **The model is fixed** for the life of the index; it is never retrained or
   refined.

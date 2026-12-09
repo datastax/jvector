@@ -290,6 +290,32 @@ change. Compute-bound search runs best with one worker per physical core. Search
 that waits on storage needs more queries in flight than cores; see
 [Building and serving larger-than-memory indexes](larger-than-memory-indexes.md#serving-queries).
 
+### Native BLAS and LAPACK
+
+ASH training calls BLAS and LAPACK through netlib-java (`dev.ludovic.netlib`),
+which uses the system libraries when it can load them and otherwise falls back
+to Java implementations, logging only `Failed to load implementation from:
+dev.ludovic.netlib.blas.JNIBLAS` (and the same for `JNILAPACK`). The fallback is
+correct but slow, and ITQ training time grows steeply with the projected
+dimensions: on the Java fallback, a 1,024-dimension dataset took 836 s to train
+at 1,014 projected dimensions, and 768-dimension datasets about 95 s at 499.
+Install native libraries on any host that trains ASH models.
+
+- **Linux (x86-64 and aarch64).** netlib loads `libblas.so.3` and
+  `liblapack.so.3`. Install OpenBLAS, which provides both (on Debian and Ubuntu,
+  `apt install libopenblas0`), or point netlib at another library with
+  `-Ddev.ludovic.netlib.blas.nativeLib=<name>` and
+  `-Ddev.ludovic.netlib.lapack.nativeLib=<name>` (or `nativeLibPath` for a full
+  path), for example MKL's `libmkl_rt.so`. The reference `libblas3` and
+  `liblapack3` packages also load, but are much slower than OpenBLAS or MKL.
+- **macOS and Windows.** netlib 3.0.3 ships native bindings only for Linux, so
+  training always uses the fallback: BLAS through the Vector API
+  (`VectorBLAS`, with `--add-modules jdk.incubator.vector`) and LAPACK in Java.
+  Train large models on Linux.
+
+The `Failed to load implementation` lines are absent from a JVM that loaded the
+native libraries.
+
 ### BLAS threads
 
 ASH training is the only BLAS and LAPACK user. JVector sets the native BLAS

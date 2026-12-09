@@ -271,6 +271,15 @@ public abstract class CompressorParameters {
             return bitsPerDimension;
         }
 
+        /** {@link AsymmetricHashing#ITQ} or {@link AsymmetricHashing#RANDOM}. */
+        public int optimizer() {
+            return optimizer;
+        }
+
+        public int landmarkCount() {
+            return landmarkCount;
+        }
+
         private boolean hasTrainingWindow() {
             return trainingCount >= 0;
         }

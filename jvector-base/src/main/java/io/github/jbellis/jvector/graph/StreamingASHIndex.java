@@ -126,7 +126,8 @@ public final class StreamingASHIndex extends AbstractTrainedStreamingIndex<Mutab
     }
 
     /**
-     * An index that starts cold; see the class comment.
+     * An index that starts cold; see the class comment. Its model is trained with {@link Options#optimizer} and one
+     * landmark; for more landmarks, train a model and start the index with {@link #withModel}.
      *
      * @param encodedBits      ASH code size, including the header
      * @param bitsPerDimension stored bits per projected dimension

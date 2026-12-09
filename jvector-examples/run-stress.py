@@ -147,19 +147,18 @@ def sample_case(rng, datasets, onDiskIndexVersion):
     streaming = rng.random() < 0.25
     construction = {"type": index_type}
 
-    # Construction compression. Streaming builds take one ASH, PQ or None entry.
-    build_kinds = ["None", "ASH", "PQ"] + (["BQ"] if big and not streaming else [])
+    # Construction compression. Streaming builds take one ASH, PQ, AINT8 or None entry.
+    build_kinds = ["None", "ASH", "PQ", "AINT8"] + (["BQ"] if big and not streaming else [])
     build_kind = rng.choice(build_kinds)
 
     fused = index_type == "onDisk" and not streaming and rng.random() < 0.5
+    cold_start = 0
     if streaming:
         construction["streaming"] = "Yes"
-        if build_kind == "ASH":
-            construction["coldStartSize"] = [rng.choice([0, 0, 5000, 20000])]
-            if construction["coldStartSize"][0] > 0 and rng.random() < 0.5:
-                construction["trainWhileStreaming"] = ["Yes"]
-        elif build_kind == "PQ" and rng.random() < 0.4:
-            construction["refineAfter"] = [rng.choice([10000, 50000])]
+        if build_kind in ("ASH", "PQ", "AINT8"):
+            # A PQ cold start must be at least k (at most 256) vectors.
+            cold_start = rng.choice([0, 0, 5000, 20000])
+            construction["coldStartSize"] = [cold_start]
     if index_type == "onDisk":
         construction["writerMode"] = rng.choice(["parallel", "sequential"])
         if rng.random() < 0.2:
@@ -181,6 +180,9 @@ def sample_case(rng, datasets, onDiskIndexVersion):
     if build_kind == "ASH":
         scoring = rng.choice([None, "symmetric", "asymmetric", "mixed"])
         build_entry = compression_entry("ASH", sample_ash(rng, dim, scoring or "symmetric"), scoring)
+        if cold_start > 0:
+            # A cold start trains a model with one landmark.
+            build_entry["parameters"]["landmarkCount"] = 1
     elif build_kind == "PQ":
         build_entry = compression_entry("PQ", sample_pq(rng, dim, False))
     else:
@@ -192,7 +194,7 @@ def sample_case(rng, datasets, onDiskIndexVersion):
     if fused:
         search_kind = rng.choice(["ASH", "PQ"])
     else:
-        search_kind = rng.choice(["None", "ASH", "PQ"] + (["BQ"] if big else []))
+        search_kind = rng.choice(["None", "ASH", "PQ", "AINT8"] + (["BQ"] if big else []))
     if search_kind == "ASH":
         # Reusing the construction model is a path of its own, so do it half the time.
         if build_kind == "ASH" and rng.random() < 0.5:
@@ -210,17 +212,18 @@ def sample_case(rng, datasets, onDiskIndexVersion):
         search_entry = compression_entry(search_kind)
 
     # Reranking. Search None scores source vectors, so it takes no reranker. A fused graph
-    # needs FP32 or NVQ. An inMemory streaming index reranks from source vectors.
+    # needs FP32, NVQ or AINT8. An inMemory streaming index reranks from source vectors.
+    # AINT8 reranking reads rows stored in the index, so it is onDisk only.
     if search_kind == "None":
         reranking = "None"
     elif fused:
-        reranking = rng.choice(["FP32", "NVQ"])
+        reranking = rng.choice(["FP32", "NVQ", "AINT8"])
     elif streaming and index_type == "inMemory":
         reranking = "FP32" if search_kind == "BQ" else rng.choice(["FP32", "None"])
     elif search_kind == "BQ":
-        reranking = rng.choice(["FP32", "NVQ"] if index_type == "onDisk" else ["FP32"])
+        reranking = rng.choice(["FP32", "NVQ", "AINT8"] if index_type == "onDisk" else ["FP32"])
     else:
-        reranking = rng.choice(["FP32", "NVQ", "None"] if index_type == "onDisk" else ["FP32", "None"])
+        reranking = rng.choice(["FP32", "NVQ", "AINT8", "None"] if index_type == "onDisk" else ["FP32", "None"])
     construction["reranking"] = {"type": reranking}
     construction["useSavedIndexIfExists"] = "No"
 
@@ -264,15 +267,15 @@ def code_bits_per_dimension(entry, dim):
         return round(ash_projected_dims(dim, params["compressionRatio"], bits) * bits / dim, 2)
     if entry["type"] == "PQ":
         return round(max(1, dim // params["mFactor"]) * math.log2(params["k"]) / dim, 2)
-    return 1.0 if entry["type"] == "BQ" else 32.0
+    return {"BQ": 1.0, "AINT8": 8.0}.get(entry["type"], 32.0)
 
 
 def describe(config):
     """Flat summary of a sampled config, used for the per-dimension breakdown."""
     c, s = config["construction"], config["search"]
     b, q = c["compression"][0], s["compression"][0]
-    # A streaming ASH or PQ index is searched with the codes it built, whatever search says.
-    if c.get("streaming") == "Yes" and b["type"] in ("ASH", "PQ"):
+    # A streaming ASH, PQ or AINT8 index is searched with the codes it built, whatever search says.
+    if c.get("streaming") == "Yes" and b["type"] in ("ASH", "PQ", "AINT8"):
         q = b
     return {
         "dataset": config["dataset"],
