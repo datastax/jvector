@@ -13,34 +13,42 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 package io.github.jbellis.jvector.vector.cnative;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.ResourceLock;
-import static org.junit.jupiter.api.Assertions.*;
 
-@ResourceLock("java.lang.System.properties")
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+
 class LibraryLoaderTest {
+    private static final String ASH = "jvector_ash_fp16";
+
     @Test
-    void optionalResourcesFollowTheExistingArchitectureConvention() {
-        String previous = System.getProperty("os.arch");
-        try {
-            for (String arch : new String[]{"amd64", "x86_64"}) {
-                System.setProperty("os.arch", arch);
-                assertEquals("/libjvector-x86_64.so", LibraryLoader.resourceNameForArch());
-                assertEquals("/libjvector_ash_fp16-x86_64.so", LibraryLoader.resourceNameForArch("jvector_ash_fp16"));
-            }
-            for (String arch : new String[]{"aarch64", "arm64"}) {
-                System.setProperty("os.arch", arch);
-                assertEquals("/libjvector-aarch64.so", LibraryLoader.resourceNameForArch());
-                assertEquals("/libjvector_ash_fp16-aarch64.so", LibraryLoader.resourceNameForArch("jvector_ash_fp16"));
-            }
-            System.setProperty("os.arch", "unsupported");
-            assertNull(LibraryLoader.resourceNameForArch());
-            assertNull(LibraryLoader.resourceNameForArch("jvector_ash_fp16"));
-        } finally {
-            if (previous == null) System.clearProperty("os.arch");
-            else System.setProperty("os.arch", previous);
+    void linuxNamesAreUnchanged() {
+        for (String arch : new String[]{"amd64", "x86_64"}) {
+            assertEquals("/libjvector-x86_64.so", LibraryLoader.resourceNameFor("jvector", "Linux", arch));
+            assertEquals("/libjvector_ash_fp16-x86_64.so", LibraryLoader.resourceNameFor(ASH, "Linux", arch));
+        }
+        for (String arch : new String[]{"aarch64", "arm64"}) {
+            assertEquals("/libjvector-aarch64.so", LibraryLoader.resourceNameFor("jvector", "Linux", arch));
+            assertEquals("/libjvector_ash_fp16-aarch64.so", LibraryLoader.resourceNameFor(ASH, "Linux", arch));
+        }
+    }
+
+    @Test
+    void windowsX86_64() {
+        assertEquals("/jvector-windows-x86_64.dll", LibraryLoader.resourceNameFor("jvector", "Windows 11", "amd64"));
+        assertEquals("/jvector-windows-x86_64.dll", LibraryLoader.resourceNameFor("jvector", "Windows Server 2022", "x86_64"));
+    }
+
+    @Test
+    void unsupportedPlatforms() {
+        for (String library : new String[]{"jvector", ASH}) {
+            assertNull(LibraryLoader.resourceNameFor(library, "Windows 11", "aarch64"));
+            assertNull(LibraryLoader.resourceNameFor(library, "Linux", "riscv64"));
+            assertNull(LibraryLoader.resourceNameFor(library, "Linux", "unsupported"));
+            assertNull(LibraryLoader.resourceNameFor(library, "FreeBSD", "amd64"));
         }
     }
 }
