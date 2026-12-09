@@ -38,10 +38,11 @@ ASH model's native segments, estimated within 512 bytes per model. Immutable PQ 
 share backing storage are each charged for it, so those totals can err high.
 
 A streaming index's `add()` reports the heap each insert adds, and recounts memory allocated
-outside inserts (a model, codes, per-thread scratch) on a schedule of inserts: ordinals 0, 1,
-2, 4, ... up to 4096, then every 4096th. Per-thread scratch and the graph's fixed overhead are charged at
-twice their size when recounted, since their arrays grow by doubling, so the sum of `add()`
-errs high, never low, by at most one such charge. `ramBytesUsed()` is always the exact current figure.
+outside inserts (a model, codes, per-thread scratch) on a schedule of inserts: ordinals 0 to 7,
+then four per doubling (8, 10, 12, 14, 16, 20, ...) up to 4096, then every 4096th. Per-thread
+scratch and the graph's fixed overhead are charged at twice their size when recounted, since their
+arrays grow by doubling, so the sum of `add()` errs high, never low, by at most one such charge.
+`ramBytesUsed()` is always the exact current figure.
 
 Sizes follow the running JVM's object layout (compressed or wide references and class
 pointers, compact headers, object alignment). No `sun.misc.Unsafe`, Java agent or
