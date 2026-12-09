@@ -31,6 +31,7 @@
 #include "jvector_simd.h"
 #include "hwy/highway.h"
 #include "assert_hwy_targets.h"
+#include "kernel_restrict.h"        // MSVC ABI: keep kernel names matching their declarations
 
 #include <cstddef>
 #include <cstdint>
@@ -126,8 +127,8 @@ static inline int32_t hsum_epi32(__m512i v)
 //
 // 4× unrolled (256 bytes/iteration) to saturate both ICX VNNI ports and
 // fully hide the 3-cycle VPDPBUSD latency.
-float dot_product_i8(const int8_t * __restrict__ a, size_t aoffset,
-                     const int8_t * __restrict__ b, size_t boffset,
+float dot_product_i8(const int8_t * HWY_RESTRICT a, size_t aoffset,
+                     const int8_t * HWY_RESTRICT b, size_t boffset,
                      size_t length)
 {
     a += aoffset;
@@ -222,8 +223,8 @@ float dot_product_i8(const int8_t * __restrict__ a, size_t aoffset,
 //   acc  = VPDPWSSD(acc, diff, diff)
 //
 // 4× unrolled (256 bytes/iteration).
-float euclidean_i8(const int8_t * __restrict__ a, size_t aoffset,
-                   const int8_t * __restrict__ b, size_t boffset,
+float euclidean_i8(const int8_t * HWY_RESTRICT a, size_t aoffset,
+                   const int8_t * HWY_RESTRICT b, size_t boffset,
                    size_t length)
 {
     a += aoffset;
@@ -301,8 +302,8 @@ float euclidean_i8(const int8_t * __restrict__ a, size_t aoffset,
 //
 // normB reuses the same biasAB accumulator as dot (both need 128*sum(b)).
 // 2× unrolled (128 bytes/iteration) with 6 VPDPBUSD + 4 VPDPWSSD per iter.
-float cosine_i8(const int8_t * __restrict__ a, size_t aoffset,
-                const int8_t * __restrict__ b, size_t boffset,
+float cosine_i8(const int8_t * HWY_RESTRICT a, size_t aoffset,
+                const int8_t * HWY_RESTRICT b, size_t boffset,
                 size_t length)
 {
     a += aoffset;
@@ -408,8 +409,8 @@ float cosine_i8(const int8_t * __restrict__ a, size_t aoffset,
 // and 128 * sum(q) is computed once per call instead of once per row. A row then
 // costs one XOR and one VPDPBUSD per 64 bytes. Masked loads read the tail; a
 // masked-off lane flips to 128 but meets a zero query lane, adding nothing.
-void dot_rows_i8(const int8_t * __restrict__ q, size_t qoffset, const int8_t * __restrict__ rows,
-                 size_t stride, size_t count, size_t length, int32_t * __restrict__ out)
+void dot_rows_i8(const int8_t * HWY_RESTRICT q, size_t qoffset, const int8_t * HWY_RESTRICT rows,
+                 size_t stride, size_t count, size_t length, int32_t * HWY_RESTRICT out)
 {
     q += qoffset;
     const __m512i flip = _mm512_set1_epi8(-128);

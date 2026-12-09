@@ -15,8 +15,12 @@
 project('jvector_simd_kernels', 'cpp',
   version: '0.1.0',
   meson_version: '>= 0.55.0',
-  default_options: ['cpp_std=c++17']
+  # b_vscrt=mt: on Windows, link the C/C++ runtime statically so the DLL has no
+  # dependency on the (possibly absent) VC++ redistributable. Ignored elsewhere.
+  default_options: ['cpp_std=c++17', 'b_vscrt=mt']
 )
+
+host_os = host_machine.system()   # 'linux' or 'windows'
 
 # Highway is fetched at the revision pinned in subprojects/highway.wrap and used
 # header-only: HWY_COMPILE_ONLY_STATIC / HWY_COMPILE_ONLY_SCALAR bypass the
@@ -202,55 +206,68 @@ vectorutil_dep = declare_dependency(
 #)
 
 # ---- Tests -----------------------------------------------------------------
-gtest_dep = dependency('gtest_main', required: false)
+# Off in library-only builds (build_native_lib.sh passes -Dtests=false). Uses a system gtest;
+# to build it from source instead (as Windows CI does), run `meson wrap install gtest` and pass
+# --force-fallback-for=gtest_main to meson setup.
+if get_option('tests')
+  gtest_dep = dependency('gtest_main', required: false)
 
-if gtest_dep.found()
-  # Select the architecture-specific CPU features test.
-  cpu_features_test_src = cpu == 'x86_64' \
-    ? 'tests/test_x86_cpu_features.cpp' \
-    : 'tests/test_aarch64_cpu_features.cpp'
+  if gtest_dep.found()
+    # Select the architecture-specific CPU features test.
+    cpu_features_test_src = cpu == 'x86_64' \
+      ? 'tests/test_x86_cpu_features.cpp' \
+      : 'tests/test_aarch64_cpu_features.cpp'
 
-  simd_kernels_test = executable(
-    'test_simd_kernels',
-    sources     : [
-      'tests/test_helpers.cpp',
-      'tests/test_similarity.cpp',
-      'tests/test_similarity_i8.cpp',
-      'tests/test_elementwise.cpp',
-      cpu_features_test_src,
-    ],
-    dependencies: [vectorutil_dep, gtest_dep],
-  )
+    simd_kernels_test = executable(
+      'test_simd_kernels',
+      sources     : [
+        'tests/test_helpers.cpp',
+        'tests/test_similarity.cpp',
+        'tests/test_similarity_i8.cpp',
+        'tests/test_elementwise.cpp',
+        cpu_features_test_src,
+      ],
+      dependencies: [vectorutil_dep, gtest_dep],
+    )
 
-  test('simd_kernels', simd_kernels_test, protocol: 'gtest', suite: 'simd_kernels')
+    test('simd_kernels', simd_kernels_test, protocol: 'gtest', suite: 'simd_kernels')
 
-else
-  warning('gtest_main not found — test_simd_kernels target will not be built. ' +
-          'Install libgtest-dev (apt) or googletest (brew) and re-run meson setup.')
-  run_target('test_simd_kernels',
-    command: ['echo',
-      'ERROR: test_simd_kernels is not available because gtest_main was not found. ' +
-      'Install libgtest-dev (apt) or googletest (brew) and re-run: meson setup --wipe build'])
+  else
+    warning('gtest_main not found — test_simd_kernels target will not be built. ' +
+            'Install libgtest-dev (apt) or googletest (brew) and re-run meson setup.')
+    # `echo` is not a standalone program on Windows, so only define the hint target elsewhere.
+    if host_os != 'windows'
+      run_target('test_simd_kernels',
+        command: ['echo',
+          'ERROR: test_simd_kernels is not available because gtest_main was not found. ' +
+          'Install libgtest-dev (apt) or googletest (brew) and re-run: meson setup --wipe build'])
+    endif
+  endif
 endif
 
 # ---- Benchmarks ------------------------------------------------------------
-gbench_dep = dependency('benchmark', required: false)
+# Off in library-only builds (build_native_lib.sh passes -Dbenchmarks=false).
+if get_option('benchmarks')
+  gbench_dep = dependency('benchmark', required: false)
 
-if gbench_dep.found()
-  executable(
-    'bench_simd_kernels',
-    sources     : [
-      'benchmarks/bench_similarity_f32.cpp',
-      'benchmarks/bench_similarity_i8.cpp',
-    ],
-    dependencies: [vectorutil_dep, gbench_dep],
-    cpp_args    : ['-O3'],
-  )
-else
-  warning('Google Benchmark not found — bench_simd_kernels target will not be built. ' +
-          'Install libbenchmark-dev (apt) or google-benchmark (brew) and re-run meson setup.')
-  run_target('bench_simd_kernels',
-    command: ['echo',
-      'ERROR: bench_simd_kernels is not available because the benchmark library was not found. ' +
-      'Install libbenchmark-dev (apt) or google-benchmark (brew) and re-run: meson setup --wipe build'])
+  if gbench_dep.found()
+    executable(
+      'bench_simd_kernels',
+      sources     : [
+        'benchmarks/bench_similarity_f32.cpp',
+        'benchmarks/bench_similarity_i8.cpp',
+      ],
+      dependencies: [vectorutil_dep, gbench_dep],
+      cpp_args    : ['-O3'],
+    )
+  else
+    warning('Google Benchmark not found — bench_simd_kernels target will not be built. ' +
+            'Install libbenchmark-dev (apt) or google-benchmark (brew) and re-run meson setup.')
+    if host_os != 'windows'
+      run_target('bench_simd_kernels',
+        command: ['echo',
+          'ERROR: bench_simd_kernels is not available because the benchmark library was not found. ' +
+          'Install libbenchmark-dev (apt) or google-benchmark (brew) and re-run: meson setup --wipe build'])
+    endif
+  endif
 endif

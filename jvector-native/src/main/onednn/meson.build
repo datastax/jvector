@@ -66,13 +66,16 @@ ash_fp16_lib = shared_library('jvector_ash_fp16',
   install: true,
 )
 
-gtest_dep = dependency('gtest_main', required: false)
-if gtest_dep.found()
-  ash_fp16_tests = executable('test_ash_fp16',
-    sources: 'tests/test_ash_fp16.cpp',
-    include_directories: include_directories('src'),
-    dependencies: gtest_dep,
-    link_with: ash_fp16_lib,
-  )
-  test('ash_fp16', ash_fp16_tests, protocol: 'gtest', suite: 'ash_fp16')
+# Off in library-only builds (build_native_lib.sh passes -Dtests=false).
+if get_option('tests')
+  gtest_dep = dependency('gtest_main', required: false)
+  if gtest_dep.found()
+    ash_fp16_tests = executable('test_ash_fp16',
+      sources: 'tests/test_ash_fp16.cpp',
+      include_directories: include_directories('src'),
+      dependencies: gtest_dep,
+      link_with: ash_fp16_lib,
+    )
+    test('ash_fp16', ash_fp16_tests, protocol: 'gtest', suite: 'ash_fp16')
+  endif
 endif

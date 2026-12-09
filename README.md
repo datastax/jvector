@@ -76,6 +76,10 @@ and one index can hold far more vectors than would fit uncompressed:
   AArch64), [Meson](https://mesonbuild.com/) and [Ninja](https://ninja-build.org/); the
   `-Dnative.onednn=true` option below also needs CMake 3.13 or newer. On Ubuntu,
   `bash build_native_lib.sh --auto-install-deps` (in `jvector-native/src/main/native/src`) installs them.
+- **Windows x86-64** for the native library needs LLVM/clang 22 or newer, Visual Studio Build Tools, Git for
+  Windows, Meson and Ninja; run Maven from an x64 Native Tools Command Prompt (see the
+  [native library README](./jvector-native/src/main/native/README.md)). The oneDNN add-on is
+  Linux-only, so on Windows HelloASHWorldFp16 cannot run and HelloASHWorldInt8 needs AVX-512 VNNI.
 - **macOS and other platforms** build without the native library and use the Panama Vector API on
   Java 21 and newer. Everything below runs there except HelloASHWorldInt8 and HelloASHWorldFp16.
 
@@ -338,7 +342,8 @@ that produces a multirelease JAR usable from Java 11:
 | [jvector-tests](./jvector-tests) | Tests, runnable on Java 11 and newer |
 
 Build with JDK 22 or newer. The native library is built with [Meson](https://mesonbuild.com/) and
-[Ninja](https://ninja-build.org/) and needs GCC 12 or newer on x86-64 (11 or newer on AArch64); Meson fetches the pinned Google Highway
+[Ninja](https://ninja-build.org/) and needs GCC 12 or newer on x86-64 (11 or newer on AArch64), or
+clang with the Visual Studio Build Tools on Windows x86-64; Meson fetches the pinned Google Highway
 source on first build. The optional oneDNN add-on for ASH query projection is a separate Meson
 project; it also needs CMake 3.13 or newer and takes a few minutes to build, so Maven builds it only
 with `-Dnative.onednn=true` (the `release` profile and CI turn it on). The [native library README](./jvector-native/src/main/native/README.md) covers build

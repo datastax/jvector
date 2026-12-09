@@ -26,6 +26,7 @@
 #include "jvector_simd.h"
 #include "hwy/highway.h"
 #include "assert_hwy_targets.h"
+#include "kernel_restrict.h"        // MSVC ABI: keep kernel names matching their declarations
 
 namespace hn = hwy::HWY_NAMESPACE;
 
