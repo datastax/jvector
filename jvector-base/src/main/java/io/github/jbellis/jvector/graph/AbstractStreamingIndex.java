@@ -71,13 +71,14 @@ abstract class AbstractStreamingIndex<V> implements StreamingIndex<V> {
     }
 
     /**
-     * Whether the insert of {@code ordinal} recounts memory allocated outside inserts: at ordinals 0, 1, 2, 4, ...
-     * up to 4096, while threads start and their scratch grows, then every 4096th, and on about one other insert in
-     * 4096 for callers whose ordinals are not sequential.
+     * Whether the insert of {@code ordinal} recounts memory allocated outside inserts: up to 4096, while threads start
+     * and their scratch grows, at ordinals 0 to 7 and then four per doubling (8, 10, 12, 14, 16, 20, ...), so the index
+     * grows by at most a quarter between recounts; then every 4096th, and on about one other insert in 4096 for
+     * callers whose ordinals are not sequential.
      */
     protected static boolean recountDue(int ordinal) {
-        return (ordinal & (ordinal - 1)) == 0 || (ordinal & 4095) == 0
-                || (ThreadLocalRandom.current().nextInt() & 4095) == 0;
+        return ordinal < 8 || (ordinal <= 4096 && (ordinal & ((Integer.highestOneBit(ordinal) >>> 2) - 1)) == 0)
+                || (ordinal & 4095) == 0 || (ThreadLocalRandom.current().nextInt() & 4095) == 0;
     }
 
     /**
