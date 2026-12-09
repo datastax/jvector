@@ -200,6 +200,104 @@ jobs:
           name: surefire-results--blas-${{ matrix.blas }}
           path: "**/target/surefire-reports/**"
 
+  # The self-hosted runner tops out at avx3, so the higher dispatch tiers run under Intel SDE.
+  test-sde-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cpu: icx
+            tier: avx3_dl
+          - cpu: spr
+            tier: avx3_spr
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install native build dependencies and GTest
+        run: |
+          sudo apt update && sudo apt install -y meson ninja-build pkg-config libgtest-dev
+      - uses: actions/checkout@v4
+      - name: Set up Intel SDE
+        uses: petarpetrovt/setup-sde@6d2773bc0ef3005fd52e0ae0bb91782321793aec # v6.0
+      - name: Build test_simd_kernels (native C++)
+        working-directory: jvector-native/src/main/native
+        run: |
+          meson setup build --wipe
+          ninja -C build test_simd_kernels
+      - name: Run test_simd_kernels under SDE (${{ matrix.tier }})
+        working-directory: jvector-native/src/main/native
+        shell: bash
+        run: |
+          "$SDE_PATH/sde64" -${{ matrix.cpu }} -- ./build/test_simd_kernels | tee sde.log
+          # Fail rather than silently test a lower tier
+          grep -q 'Active dispatch tier: ${{ matrix.tier }}$' sde.log
+
+  # Full Java suite with the test JVMs emulating Ice Lake (icx), which dispatches the avx3_dl tier.
+  # The oneDNN add-on (ASH projection) is not built, to save build time while ASH is not in production.
+  java-suite-sde-icx:
+    name: Java suite under Intel SDE (icx, avx3_dl, JDK 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Show the host CPU
+        # The JVM has crashed with SIGILL at startup under SDE on some hosted runners; record which CPU this one has
+        run: lscpu | grep -E 'Vendor ID|Model name|Flags'
+      - name: Install native build dependencies
+        run: |
+          sudo apt update && sudo apt install -y cmake meson ninja-build pkg-config
+      - uses: actions/checkout@v4
+      - name: Set up JDK 22
+        uses: actions/setup-java@v3
+        with:
+          java-version: 22
+          distribution: temurin
+          cache: maven
+      - name: Set up Intel SDE
+        uses: petarpetrovt/setup-sde@6d2773bc0ef3005fd52e0ae0bb91782321793aec # v6.0
+      - name: Create a java wrapper that runs under SDE
+        run: |
+          # Only the forked test JVMs use this (-Djvm); Maven and the native build run natively
+          mkdir -p "$RUNNER_TEMP/sde-jvm/bin"
+          printf '#!/bin/sh\nexec "%s/sde64" -icx -- "%s/bin/java" "$@"\n' "$SDE_PATH" "$JAVA_HOME" > "$RUNNER_TEMP/sde-jvm/bin/java"
+          chmod +x "$RUNNER_TEMP/sde-jvm/bin/java"
+      - name: Test full suite with native vectorization under SDE
+        # Keep going after test failures so one run reaches every module; the next step fails the job.
+        # Two forks rather than one per core bound the memory of the emulated JVMs, and the scalar
+        # run is skipped because it does not exercise the native kernels. DispatcherCpuFlagsTest is
+        # excluded because it compares against the host's /proc/cpuinfo, not the emulated CPU.
+        shell: bash
+        run: |
+          # Log memory once a minute into this step's output, so it survives a runner shutdown
+          ( while true; do echo "[memory] $(date -u +%H:%M:%S) $(free -m | awk '/^Mem:/ {print "used=" $3 "M avail=" $7 "M"}')"; sleep 60; done ) &
+          trap "kill $!" EXIT
+          mvn -B -Punix-amd64-profile -Dnative.onednn=false test \
+            -Dmaven.test.failure.ignore=true \
+            -Djvector.test.forkCount=2 -DskipScalar=true \
+            -Djvm="$RUNNER_TEMP/sde-jvm/bin/java" \
+            -Dtest='!DispatcherCpuFlagsTest' -Dsurefire.failIfNoSpecifiedTests=false \
+            -DTest_RequireSpecificVectorizationProvider=NativeVectorizationProvider | tee suite.log
+      - name: Fail if any test failed or ran outside avx3_dl under SDE
+        shell: bash
+        run: |
+          # Each test JVM logs its dispatch tier once; fail rather than silently test a lower tier
+          grep -o 'Highway ISA tier: [a-z0-9_]*' suite.log | sort | uniq -c || true
+          if ! grep -q 'Highway ISA tier: avx3_dl' suite.log \
+              || grep 'Highway ISA tier: ' suite.log | grep -qv 'Highway ISA tier: avx3_dl,'; then
+            echo 'Expected every test JVM to dispatch avx3_dl'
+            exit 1
+          fi
+          failed="$(find . -path '*/target/surefire-reports/TEST-*.xml' \
+            -exec grep -lE '<testsuite [^>]*(errors|failures)="[1-9]' {} +)" || true
+          if [[ -n "$failed" ]]; then
+            printf 'Failing test reports:\n%s\n' "$failed"
+            exit 1
+          fi
+      - name: Upload Surefire Test Results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: surefire-results--sde-icx-22
+          path: "**/target/surefire-reports/**"
+
   build:
     concurrency:
         group: ${{ github.ref }}-${{ github.job }}-${{ matrix.jdk }}-${{ matrix.os }}
