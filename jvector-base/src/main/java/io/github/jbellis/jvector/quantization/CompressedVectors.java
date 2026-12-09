@@ -36,6 +36,18 @@ public interface CompressedVectors extends Accountable {
     void write(IndexWriter out, int version) throws IOException;
 
     /**
+     * Writes as {@link #write(IndexWriter, int)} does, with the vector at ordinal {@code newToOld[i]} at position
+     * {@code i}, for an index whose ordinals were renumbered as it was written. An entry of
+     * {@link io.github.jbellis.jvector.graph.disk.OrdinalMapper#OMITTED} marks a gap; what is written for it is
+     * unspecified, since a gap is never scored. Every vector type in JVector implements it.
+     *
+     * @throws UnsupportedOperationException if this implementation cannot write renumbered vectors
+     */
+    default void write(IndexWriter out, int version, int[] newToOld) throws IOException {
+        throw new UnsupportedOperationException(getClass().getSimpleName() + " cannot write renumbered vectors");
+    }
+
+    /**
      * Write the compressed vectors to the given IndexWriter at the current serialization version
      */
     default void write(IndexWriter out) throws IOException {

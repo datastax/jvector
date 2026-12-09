@@ -46,6 +46,7 @@
 //     size  71          — 4x main + 7-element tail
 
 #include "test_helpers.h"
+#include <cstring>
 #include <limits>
 
 // ---------------------------------------------------------------------------
@@ -217,6 +218,65 @@ TEST_P(SimilarityTest, CosineOrthogonalVectors)
 
     // Generous tolerance: FP accumulation order differs between ISA tiers.
     EXPECT_NEAR(got, 0.0f, 1e-4f);
+}
+
+// ---------------------------------------------------------------------------
+// Stored vectors: the single-pair and _x2 kernels read them at any byte address, and the _be kernels read them
+// big-endian. All give the bits the plain kernels give on the same values in aligned, native-order arrays.
+// ---------------------------------------------------------------------------
+
+static uint32_t float_bits(float f)
+{
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+// Writes v at buf + misalign, little- or big-endian; returns the address of its first byte.
+static const float* store_floats(std::vector<unsigned char>& buf, const std::vector<float>& v, size_t misalign,
+                                 bool bigEndian)
+{
+    buf.assign(misalign + 4 * v.size(), 0xA5);
+    for (size_t i = 0; i < v.size(); ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, &v[i], 4);
+        if (bigEndian) bits = __builtin_bswap32(bits);
+        std::memcpy(buf.data() + misalign + 4 * i, &bits, 4);
+    }
+    return reinterpret_cast<const float*>(buf.data() + misalign);
+}
+
+TEST_P(SimilarityTest, StoredVectorsMatchPlain)
+{
+    using X2 = uint64_t (*)(const float*, const float*, const float*, size_t);
+    const X2 plain[] = {dot_product_f32_x2, euclidean_f32_x2, cosine_f32_x2};
+    const X2 bigEndian[] = {dot_product_f32_x2_be, euclidean_f32_x2_be, cosine_f32_x2_be};
+    using Single = float (*)(const float*, size_t, const float*, size_t, size_t);
+    const Single singlePlain[] = {dot_product_f32, euclidean_f32, cosine_f32};
+    const Single singleBigEndian[] = {dot_product_f32_be, euclidean_f32_be, cosine_f32_be};
+    const Single singleBothBigEndian[] = {dot_product_f32_be_be, euclidean_f32_be_be, cosine_f32_be_be};
+    const size_t n = GetParam().length;
+    auto q = make_vec(n, 0.7f);
+    auto t0 = make_vec(n, 1.3f);
+    auto t1 = make_vec(n, -0.9f);
+    for (size_t misalign = 0; misalign < 4; ++misalign) {
+        std::vector<unsigned char> b0, b1, l0, l1, bq;
+        const float* be0 = store_floats(b0, t0, misalign, true);
+        const float* be1 = store_floats(b1, t1, 3 - misalign, true);
+        const float* le0 = store_floats(l0, t0, misalign, false);
+        const float* le1 = store_floats(l1, t1, 3 - misalign, false);
+        const float* beq = store_floats(bq, q, (misalign + 1) % 4, true);
+        for (int k = 0; k < 3; ++k) {
+            const uint64_t want = plain[k](q.data(), t0.data(), t1.data(), n);
+            EXPECT_EQ(want, plain[k](q.data(), le0, le1, n)) << "kernel " << k << " misalign " << misalign;
+            EXPECT_EQ(want, bigEndian[k](q.data(), be0, be1, n)) << "kernel " << k << " misalign " << misalign;
+            const uint32_t single = float_bits(singlePlain[k](q.data(), 0, t0.data(), 0, n));
+            EXPECT_EQ(single, float_bits(singlePlain[k](q.data(), 0, le0, 0, n))) << "single " << k << " misalign " << misalign;
+            EXPECT_EQ(single, float_bits(singleBigEndian[k](q.data(), 0, be0, 0, n))) << "single " << k << " misalign " << misalign;
+            EXPECT_EQ(single, float_bits(singleBothBigEndian[k](beq, 0, be0, 0, n))) << "both stored " << k << " misalign " << misalign;
+            EXPECT_EQ(single, static_cast<uint32_t>(want)) << "single " << k << " vs x2";
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

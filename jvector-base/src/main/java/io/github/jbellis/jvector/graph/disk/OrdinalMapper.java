@@ -24,8 +24,16 @@ import java.util.Map;
  * Allows mapping the ordinals that an index was built with to different ordinals while writing to disk.
  * This is necessary for two use cases:
  *  - Filling in "holes" left by deleted nodes in the ordinal range
- *  - Cassandra wants to map ordinals to rowids where possible, which saves a lookup at read time,
- *    but it doesn't know what rowid vectors in the memtable will get until later, when flushed.
+ *  - Numbering nodes by the caller's own ids, such as row ids, which saves a lookup at read time when those ids
+ *    are only known when the index is written
+ * <p>
+ * <b>Gaps.</b> An ordinal in {@code [0, maxOrdinal()]} that {@link #newToOld} maps to {@link #OMITTED} is a gap:
+ * it is written as a placeholder record with no node. Every writer, every on-disk format from version 4, every
+ * vector feature and the compactor support gaps; at versions 2 and 3, which record no id upper bound, writers
+ * reject them. A gap costs searches nothing: no edge points to it and it is
+ * never an entry point, so a search never reaches it. It is not a node ({@code containsNode} and
+ * {@code View.contains} are false for it), it is never a result, and the compactor drops it even if the caller's
+ * live-node bits include it. What a gap's vector slot holds is unspecified.
  */
 public interface OrdinalMapper {
     /**

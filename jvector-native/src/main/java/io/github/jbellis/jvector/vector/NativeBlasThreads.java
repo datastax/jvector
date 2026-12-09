@@ -58,7 +58,7 @@ final class NativeBlasThreads {
 
         final String name;
         final MethodHandle setter;   // int f(int) returning the previous value, or void f(int)
-        final MethodHandle getter;   // int f(void), only for process-wide setters
+        final MethodHandle getter;   // int f(void), for void setters
         final boolean global;
         private int openScopes;      // process-wide only, guarded by this
         private int savedCount;      // process count before the first open scope
@@ -73,7 +73,12 @@ final class NativeBlasThreads {
 
         int set(int threads) {
             try {
-                if (!global) return (int) setter.invokeExact(threads);
+                if (!global) {
+                    if (getter == null) return (int) setter.invokeExact(threads);
+                    int previous = (int) getter.invokeExact();
+                    if (previous != threads) setter.invokeExact(threads);
+                    return previous;
+                }
                 synchronized (this) {
                     if (threads == RELEASE) {
                         if (openScopes == 0) return appliedCount;
@@ -109,11 +114,19 @@ final class NativeBlasThreads {
         var voidToInt = FunctionDescriptor.of(ValueLayout.JAVA_INT);
 
         // MKL's C interface is the mixed-case name; its lower- and upper-case exports are the
-        // Fortran interface, which takes a pointer. OpenBLAS's openblas_set_num_threads_local is
-        // not used: it sets the process-wide count, and its per-thread value applies only inside
-        // OpenMP parallel regions, so OpenBLAS always takes the reference-counted process-wide path.
+        // Fortran interface, which takes a pointer. OpenBLAS built with OpenMP resets its count to
+        // the calling thread's omp_get_max_threads() on every call, so a count set through OpenBLAS
+        // does not last there; the calling thread's OpenMP count (omp_set_num_threads, found through
+        // OpenBLAS's OpenMP runtime) is what such a build uses. Other OpenBLAS builds take the
+        // reference-counted process-wide path: openblas_set_num_threads_local also sets the
+        // process-wide count, and its per-thread value applies only inside OpenMP parallel regions.
         Optional<Control> control = lookup.find("MKL_Set_Num_Threads_Local")
                 .map(s -> new Control("MKL thread-local threads", linker.downcallHandle(s, intToInt), null, false))
+                .or(() -> openBlasOpenMp(lookup, linker)
+                        ? lookup.find("omp_set_num_threads").flatMap(set -> lookup.find("omp_get_max_threads")
+                                .map(get -> new Control("OpenBLAS OpenMP thread-local threads",
+                                        linker.downcallHandle(set, intToVoid), linker.downcallHandle(get, voidToInt), false)))
+                        : Optional.empty())
                 .or(() -> lookup.find("openblas_set_num_threads").flatMap(set -> lookup.find("openblas_get_num_threads")
                         .map(get -> new Control("OpenBLAS process-wide threads",
                                 linker.downcallHandle(set, intToVoid), linker.downcallHandle(get, voidToInt), true))));
@@ -123,5 +136,16 @@ final class NativeBlasThreads {
         }
         LOG.fine("BLAS threads are set through " + control.get().name + " in " + library);
         return control.get();
+    }
+
+    /** Whether the library is OpenBLAS built with OpenMP ({@code openblas_get_parallel() == 2}). */
+    private static boolean openBlasOpenMp(SymbolLookup lookup, Linker linker) {
+        var parallel = lookup.find("openblas_get_parallel");
+        if (parallel.isEmpty()) return false;
+        try {
+            return (int) linker.downcallHandle(parallel.get(), FunctionDescriptor.of(ValueLayout.JAVA_INT)).invokeExact() == 2;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 }

@@ -28,7 +28,10 @@ import io.github.jbellis.jvector.graph.*;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
+import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
+import io.github.jbellis.jvector.graph.disk.feature.SeparatedByteVectors;
+import io.github.jbellis.jvector.graph.disk.feature.SeparatedVectors;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
@@ -37,8 +40,10 @@ import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.BoundedLongHeap;
 import io.github.jbellis.jvector.util.FixedBitSet;
+import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.junit.After;
@@ -1441,6 +1446,146 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
         }
     }
 
+    /**
+     * Sources whose vectors are separated merge into an output that stores them separated too, at every version
+     * that supports them: the vectors land at the assigned ordinals and the merged graph searches. Header-based
+     * versions (3 and 4) fix the block's offset before any record is written.
+     */
+    @Test
+    public void testCompactSeparatedVectorSources() throws Exception {
+        VectorSimilarityFunction vsf = VectorSimilarityFunction.COSINE;
+        int perSource = 2000, nSrc = 2;
+        java.util.Random rnd = new java.util.Random(20261203);
+        for (boolean hierarchy : new boolean[]{true, false}) {
+            List<VectorFloat<?>> all = new ArrayList<>();
+            List<Path> paths = new ArrayList<>();
+            for (int sIdx = 0; sIdx < nSrc; sIdx++) {
+                List<VectorFloat<?>> vecs = seededVectors(rnd, perSource, dimension);
+                paths.add(buildSeparatedSourceGraph(vecs, vsf, hierarchy, "separated_" + (hierarchy ? "h" : "flat") + "_src_" + sIdx));
+                all.addAll(vecs);
+            }
+            int[] versions = hierarchy ? new int[]{4, 5, 6, OnDiskGraphIndex.CURRENT_VERSION}
+                                         : new int[]{3, 4, 5, 6, OnDiskGraphIndex.CURRENT_VERSION};
+            for (int version : versions) {
+                String name = "separated_" + (hierarchy ? "h" : "flat") + "_v" + version;
+                compactAtVersion(paths, all, vsf, version, hierarchy, name);
+                try (ReaderSupplier rs = ReaderSupplierFactory.open(testDirectory.resolve(name))) {
+                    var merged = OnDiskGraphIndex.load(rs);
+                    assertEquals("features of " + name, EnumSet.of(FeatureId.SEPARATED_VECTORS), merged.getFeatureSet());
+                    if (version >= 7) {
+                        float maxLength = 0;
+                        for (var v : all) maxLength = Math.max(maxLength, (float) Math.sqrt(io.github.jbellis.jvector.vector.VectorUtil.dotProduct(v, v)));
+                        float stored = ((SeparatedVectors) merged.getFeatures().get(FeatureId.SEPARATED_VECTORS)).maxVectorNorm();
+                        assertEquals("largest length in " + name, maxLength, stored, maxLength * 1e-6f);
+                    }
+                }
+            }
+            if (!hierarchy) {
+                assertRejectedVersion(paths, vsf, 2, "separated vectors need version 3 or above");
+            }
+        }
+    }
+
+    /**
+     * Separated-vector sources with deletions: only live vectors are written, each at its assigned ordinal.
+     */
+    @Test
+    public void testCompactSeparatedVectorSourcesWithDeletions() throws Exception {
+        VectorSimilarityFunction vsf = VectorSimilarityFunction.EUCLIDEAN;
+        int perSource = 500, nSrc = 2;
+        java.util.Random rnd = new java.util.Random(20261204);
+        List<List<VectorFloat<?>>> vecs = new ArrayList<>();
+        List<OnDiskGraphIndex> graphs = new ArrayList<>();
+        List<FixedBitSet> live = new ArrayList<>();
+        for (int sIdx = 0; sIdx < nSrc; sIdx++) {
+            vecs.add(seededVectors(rnd, perSource, dimension));
+            Path path = buildSeparatedSourceGraph(vecs.get(sIdx), vsf, true, "separated_del_src_" + sIdx);
+            graphs.add(OnDiskGraphIndex.load(ReaderSupplierFactory.open(path)));
+            var lv = new FixedBitSet(perSource);
+            for (int i = 0; i < perSource; i++) if (i % 3 != 0) lv.set(i);
+            live.add(lv);
+        }
+        var compactor = new OnDiskGraphIndexCompactor(graphs, live, vsf, null);
+        Path out = testDirectory.resolve("separated_del_out");
+        compactor.compact(out);
+        try (ReaderSupplier rs = ReaderSupplierFactory.open(out)) {
+            var merged = OnDiskGraphIndex.load(rs);
+            assertEquals(EnumSet.of(FeatureId.SEPARATED_VECTORS), merged.getFeatureSet());
+            assertEquals(live.get(0).cardinality() + live.get(1).cardinality(), merged.size(0));
+            try (var view = merged.getView()) {
+                var v = vectorTypeSupport.createFloatVector(dimension);
+                for (int sIdx = 0; sIdx < nSrc; sIdx++) {
+                    for (int i = 0; i < perSource; i++) {
+                        if (!live.get(sIdx).get(i)) continue;
+                        int ord = compactor.ordinalMappers().get(sIdx).oldToNew(i);
+                        view.getVectorInto(ord, v, 0);
+                        assertVecEquals(vecs.get(sIdx).get(i), v, ord);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * The merge scores and trains on float vectors, so int8 sources, inline or separated, are rejected up front
+     * rather than merged by float rules their similarity does not use.
+     */
+    @Test
+    public void testCompactRejectsInt8Sources() throws Exception {
+        int n = 64;
+        for (FeatureId id : List.of(FeatureId.INLINE_BYTE_VECTORS, FeatureId.SEPARATED_BYTE_VECTORS)) {
+            List<OnDiskGraphIndex> graphs = new ArrayList<>();
+            List<FixedBitSet> live = new ArrayList<>();
+            for (int sIdx = 0; sIdx < 2; sIdx++) {
+                Path path = buildInt8SourceGraph(n, id, "int8_" + id + "_src_" + sIdx);
+                graphs.add(OnDiskGraphIndex.load(ReaderSupplierFactory.open(path)));
+                var lv = new FixedBitSet(n);
+                lv.set(0, n);
+                live.add(lv);
+            }
+            var e = assertThrows(IllegalArgumentException.class, () -> new OnDiskGraphIndexCompactor(
+                    graphs, live, VectorSimilarityFunction.EUCLIDEAN, null).compact(testDirectory.resolve("int8_" + id + "_out")));
+            assertTrue(e.getMessage(), e.getMessage().contains("int8 vectors is not supported"));
+        }
+    }
+
+    private Path buildSeparatedSourceGraph(List<VectorFloat<?>> vecs, VectorSimilarityFunction vsf, boolean hierarchy, String name) throws IOException {
+        var ravv = new ListRandomAccessVectorValues(vecs, dimension);
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, vsf);
+        var builder = new GraphIndexBuilder(bsp, dimension, 16, 100, 1.2f, 1.2f, hierarchy, true, simdExecutor, parallelExecutor);
+        var graph = builder.build(ravv);
+        Path path = testDirectory.resolve(name);
+        var writerBuilder = new OnDiskGraphIndexWriter.Builder(graph, path);
+        writerBuilder.with(new SeparatedVectors(dimension, 0L));
+        try (var writer = writerBuilder.build()) {
+            writer.write(Feature.singleStateFactory(FeatureId.SEPARATED_VECTORS,
+                    ordinal -> new InlineVectors.State(ravv.getVector(ordinal))));
+        }
+        return path;
+    }
+
+    private Path buildInt8SourceGraph(int n, FeatureId id, String name) throws IOException {
+        List<ByteSequence<?>> vecs = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            byte[] raw = new byte[dimension];
+            getRandom().nextBytes(raw);
+            vecs.add(vectorTypeSupport.createByteSequence(raw));
+        }
+        var rabvv = new ListRandomAccessByteVectorValues(vecs, dimension);
+        var graph = GraphIndexBuilder.builder(rabvv, ByteVectorSimilarityFunction.EUCLIDEAN, 8)
+                .withBeamWidth(20)
+                .withNeighborOverflow(1.2f)
+                .withAlpha(1.2f)
+                .build()
+                .build(rabvv);
+        Path path = testDirectory.resolve(name);
+        var feature = id == FeatureId.INLINE_BYTE_VECTORS ? new InlineByteVectors(dimension) : new SeparatedByteVectors(dimension, 0L);
+        try (var writer = new OnDiskGraphIndexWriter.Builder(graph, path).with(feature).build()) {
+            writer.write(Feature.singleStateFactory(id, ordinal -> new InlineByteVectors.State(rabvv.getVector(ordinal))));
+        }
+        return path;
+    }
+
     private OnDiskGraphIndexCompactor openCompactor(List<Path> paths, VectorSimilarityFunction vsf) throws IOException {
         List<OnDiskGraphIndex> graphs = new ArrayList<>();
         List<FixedBitSet> live = new ArrayList<>();
@@ -2034,6 +2179,79 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
                     var v = vectorTypeSupport.createFloatVector(dimension);
                     for (int i = 0; i < count; i++) { view.getVectorInto(i, v, 0); assertVecEquals(expected[i], v, i); }
                 }
+            }
+        }
+    }
+
+    /**
+     * A caller may mark a source's gaps live (here every ordinal of the gapped source but its deleted nodes): the
+     * compactor drops the gaps' placeholder records, whole and per shard, so the output holds only real nodes.
+     */
+    @Test
+    public void testCompactSourceWithHolesMarkedLive() throws Exception {
+        VectorSimilarityFunction vsf = VectorSimilarityFunction.COSINE;
+        int n = 2000, stride = 5;
+        java.util.Random rnd = new java.util.Random(20261208);
+        List<VectorFloat<?>> holed = seededVectors(rnd, n, dimension), dense = seededVectors(rnd, n, dimension);
+        var ravv = new ListRandomAccessVectorValues(holed, dimension);
+        var builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(ravv, vsf), dimension, 16, 100, 1.2f, 1.2f, true, true, simdExecutor, parallelExecutor);
+        var graph = builder.build(ravv);
+        Path holedPath = testDirectory.resolve("holes_live_src");
+        Map<Integer, Integer> map = new HashMap<>();
+        for (int i = 0; i < n; i++) map.put(i, stride * i + 1); // a gap before every node, ordinal 0 included
+        try (var writer = new OnDiskGraphIndexWriter.Builder(graph, holedPath).with(new InlineVectors(dimension)).withMap(map).build()) {
+            var sup = new EnumMap<FeatureId, IntFunction<Feature.State>>(FeatureId.class);
+            sup.put(FeatureId.INLINE_VECTORS, ordinal -> new InlineVectors.State(ravv.getVector(ordinal)));
+            writer.write(sup);
+        }
+        Path densePath = buildPlainSourceGraph(dense, vsf, true, "holes_live_dense");
+        try (var rs0 = ReaderSupplierFactory.open(holedPath); var rs1 = ReaderSupplierFactory.open(densePath)) {
+            var g0 = OnDiskGraphIndex.load(rs0);
+            var g1 = OnDiskGraphIndex.load(rs1);
+            var live0 = new FixedBitSet(g0.getIdUpperBound());
+            live0.set(0, g0.getIdUpperBound());
+            for (int i = 0; i < n; i += 9) live0.clear(stride * i + 1); // deleted nodes
+            var live1 = new FixedBitSet(n);
+            live1.set(0, n);
+            int realLive0 = 0;
+            for (int i = 0; i < n; i++) if (i % 9 != 0) realLive0++;
+            int count = realLive0 + n;
+
+            Path out = testDirectory.resolve("holes_live_out");
+            var compactor = new OnDiskGraphIndexCompactor(List.of(g0, g1), List.of(live0, live1), vsf, null);
+            compactor.compact(out);
+            var mapper0 = compactor.ordinalMappers().get(0);
+            VectorFloat<?>[] expected = new VectorFloat<?>[count];
+            for (int ord = 0; ord < g0.getIdUpperBound(); ord++) {
+                int m = mapper0.oldToNew(ord);
+                boolean real = ord % stride == 1 && (ord / stride) % 9 != 0;
+                if (!real) { assertEquals("ordinal " + ord, OrdinalMapper.OMITTED, m); continue; }
+                assertTrue("ordinal " + m, m >= 0 && m < count);
+                expected[m] = holed.get(ord / stride);
+            }
+            for (int ord = 0; ord < n; ord++) expected[compactor.ordinalMappers().get(1).oldToNew(ord)] = dense.get(ord);
+            try (var rs = ReaderSupplierFactory.open(out)) {
+                var merged = OnDiskGraphIndex.load(rs);
+                assertEquals(count, merged.size(0));
+                assertEquals(count, merged.getIdUpperBound());
+                try (var view = merged.getView()) {
+                    var v = vectorTypeSupport.createFloatVector(dimension);
+                    for (int i = 0; i < count; i++) { view.getVectorInto(i, v, 0); assertVecEquals(expected[i], v, i); }
+                }
+            }
+
+            // per shard: the caller's shard bitsets cover the gaps too
+            var shard0 = live0.clone();
+            var shard1 = live1.clone();
+            Path shardOut = testDirectory.resolve("holes_live_shard");
+            var shardMappers = new OnDiskGraphIndexCompactor(List.of(g0, g1), List.of(live0, live1), vsf, null)
+                    .sharded().compactShard(List.of(shard0, shard1), shardOut);
+            for (int ord = 0; ord < g0.getIdUpperBound(); ord++) {
+                boolean real = ord % stride == 1 && (ord / stride) % 9 != 0;
+                if (!real) assertEquals("shard ordinal " + ord, OrdinalMapper.OMITTED, shardMappers.get(0).oldToNew(ord));
+            }
+            try (var rs = ReaderSupplierFactory.open(shardOut)) {
+                assertEquals(count, OnDiskGraphIndex.load(rs).size(0));
             }
         }
     }

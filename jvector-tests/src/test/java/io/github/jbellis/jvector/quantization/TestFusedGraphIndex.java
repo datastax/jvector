@@ -75,38 +75,38 @@ public class TestFusedGraphIndex extends RandomizedTest {
     public void testFusedGraph() throws Exception {
         // generate random graph, M=32, 256-dimension vectors
         var graph = new TestUtil.RandomlyConnectedGraphIndex(1000, 32, random);
-        var outputPath = testDirectory.resolve("large_graph");
         var vectors = createRandomVectors(1000,  512);
         var ravv = new ListRandomAccessVectorValues(vectors, 512);
         var pq = ProductQuantization.compute(ravv, 8, 256, false);
         var pqv = (PQVectors) pq.encodeAll(ravv);
 
-        TestUtil.writeFusedGraph(graph, ravv, pqv, FeatureId.INLINE_VECTORS, outputPath);
+        // An index records one similarity, so each is written to an index of its own.
+        for (var similarityFunction : VectorSimilarityFunction.values()) {
+            graph.withSimilarity(similarityFunction);
+            var outputPath = testDirectory.resolve("large_graph_" + similarityFunction);
+            TestUtil.writeFusedGraph(graph, ravv, pqv, FeatureId.INLINE_VECTORS, outputPath);
 
-        try (var readerSupplier = new SimpleMappedReader.Supplier(outputPath);
-             var onDiskGraph = OnDiskGraphIndex.load(readerSupplier, 0))
-        {
-            TestUtil.assertGraphEquals(graph, onDiskGraph);
-            try (var cachedOnDiskView = onDiskGraph.getView())
+            try (var readerSupplier = new SimpleMappedReader.Supplier(outputPath);
+                 var onDiskGraph = OnDiskGraphIndex.load(readerSupplier, 0);
+                 var cachedOnDiskView = onDiskGraph.getView())
             {
-                for (var similarityFunction : VectorSimilarityFunction.values()) {
-                    var queryVector = TestUtil.randomVector(random, 512);
-                    var pqScoreFunction = pqv.precomputedScoreFunctionFor(queryVector, similarityFunction);
-                    var fusedScoreFunction = cachedOnDiskView.approximateScoreFunctionFor(queryVector, similarityFunction);
+                TestUtil.assertGraphEquals(graph, onDiskGraph);
+                var queryVector = TestUtil.randomVector(random, 512);
+                var pqScoreFunction = pqv.precomputedScoreFunctionFor(queryVector, similarityFunction);
+                var fusedScoreFunction = cachedOnDiskView.approximateScoreFunctionFor(queryVector, similarityFunction);
 
-                    for (int i = 0; i < 50; i++) {
-                        var ordinal = random.nextInt(graph.size(0));
-                        fusedScoreFunction.enableSimilarityToNeighbors(ordinal);
+                for (int i = 0; i < 50; i++) {
+                    var ordinal = random.nextInt(graph.size(0));
+                    fusedScoreFunction.enableSimilarityToNeighbors(ordinal);
 
-                        var neighbors = cachedOnDiskView.getNeighborsIterator(0, ordinal);
-                        for (int j = 0; neighbors.hasNext(); j++) {
-                            var neighbor = neighbors.next();
-                            assertEquals(
-                                    pqScoreFunction.similarityTo(neighbor),
-                                    fusedScoreFunction.similarityToNeighbor(ordinal, j),
-                                    1e-3
-                            );
-                        }
+                    var neighbors = cachedOnDiskView.getNeighborsIterator(0, ordinal);
+                    for (int j = 0; neighbors.hasNext(); j++) {
+                        var neighbor = neighbors.next();
+                        assertEquals(
+                                pqScoreFunction.similarityTo(neighbor),
+                                fusedScoreFunction.similarityToNeighbor(ordinal, j),
+                                1e-3
+                        );
                     }
                 }
             }

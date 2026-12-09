@@ -22,6 +22,7 @@ import io.github.jbellis.jvector.graph.BatchedVectorValues;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.VectorAccess;
 import io.github.jbellis.jvector.graph.disk.CompactionContext;
+import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.graph.disk.QuantizationCompactionStrategy;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
@@ -35,9 +36,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.ForkJoinPool;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.IntUnaryOperator;
 import java.util.stream.IntStream;
@@ -45,6 +46,10 @@ import java.util.stream.IntStream;
 public abstract class PQVectors implements CompressedVectors {
     private static final Logger log = LoggerFactory.getLogger(PQVectors.class);
     private static final VectorTypeSupport vectorTypeSupport = VectorizationProvider.getInstance().getVectorTypeSupport();
+    // Off by default: outside builds, scoreFunctionFor reads the transposed codebooks strided, with no extra memory.
+    // -Djvector.pq.rowMajorScoreFunction=true has it read the model's row-major copy, made when needed, at the cost of
+    // about dimension * clusterCount floats per model. Enable only if it is hot; prefer precomputedScoreFunctionFor.
+    private static final boolean ROW_MAJOR_SCORE_FUNCTION = Boolean.getBoolean("jvector.pq.rowMajorScoreFunction");
 
     final ProductQuantization pq;
     protected ByteSequence<?>[] compressedDataChunks;
@@ -94,6 +99,16 @@ public abstract class PQVectors implements CompressedVectors {
         }
         for (int i = 0; i < diversityDecoders.length(); i++) diversityDecoders.set(i, null);
         pq.releaseBuildCaches();
+    }
+
+    /**
+     * Decodes vector {@code ordinal} into {@code target} during a build: from the model's row-major codebook copy, a
+     * build cache made here if diversity scoring has not made it yet and dropped by {@link #releaseBuildCaches}, so a
+     * build's per-node decodes read each centroid in one piece.
+     */
+    public void decodeForBuild(int ordinal, VectorFloat<?> target) {
+        pq.codebookLayout();
+        pq.decode(get(ordinal), target);
     }
 
     /** The centroid-pair tables created so far, with their holder. Allocates nothing. */
@@ -203,6 +218,10 @@ public abstract class PQVectors implements CompressedVectors {
             // subspace at a time with the vectors in SIMD lanes.
             var local = ravv.threadLocalSupplier();
             int blocks = (vectorCount + ProductQuantization.ENCODE_BLOCK - 1) / ProductQuantization.ENCODE_BLOCK;
+            // row-major codebooks for the block kernel, copied once for this encode and shared by its threads;
+            // anisotropic models encode one vector at a time and do not read them
+            VectorFloat<?>[] codebooks = pq.anisotropicThreshold > KMeansPlusPlusClusterer.UNWEIGHTED
+                                         ? null : pq.rowMajorCodebooks();
             simdExecutor.submit(() -> IntStream.range(0, blocks).parallel().forEach(b -> {
                 var values = local.get();
                 int first = b * ProductQuantization.ENCODE_BLOCK;
@@ -213,7 +232,7 @@ public abstract class PQVectors implements CompressedVectors {
                     vectors[i] = values.getVector(ordinalsMapping.applyAsInt(first + i));
                     codes[i] = PQVectors.get(chunks, first + i, layout.fullChunkVectors, pq.getSubspaceCount());
                 }
-                pq.encodeBlock(vectors, count, codes);
+                pq.encodeBlock(vectors, count, codes, codebooks);
             })).join();
             return new ImmutablePQVectors(pq, chunks, vectorCount, layout.fullChunkVectors, false);
         }
@@ -239,12 +258,72 @@ public abstract class PQVectors implements CompressedVectors {
         // pq codebooks
         pq.write(out, version);
 
-        // compressed vectors
-        out.writeInt(count());
-        out.writeInt(pq.getSubspaceCount());
-        for (int i = 0; i < validChunkCount(); i++) {
-            vectorTypeSupport.writeByteSequence(out, compressedDataChunks[i]);
+        // compressed vectors: exactly count() codes, so nothing follows them that the header does not count
+        int n = count();
+        int subspaces = pq.getSubspaceCount();
+        out.writeInt(n);
+        out.writeInt(subspaces);
+        long remaining = (long) n * subspaces;
+        for (int i = 0; i < validChunkCount() && remaining > 0; i++) {
+            ByteSequence<?> chunk = compressedDataChunks[i];
+            if (chunk.length() <= remaining) {
+                vectorTypeSupport.writeByteSequence(out, chunk);
+                remaining -= chunk.length();
+            } else {
+                // a growing collection's last chunk has room past its codes: write the codes only, in one call
+                writePrefix(out, chunk, (int) remaining);
+                remaining = 0;
+            }
         }
+    }
+
+    /** Writes the first {@code length} bytes of {@code chunk} from its own storage, without copying them. */
+    private static void writePrefix(IndexWriter out, ByteSequence<?> chunk, int length) throws IOException {
+        Object backing = chunk.get();
+        if (backing instanceof byte[]) {
+            out.write((byte[]) backing, chunk.offset(), length);
+        } else {
+            vectorTypeSupport.writeByteSequence(out, chunk.slice(0, length));
+        }
+    }
+
+    /**
+     * Writes as {@link #write(IndexWriter, int)} does, with the code at ordinal {@code newToOld[i]} at position
+     * {@code i}, for an index whose ordinals were renumbered as it was written. An entry of
+     * {@link OrdinalMapper#OMITTED} marks a hole and gets the all-zero code.
+     */
+    @Override
+    public void write(IndexWriter out, int version, int[] newToOld) throws IOException {
+        RenumberedOrder.check(newToOld, count());
+        pq.write(out, version);
+        int subspaces = pq.getSubspaceCount();
+        out.writeInt(newToOld.length);
+        out.writeInt(subspaces);
+        // Codes are gathered into about 1 MB and written a batch at a time, as the chunks of write(out, version) are,
+        // so an unbuffered writer is not called once per code.
+        int perBatch = Math.max(1, (1 << 20) / subspaces);
+        byte[] batch = new byte[Math.min(newToOld.length, perBatch) * subspaces];
+        int filled = 0;
+        for (int old : newToOld) {
+            int at = filled * subspaces;
+            if (old == OrdinalMapper.OMITTED) {
+                Arrays.fill(batch, at, at + subspaces, (byte) 0);
+            } else {
+                ByteSequence<?> chunk = getChunk(old);
+                int offset = getOffsetInChunk(old);
+                Object backing = chunk.get();
+                if (backing instanceof byte[]) {
+                    System.arraycopy(backing, chunk.offset() + offset, batch, at, subspaces);
+                } else {
+                    for (int j = 0; j < subspaces; j++) batch[at + j] = chunk.get(offset + j);
+                }
+            }
+            if (++filled == perBatch) {
+                out.write(batch, 0, filled * subspaces);
+                filled = 0;
+            }
+        }
+        if (filled > 0) out.write(batch, 0, filled * subspaces);
     }
 
     /**
@@ -302,8 +381,14 @@ public abstract class PQVectors implements CompressedVectors {
         }
     }
 
+    /**
+     * Reads centroids strided outside builds unless {@code jvector.pq.rowMajorScoreFunction} is set; for many scores
+     * per query, use {@link #precomputedScoreFunctionFor}.
+     */
     public ScoreFunction.ApproximateScoreFunction scoreFunctionFor(VectorFloat<?> q, VectorSimilarityFunction similarityFunction) {
         VectorFloat<?> centeredQuery = pq.globalCentroid == null ? q : VectorUtil.sub(q, pq.globalCentroid);
+        // the row-major codebooks, so each centroid is read in one piece: a build's if live, or made here if enabled
+        var layout = ROW_MAJOR_SCORE_FUNCTION ? pq.codebookLayout() : pq.liveCodebookLayout();
 
         final int subspaceCount = pq.getSubspaceCount();
         switch (similarityFunction) {
@@ -315,9 +400,7 @@ public abstract class PQVectors implements CompressedVectors {
                     float dp = 0;
                     for (int m = 0; m < subspaceCount; m++) {
                         int centroidIndex = Byte.toUnsignedInt(encodedChunk.get(m + encodedOffset));
-                        int centroidLength = pq.subvectorSizesAndOffsets[m][0];
-                        int centroidOffset = pq.subvectorSizesAndOffsets[m][1];
-                        dp += VectorUtil.dotProduct(pq.codebooks[m], centroidIndex * centroidLength, centeredQuery, centroidOffset, centroidLength);
+                        dp += pq.centroidDotProduct(layout, m, centroidIndex, centeredQuery);
                     }
                     // scale to [0, 1]
                     return (1 + dp) / 2;
@@ -332,11 +415,8 @@ public abstract class PQVectors implements CompressedVectors {
                     float norm2 = 0;
                     for (int m = 0; m < subspaceCount; m++) {
                         int centroidIndex = Byte.toUnsignedInt(encodedChunk.get(m + encodedOffset));
-                        int centroidLength = pq.subvectorSizesAndOffsets[m][0];
-                        int centroidOffset = pq.subvectorSizesAndOffsets[m][1];
-                        var codebookOffset = centroidIndex * centroidLength;
-                        sum += VectorUtil.dotProduct(pq.codebooks[m], codebookOffset, centeredQuery, centroidOffset, centroidLength);
-                        norm2 += VectorUtil.dotProduct(pq.codebooks[m], codebookOffset, pq.codebooks[m], codebookOffset, centroidLength);
+                        sum += pq.centroidDotProduct(layout, m, centroidIndex, centeredQuery);
+                        norm2 += pq.centroidNormSquared(m, centroidIndex);
                     }
                     float cosine = sum / (float) Math.sqrt(norm1 * norm2);
                     // scale to [0, 1]
@@ -350,9 +430,7 @@ public abstract class PQVectors implements CompressedVectors {
                     float sum = 0;
                     for (int m = 0; m < subspaceCount; m++) {
                         int centroidIndex = Byte.toUnsignedInt(encodedChunk.get(m + encodedOffset));
-                        int centroidLength = pq.subvectorSizesAndOffsets[m][0];
-                        int centroidOffset = pq.subvectorSizesAndOffsets[m][1];
-                        sum += VectorUtil.squareL2Distance(pq.codebooks[m], centroidIndex * centroidLength, centeredQuery, centroidOffset, centroidLength);
+                        sum += pq.centroidSquareDistance(layout, m, centroidIndex, centeredQuery);
                     }
                     // scale to [0, 1]
                     return 1 / (1 + sum);
@@ -540,11 +618,11 @@ public abstract class PQVectors implements CompressedVectors {
     }
 
 
-    VectorFloat<?> reusablePartialSums() {
-        return pq.reusablePartialSums();
+    VectorFloat<?> borrowPartialSums() {
+        return pq.borrowPartialSums();
     }
 
-    AtomicReference<VectorFloat<?>> partialSquaredMagnitudes() {
+    VectorFloat<?> partialSquaredMagnitudes() {
         return pq.partialSquaredMagnitudes();
     }
 

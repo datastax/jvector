@@ -18,7 +18,6 @@ package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.annotations.Experimental;
 import io.github.jbellis.jvector.disk.IndexWriter;
-import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
@@ -39,42 +38,28 @@ import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Supplier;
 
 /**
- * ASH codes for an index that grows while it is built and searched, and whose model can change while it does.
+ * ASH codes for an index that grows while it is built and searched, all encoded with one model.
  *
  * <p><b>Pages.</b> Codes are kept in pages of a fixed power-of-two number of vectors. A page holds its vectors'
- * codes, their decoded headers and the centered offsets symmetric scoring needs, and records the model that
- * encoded every vector in it. Stored data never moves: adding a vector writes into its page, and the page
- * table only grows.</p>
- *
- * <p><b>Changing models.</b> {@link #addModel} registers a model and {@link #useModel} makes it the one new pages
- * are encoded with. A page takes the current model when it is created, so the switch takes effect at the next
- * page. Existing pages are moved to a newer model one at a time with {@link #reencodePage}: the replacement is
- * built privately, from the caller's vectors, and published with a single release store, so a reader sees the
- * whole old page or the whole new one and never a mix. A scorer records which model encoded each vector it scores
- * and prepares each model it meets once; scoring is exact to each vector's own model throughout a change.
- * Codes from different models are never compared directly: a symmetric score across models scores the source
- * vector, read from the caller, against the target's code. {@link #snapshot} needs a single model.</p>
+ * codes, their decoded headers and the centered offsets symmetric scoring needs. Stored data never moves: adding a
+ * vector writes into its page, and the page table only grows.</p>
  *
  * <p><b>Concurrency.</b> Vectors may be added from many threads, each ordinal once. A vector may be scored once its
  * addition happens-before the scoring, for example because the adding thread then inserted the ordinal into a
- * concurrent graph in which the scoring thread found it. Pages may be re-encoded concurrently with additions and
- * searches. Ordinals should be dense; a missing ordinal scores as an all-zero code.</p>
+ * concurrent graph in which the scoring thread found it. Ordinals should be dense; a missing ordinal scores as an
+ * all-zero code.</p>
  *
- * <p>All models of one collection must share a code shape: original dimension, projected dimension and bits per
- * dimension, with one landmark. Scores of a model's codes are bit-for-bit those of {@link ASHVectors} with the same
- * codes.</p>
+ * <p>The model has one landmark. Scores are bit-for-bit those of {@link ASHVectors} with the same codes.</p>
  */
 @Experimental
 public final class MutableASHVectors implements MutableCompressedVectors<VectorFloat<?>> {
     /** Target page size in bytes; pages stay under G1's smallest humongous threshold. */
     static final int DEFAULT_PAGE_BYTES = 256 << 10;
     /**
-     * Most vectors per page. A page is the unit of a model change: a new model takes effect at the next page, and
-     * re-encoding replaces a page at a time. Small codes would otherwise fit tens of thousands to a page.
+     * Most vectors per page. Pages are allocated whole, so this bounds the memory allocated ahead of the vectors
+     * added; small codes would otherwise fit tens of thousands to a page.
      */
     static final int MAX_VECTORS_PER_PAGE = 1024;
     private static final VarHandle PAGE = MethodHandles.arrayElementVarHandle(Page[].class);
@@ -89,37 +74,25 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     private final int pageMask;
     private final boolean simdSymmetric;
 
-    /** Registered models by id; grows by copy under the lock. */
-    private volatile Model[] models;
-    /** The id new pages are encoded with. */
-    private volatile int current;
+    private final Model model;
 
     /** The page table; replaced (never shrunk) under the lock when it grows. */
     private volatile Page[] pages = new Page[4];
     /** One past the highest ordinal set. */
     private final AtomicInteger size = new AtomicInteger();
     private volatile long ramBytesUsed;
-    /** Pages per model id, guarded by this; and the ids with pages, ascending, republished when that set changes. */
-    private final int[] pagesPerModel = new int[256];
-    private volatile int[] inUseIds = new int[0];
-    private final AtomicLong reencodedMissing = new AtomicLong();
 
     private final ThreadLocal<AsymmetricHashing.QuantizedVector> scratch;
-    /** Batch scratch for page rebuilds, which every model of this collection's shape can use. */
-    private final ThreadLocal<AsymmetricHashing.EncodingBatch> encodingBatch;
-    private final ThreadLocal<int[]> batchSlots;
 
-    /** A model and what scoring with it needs, prepared once. */
+    /** The model and what scoring with it needs, prepared once. */
     static final class Model {
-        final int id;
         final AsymmetricHashing ash;
         final ASHScorer scorer;
         final float landmarkDot;
         final AsymmetricHashing.QuantizedVector zero;
         final float zeroCenteredOffset;
 
-        Model(int id, AsymmetricHashing ash) {
-            this.id = id;
+        Model(AsymmetricHashing ash) {
             this.ash = ash;
             this.scorer = new ASHScorer(ash);
             this.landmarkDot = ash.symmetricLandmarkTerm(0, 0);
@@ -128,20 +101,16 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
         }
     }
 
-    /** A page of codes encoded with one model. Its arrays are written only before it is complete. */
+    /** A page of codes; each slot is written once, when its vector is added. */
     static final class Page {
-        final int model;
         final long[] signs;
         final byte[] body;
         final float[] scales;
         final float[] offsets;
         final float[] centered;
         final byte[] landmarks;
-        /** Slots set so far; a page is complete when every slot is set. */
-        final AtomicInteger filled = new AtomicInteger();
 
-        Page(int model, int vectors, int signWords, int bodyBytes) {
-            this.model = model;
+        Page(int vectors, int signWords, int bodyBytes) {
             this.signs = signWords == 0 ? null : new long[vectors * signWords];
             this.body = bodyBytes == 0 ? null : new byte[vectors * bodyBytes];
             this.scales = new float[vectors];
@@ -151,14 +120,14 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
         }
 
         long bytes() {
-            return RamUsageEstimator.shallowSizeOfInstance(Page.class) + RamUsageEstimator.shallowSizeOfInstance(AtomicInteger.class)
+            return RamUsageEstimator.shallowSizeOfInstance(Page.class)
                     + (signs == null ? 0 : RamUsageEstimator.sizeOf(signs)) + (body == null ? 0 : RamUsageEstimator.sizeOf(body))
                     + RamUsageEstimator.sizeOf(scales) + RamUsageEstimator.sizeOf(offsets)
                     + RamUsageEstimator.sizeOf(centered) + RamUsageEstimator.sizeOf(landmarks);
         }
     }
 
-    /** An empty collection whose vectors will be encoded with {@code ash} until another model is chosen. */
+    /** An empty collection whose vectors will be encoded with {@code ash}. */
     public MutableASHVectors(AsymmetricHashing ash) {
         this(ash, DEFAULT_PAGE_BYTES);
     }
@@ -176,68 +145,32 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
         this.pageShift = 31 - Integer.numberOfLeadingZeros(Math.max(1, Math.min(MAX_VECTORS_PER_PAGE, pageBytes / stride)));
         this.pageMask = (1 << pageShift) - 1;
         this.simdSymmetric = VU.supportsAshSymmetricScoring() && (bits == 1 || VU.supportsAshSymmetricDotAt());
-        this.models = new Model[]{new Model(0, ash)};
-        this.current = 0;
+        this.model = new Model(ash);
         this.scratch = ThreadLocal.withInitial(() ->
                 AsymmetricHashing.QuantizedVector.createEmpty(quantizedDim, bits));
-        this.encodingBatch = ThreadLocal.withInitial(ash::newEncodingBatch);
-        this.batchSlots = ThreadLocal.withInitial(() -> new int[encodingBatch.get().capacity()]);
         this.ramBytesUsed = RamUsageEstimator.shallowSizeOfInstance(MutableASHVectors.class)
                 + RamUsageEstimator.shallowSizeOf(pages);
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Models
+    // Model
 
-    /** Registers {@code ash}, which must have this collection's code shape, and returns its id. */
-    public synchronized int addModel(AsymmetricHashing ash) {
-        Objects.requireNonNull(ash, "ash");
-        if (ash.originalDimension != originalDimension || ash.quantizedDim != quantizedDim
-                || ash.bitsPerDimension != bits || ash.landmarkCount != 1)
-            throw new IllegalArgumentException("A new model must have the collection's code shape and one landmark");
-        if (ash.similarityFunction() != similarityFunction())
-            throw new IllegalArgumentException("A new model must have the collection's similarity, "
-                    + similarityFunction() + "; got " + ash.similarityFunction());
-        Model[] m = models;
-        if (m.length == 256) throw new IllegalStateException("At most 256 models per collection");
-        Model[] next = Arrays.copyOf(m, m.length + 1);
-        next[m.length] = new Model(m.length, ash);
-        models = next;
-        return m.length;
-    }
-
-    /** Encodes pages created from now on with model {@code id}; see the class comment. */
-    public void useModel(int id) {
-        Objects.checkIndex(id, models.length);
-        current = id;
-    }
-
-    /** The id new pages are encoded with. */
-    public int currentModel() {
-        return current;
-    }
-
-    /** The model with {@code id}. */
-    public AsymmetricHashing model(int id) {
-        return models[id].ash;
-    }
-
-    /** The model new pages are encoded with. */
+    /** The model every vector is encoded with. */
     @Override
     public AsymmetricHashing getCompressor() {
-        return models[current].ash;
+        return model.ash;
     }
 
-    /** The similarity every model of this collection was trained for, which every scorer of it uses. */
+    /** The similarity the model was trained for, which every scorer of this collection uses. */
     @Override
     public VectorSimilarityFunction similarityFunction() {
-        return models[0].ash.similarityFunction();
+        return model.ash.similarityFunction();
     }
 
     // ---------------------------------------------------------------------------------------------
     // Pages
 
-    /** The page holding {@code node}, or null if none was created. Acquire, so a swapped page is seen whole. */
+    /** The page holding {@code node}, or null if none was created. Acquire, so a new page is seen whole. */
     private Page page(int node) {
         Page[] t = pages;
         int p = node >>> pageShift;
@@ -253,7 +186,7 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
         return p < t.length ? t[p] : null;
     }
 
-    /** The page for {@code node}, creating it, and pages before it, with the current model if needed. */
+    /** The page for {@code node}, creating it, and pages before it, if needed. */
     private Page pageForWrite(int node) {
         Page page = page(node);
         if (page != null) return page;
@@ -269,9 +202,8 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
             }
             for (int i = 0; i <= p; i++) {
                 if (t[i] == null) {
-                    Page created = new Page(current, pageMask + 1, signWords, bodyBytes);
+                    Page created = new Page(pageMask + 1, signWords, bodyBytes);
                     ramBytesUsed += created.bytes();
-                    countPage(created.model, +1);
                     PAGE.setRelease(t, i, created);
                 }
             }
@@ -297,15 +229,14 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
         }
     }
 
-    /** Encodes {@code vector} with its page's model and stores the code at {@code ordinal}. */
+    /** Encodes {@code vector} and stores the code at {@code ordinal}. */
     @Override
     public void encodeAndSet(int ordinal, VectorFloat<?> vector) {
         if (ordinal < 0) throw new IndexOutOfBoundsException("Negative ordinal " + ordinal);
         Page page = pageForWrite(ordinal);
         var code = scratch.get();
-        float centered = models[page.model].ash.encodeToWithCenteredOffset(vector, code);
+        float centered = model.ash.encodeToWithCenteredOffset(vector, code);
         store(page, ordinal & pageMask, code, centered);
-        page.filled.incrementAndGet();
         extendSize(ordinal);
     }
 
@@ -314,9 +245,7 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     public void setZero(int ordinal) {
         if (ordinal < 0) throw new IndexOutOfBoundsException("Negative ordinal " + ordinal);
         Page page = pageForWrite(ordinal);
-        Model m = models[page.model];
-        store(page, ordinal & pageMask, m.zero, m.zeroCenteredOffset);
-        page.filled.incrementAndGet();
+        store(page, ordinal & pageMask, model.zero, model.zeroCenteredOffset);
         extendSize(ordinal);
     }
 
@@ -333,165 +262,9 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
         return pageMask + 1;
     }
 
-    /** The model id of page {@code index}, or -1 if that page does not exist. */
-    public int pageModel(int index) {
-        Page page = index < pages.length ? (Page) PAGE.getAcquire(pages, index) : null;
-        return page == null ? -1 : page.model;
-    }
-
-    /** True when every slot of page {@code index} has been set. */
-    public boolean isPageComplete(int index) {
-        Page page = index < pages.length ? (Page) PAGE.getAcquire(pages, index) : null;
-        return page != null && page.filled.get() == pageMask + 1;
-    }
-
-    /**
-     * Replaces complete page {@code index} with one encoded by model {@code id}, reading its vectors from
-     * {@code vectors}, in one call. See {@link #rebuild} to spread the work out.
-     *
-     * @return false if the page is missing, incomplete, already encoded with that model, or was replaced meanwhile
-     */
-    public boolean reencodePage(int index, int id, RandomAccessVectorValues vectors) {
-        var rebuild = rebuild(index, id);
-        if (rebuild == null) return false;
-        rebuild.encode(vectorsPerPage(), vectors);
-        return rebuild.publish();
-    }
-
-    /**
-     * Starts replacing complete page {@code index} with one encoded by model {@code id}. The replacement is built
-     * privately, a few vectors at a time, and published whole; see the class comment.
-     *
-     * @return the rebuild, or null if the page is missing, incomplete or already encoded with that model
-     */
-    public PageRebuild rebuild(int index, int id) {
-        return rebuild(index, id, false);
-    }
-
-    /**
-     * As {@link #rebuild(int, int)}, also for a page that is not complete, such as the last page. Only for a
-     * caller that adds no vectors until the rebuild is published: an addition to the old page meanwhile is lost.
-     * Ordinals at or beyond {@link #count()} get the all-zero code.
-     */
-    public PageRebuild rebuildQuiesced(int index, int id) {
-        return rebuild(index, id, true);
-    }
-
-    private PageRebuild rebuild(int index, int id, boolean quiesced) {
-        Objects.checkIndex(id, models.length);
-        Page old = index < pages.length ? (Page) PAGE.getAcquire(pages, index) : null;
-        if (old == null || old.model == id || (!quiesced && old.filled.get() != pageMask + 1)) return null;
-        return new PageRebuild(index, old, models[id]);
-    }
-
-    /** Slots re-encoded as all-zero codes because the caller had no vector for them, such as deleted vectors. */
-    public long reencodedMissing() {
-        return reencodedMissing.get();
-    }
-
-    /** A replacement page being built; used by one thread at a time. */
-    public final class PageRebuild {
-        private final int index;
-        private final Page old;
-        private final Page fresh;
-        private final Model model;
-        private int next;
-
-        private PageRebuild(int index, Page old, Model model) {
-            this.index = index;
-            this.old = old;
-            this.model = model;
-            this.fresh = new Page(model.id, pageMask + 1, signWords, bodyBytes);
-        }
-
-        /** The page being replaced. */
-        public int index() {
-            return index;
-        }
-
-        /** True when every vector of the page has been encoded. */
-        public boolean isFull() {
-            return next > pageMask;
-        }
-
-        /**
-         * Encodes up to {@code max} more of the page's vectors, read from {@code vectors}; an ordinal the caller has
-         * no vector for (null) gets the all-zero code.
-         *
-         * @return the number encoded
-         */
-        public int encode(int max, RandomAccessVectorValues vectors) {
-            int base = index << pageShift, done = 0, n = count();
-            // Vectors are encoded in batches, as a fixed store's are; each batch's slots are remembered in order.
-            var batch = encodingBatch.get();
-            int[] slots = batchSlots.get();
-            batch.clear();
-            for (; done < max && next <= pageMask; done++, next++) {
-                if (base + next >= n) {
-                    store(fresh, next, model.zero, model.zeroCenteredOffset);
-                    continue;
-                }
-                VectorFloat<?> v = vectors.getVector(base + next);
-                if (v == null) {
-                    store(fresh, next, model.zero, model.zeroCenteredOffset);
-                    reencodedMissing.incrementAndGet();
-                } else {
-                    slots[batch.size()] = next;
-                    model.ash.addToBatch(batch, v);
-                    if (batch.isFull()) storeBatch(batch, slots);
-                }
-            }
-            storeBatch(batch, slots);
-            return done;
-        }
-
-        private void storeBatch(AsymmetricHashing.EncodingBatch batch, int[] slots) {
-            model.ash.encodeBatch(batch);
-            for (int i = 0; i < batch.size(); i++) store(fresh, slots[i], batch.code(i), batch.centeredOffset(i));
-            batch.clear();
-        }
-
-        /**
-         * Publishes the full replacement with one release store.
-         *
-         * @return false if the page was replaced by another rebuild meanwhile
-         * @throws IllegalStateException if the replacement is not full
-         */
-        public boolean publish() {
-            if (!isFull()) throw new IllegalStateException("Page " + index + " is not fully re-encoded");
-            fresh.filled.set(old.filled.get());
-            synchronized (MutableASHVectors.this) {
-                Page[] t = pages;
-                if (t[index] != old) return false;
-                ramBytesUsed += fresh.bytes() - old.bytes();
-                countPage(fresh.model, +1);
-                countPage(old.model, -1);
-                PAGE.setRelease(t, index, fresh);
-            }
-            return true;
-        }
-    }
-
-    /** Called with the lock held. */
-    private void countPage(int model, int delta) {
-        int before = pagesPerModel[model];
-        pagesPerModel[model] = before + delta;
-        if ((before == 0) != (before + delta == 0)) {
-            int[] ids = new int[256];
-            int n = 0;
-            for (int i = 0; i < 256; i++) if (pagesPerModel[i] > 0) ids[n++] = i;
-            inUseIds = Arrays.copyOf(ids, n);
-        }
-    }
-
     /** The memory one vector's code takes in a page: its sign words, body bytes, scale, offsets and landmark. */
     public long bytesPerVector() {
         return (long) signWords * Long.BYTES + bodyBytes + 3L * Float.BYTES + Byte.BYTES;
-    }
-
-    /** Ids of the models that encode at least one page, ascending. */
-    public int[] modelsInUse() {
-        return inUseIds.clone();
     }
 
     @Override
@@ -506,7 +279,7 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     public ScoreFunction.AdaptiveApproximateScoreFunction scoreFunctionFor(VectorFloat<?> query,
                                                                           VectorSimilarityFunction similarityFunction) {
         getCompressor().checkSimilarity(similarityFunction);
-        return new QueryScoreFunction(query);
+        return new QueryScoreFunction(prepare(model, query));
     }
 
     @Override
@@ -516,10 +289,9 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     }
 
     /**
-     * A preparer for queries to this collection, for its current model: it projects queries, several at once when
-     * they arrive together, so {@link #scoreFunctionFor(PreparedQuery)} scores without projecting again. Queued
-     * search uses it to prepare waiting queries in one batch. A preparer made before a model change still works:
-     * the other models in use are prepared from the query vector when scored.
+     * A preparer for queries to this collection: it projects queries, several at once when they arrive together, so
+     * {@link #scoreFunctionFor(PreparedQuery)} scores without projecting again. Queued search uses it to prepare
+     * waiting queries in one batch.
      */
     public QueryPreparer queryPreparer() {
         return new ASHQueryPreparer(getCompressor());
@@ -535,15 +307,12 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
         if (!(query instanceof ASHQueryPreparer.State))
             throw new IllegalArgumentException("Prepared query belongs to another kind of index");
         var ash = ((ASHQueryPreparer.State) query).ash;
-        Model[] ms = models;
-        for (Model m : ms) {
-            if (m.ash == ash) return new QueryScoreFunction(query.queryVector(), m.id,
-                    ASHQueryPreparer.state(ash, query, true).prepared);
-        }
-        throw new IllegalArgumentException("Prepared query belongs to a model this collection does not use");
+        if (ash != model.ash)
+            throw new IllegalArgumentException("Prepared query belongs to a model this collection does not use");
+        return new QueryScoreFunction(prepare(model, ASHQueryPreparer.state(ash, query, true).prepared));
     }
 
-    /** A query prepared for one model: the same arithmetic {@link ASHVectors} uses for that model's codes. */
+    /** A prepared query: the same arithmetic {@link ASHVectors} uses for the model's codes. */
     private abstract static class ModelQuery {
         abstract float similarityTo(Page page, int slot);
 
@@ -643,56 +412,22 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
         return simd;
     }
 
-    /**
-     * Scores a raw query against each node with the node's own model. Every model in use is prepared up front,
-     * so the bound covers every node; a model that comes into use later is prepared when first met.
-     */
+    /** Scores a query, prepared once, against each node's code. */
     private final class QueryScoreFunction implements ScoreFunction.AdaptiveApproximateScoreFunction {
-        private final VectorFloat<?> query;
-        private ModelQuery[] prepared = new ModelQuery[models.length];
-        private float bound = Float.NEGATIVE_INFINITY;
+        private final ModelQuery prepared;
 
-        QueryScoreFunction(VectorFloat<?> query) {
-            this(query, -1, null);
-        }
-
-        /** With {@code qp} already prepared for model {@code preparedId}; the other models are prepared here. */
-        QueryScoreFunction(VectorFloat<?> query, int preparedId, ASHScorer.QueryPrecompute qp) {
-            this.query = query;
-            if (preparedId >= 0) {
-                if (preparedId >= prepared.length) prepared = Arrays.copyOf(prepared, preparedId + 1);
-                use(preparedId, MutableASHVectors.this.prepare(models[preparedId], qp));
-            }
-            int[] inUse = inUseIds;
-            if (inUse.length == 0 && current != preparedId) prepare(current);
-            for (int id : inUse) if (id != preparedId) prepare(id);
-        }
-
-        private void use(int id, ModelQuery q) {
-            prepared[id] = q;
-            float b = q.dotProductBound();
-            if (!(b <= bound)) bound = b;
-        }
-
-        private ModelQuery prepare(int id) {
-            if (id >= prepared.length) prepared = Arrays.copyOf(prepared, models.length);
-            ModelQuery q = MutableASHVectors.this.prepare(models[id], query);
-            use(id, q);
-            return q;
+        QueryScoreFunction(ModelQuery prepared) {
+            this.prepared = prepared;
         }
 
         @Override
         public float similarityTo(int node) {
-            Page page = page(node);
-            var p = prepared;
-            ModelQuery q = page.model < p.length ? p[page.model] : null;
-            if (q == null) q = prepare(page.model);
-            return q.similarityTo(page, node & pageMask);
+            return prepared.similarityTo(page(node), node & pageMask);
         }
 
         @Override
         public float dotProductBound() {
-            return bound;
+            return prepared.dotProductBound();
         }
 
         @Override
@@ -709,12 +444,9 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     // ---------------------------------------------------------------------------------------------
     // Symmetric (code-to-code) scoring
 
-    /**
-     * Scores node {@code a} against other nodes: code to code when both have the same model; otherwise
-     * {@code a}'s vector, read from {@code vectors}, against the other node's code.
-     */
-    ScoreFunction.AdaptiveApproximateScoreFunction symmetricFunctionFor(int a, Supplier<RandomAccessVectorValues> vectors) {
-        return new SymmetricScoreFunction(a, page(a), vectors);
+    /** Scores node {@code a}'s code against other nodes' codes. */
+    ScoreFunction.AdaptiveApproximateScoreFunction symmetricFunctionFor(int a) {
+        return new SymmetricScoreFunction(a, page(a));
     }
 
     /** Per-thread buffer that batch scoring gathers codes into; it grows to the largest batch. */
@@ -727,26 +459,19 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     }
 
     private final class SymmetricScoreFunction implements ScoreFunction.AdaptiveApproximateScoreFunction {
-        private final int node;
         private final Page source;
         private final int sourceSlot;
-        private final Model model;
         private final ASHScoreScale scoreScale;
         private final float scale;
         private final float centered;
-        private final Supplier<RandomAccessVectorValues> vectors;
         private final boolean batch;
-        private ScoreFunction.AdaptiveApproximateScoreFunction crossModel;
 
-        SymmetricScoreFunction(int node, Page source, Supplier<RandomAccessVectorValues> vectors) {
-            this.node = node;
+        SymmetricScoreFunction(int node, Page source) {
             this.source = source;
             this.sourceSlot = node & pageMask;
-            this.model = models[source.model];
             this.scoreScale = model.ash.scores();
             this.scale = source.scales[sourceSlot];
             this.centered = source.centered[sourceSlot];
-            this.vectors = vectors;
             this.batch = simdSymmetric && bits != 1 && VU.supportsAshSymmetricDotRows();
         }
 
@@ -760,23 +485,16 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
                     target.signs, slot * signWords, target.body, slot * bodyBytes, quantizedDim, bits);
         }
 
-        /** The source vector against a node of another model. */
-        private float crossModel(int target) {
-            if (crossModel == null) crossModel = new QueryScoreFunction(vectors.get().getVector(node));
-            return crossModel.similarityTo(target);
-        }
-
         @Override
         public float similarityTo(int target) {
             Page page = page(target);
-            if (page.model != model.id) return crossModel(target);
             int slot = target & pageMask;
             float dot = (scale * page.scales[slot]) * codeDot(page, slot)
                     + (centered + page.centered[slot]) + model.landmarkDot;
             return similarity(dot);
         }
 
-        /** The similarity of a same-model estimate, in the source model's units. */
+        /** The similarity of an estimated dot product. */
         private float similarity(float dot) {
             return scoreScale.similarity(dot);
         }
@@ -791,7 +509,7 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
             return batch;
         }
 
-        /** Gathers same-model codes into one buffer and scores them in one call; same scores as one at a time. */
+        /** Gathers the codes into one buffer and scores them in one call; same scores as one at a time. */
         @Override
         public void similarityTo(int[] nodes, int count, float[] scores) {
             // Without the rows kernel (1-bit codes, or no SIMD), score one at a time.
@@ -801,26 +519,18 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
             }
             byte[] rows = gather(count * bodyBytes);
             Page[] targets = new Page[count];
-            int same = 0;
             for (int i = 0; i < count; i++) {
                 Page page = page(nodes[i]);
                 targets[i] = page;
-                if (page.model == model.id) {
-                    System.arraycopy(page.body, (nodes[i] & pageMask) * bodyBytes, rows, same * bodyBytes, bodyBytes);
-                    same++;
-                }
+                System.arraycopy(page.body, (nodes[i] & pageMask) * bodyBytes, rows, i * bodyBytes, bodyBytes);
             }
-            float[] dots = same == count ? scores : new float[same];
-            if (same > 0) VU.ashSymmetricDotRows(source.body, sourceSlot * bodyBytes, rows, bodyBytes, same,
-                    quantizedDim, bits, dots);
-            for (int i = 0, k = 0; i < count; i++) {
+            VU.ashSymmetricDotRows(source.body, sourceSlot * bodyBytes, rows, bodyBytes, count, quantizedDim, bits,
+                    scores);
+            for (int i = 0; i < count; i++) {
                 Page page = targets[i];
-                if (page.model != model.id) {
-                    scores[i] = crossModel(nodes[i]);
-                    continue;
-                }
                 int slot = nodes[i] & pageMask;
-                float dot = (scale * page.scales[slot]) * dots[k++] + (centered + page.centered[slot]) + model.landmarkDot;
+                float dot = (scale * page.scales[slot]) * scores[i] + (centered + page.centered[slot])
+                        + model.landmarkDot;
                 scores[i] = similarity(dot);
             }
         }
@@ -829,29 +539,11 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     @Override
     public ScoreFunction.AdaptiveApproximateScoreFunction diversityFunctionFor(int node, VectorSimilarityFunction similarityFunction) {
         getCompressor().checkSimilarity(similarityFunction);
-        return symmetricFunctionFor(node, () -> {
-            throw new IllegalStateException("Scoring across models needs the source vectors; use buildScoreProvider");
-        });
+        return symmetricFunctionFor(node);
     }
 
-    /** The largest length any model in use has encoded; with one model, that model's. */
-    private float maxEncodedNorm() {
-        float m = Float.NaN;
-        for (int id : inUseIds) {
-            float n = models[id].ash.maxEncodedNorm();
-            if (!(n <= m)) m = n;
-        }
-        return Float.isNaN(m) ? models[current].ash.maxEncodedNorm() : m;
-    }
-
-    /**
-     * Graph construction scoring over these codes: symmetric between codes of one model, and from the caller's
-     * vector across models, as the class comment describes.
-     *
-     * @param vectors the caller's vectors, read only when scoring across models
-     */
-    public BuildScoreProvider buildScoreProvider(RandomAccessVectorValues vectors) {
-        var views = vectors.threadLocalSupplier();
+    /** Graph construction scoring over these codes, code to code. */
+    public BuildScoreProvider buildScoreProvider() {
         return new BuildScoreProvider() {
             @Override
             public boolean isExact() {
@@ -859,8 +551,13 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
             }
 
             @Override
+            public VectorSimilarityFunction similarityFunction() {
+                return MutableASHVectors.this.similarityFunction();
+            }
+
+            @Override
             public VectorFloat<?> approximateCentroid() {
-                return models[current].ash.landmarks[0].copy();
+                return model.ash.landmarks[0].copy();
             }
 
             @Override
@@ -870,8 +567,8 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
 
             @Override
             public SearchScoreProvider searchProviderFor(int node) {
-                float m = maxEncodedNorm();
-                return new DefaultSearchScoreProvider(symmetricFunctionFor(node, views), null,
+                float m = model.ash.maxEncodedNorm();
+                return new DefaultSearchScoreProvider(symmetricFunctionFor(node), null,
                         similarityFunction(), m * m);
             }
 
@@ -885,7 +582,7 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     // ---------------------------------------------------------------------------------------------
     // Snapshots and accounting
 
-    /** A fixed copy of every vector added so far, in ordinal order; requires a single model in use. */
+    /** A fixed copy of every vector added so far, in ordinal order. */
     public ASHVectors snapshot() {
         int n = count();
         int[] identity = new int[n];
@@ -896,14 +593,10 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     /**
      * A fixed copy holding the vector at ordinal {@code newToOld[i]} at position {@code i}, for writing an index
      * whose ordinals were renumbered. An entry of {@link OrdinalMapper#OMITTED} marks a hole in the new ordinal
-     * space and gets the all-zero code, as {@link #setZero} stores. Every vector must be encoded with one model:
-     * finish moving pages to a newer model first.
+     * space and gets the all-zero code, as {@link #setZero} stores.
      */
     public ASHVectors snapshot(int[] newToOld) {
-        int[] inUse = inUseIds;
-        if (inUse.length > 1)
-            throw new IllegalStateException("A snapshot needs a single model; pages use models " + Arrays.toString(inUse));
-        Model m = models[inUse.length == 0 ? current : inUse[0]];
+        Model m = model;
         var codes = ASHCodes.allocate(newToOld.length, quantizedDim, bits);
         float[] centered = new float[newToOld.length];
         var code = AsymmetricHashing.QuantizedVector.createEmpty(quantizedDim, bits);
@@ -942,15 +635,17 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
         return code;
     }
 
-    /** The model id that encoded {@code ordinal}. */
-    public int modelOf(int ordinal) {
-        return page(ordinal).model;
-    }
-
-    /** Writes a {@link #snapshot()}, which needs a single model. */
+    /** Writes a {@link #snapshot()}. */
     @Override
     public void write(IndexWriter out, int version) throws IOException {
         snapshot().write(out, version);
+    }
+
+    /** Writes a {@link #snapshot(int[])} for an index whose ordinals were renumbered as it was written. */
+    @Override
+    public void write(IndexWriter out, int version, int[] newToOld) throws IOException {
+        RenumberedOrder.check(newToOld, count());
+        snapshot(newToOld).write(out, version);
     }
 
     @Override
@@ -960,33 +655,27 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
 
     @Override
     public int getCompressedSize() {
-        return models[current].ash.compressedVectorSize();
+        return model.ash.compressedVectorSize();
     }
 
-    /** Pages, page table, models and this object. Does not allocate. */
+    /** Pages, page table, model and this object. Does not allocate. */
     @Override
     public long ramBytesUsed() {
-        long bytes = ramBytesUsed;
-        for (Model m : models) bytes += m.ash.ramBytesUsed();
-        return bytes;
+        return ramBytesUsed + model.ash.ramBytesUsed();
     }
 
-    /** The part of {@link #ramBytesUsed} held in native memory: the models' native projections. */
+    /** The part of {@link #ramBytesUsed} held in native memory: the model's native projections. */
     public long nativeBytesUsed() {
-        long bytes = 0;
-        for (Model m : models) bytes += m.ash.nativeBytesUsed();
-        return bytes;
+        return model.ash.nativeBytesUsed();
     }
 
-    /** The heap the models use, which pages of codes do not include. */
+    /** The heap the model uses, which pages of codes do not include. */
     public long modelHeapBytes() {
-        long bytes = 0;
-        for (Model m : models) bytes += m.ash.ramBytesUsed() - m.ash.nativeBytesUsed();
-        return bytes;
+        return model.ash.ramBytesUsed() - model.ash.nativeBytesUsed();
     }
 
     @Override
     public String toString() {
-        return "MutableASHVectors{count=" + count() + ", models=" + models.length + ", current=" + models[current].ash + '}';
+        return "MutableASHVectors{count=" + count() + ", model=" + model.ash + '}';
     }
 }

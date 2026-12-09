@@ -70,8 +70,10 @@ nav:
   - Guides:
       - Choosing an index: choosing-an-index.md
       - Graph construction: graph-construction.md
+      - Streaming index construction: streaming-indexes.md
       - Fused and separated layouts: fused-and-separated.md
       - Tuning construction and search: tuning.md
+      - Query tables and search lifetime: search-lifetime.md
       - Memory and disk sizing: sizing.md
       - Larger-than-memory indexes: larger-than-memory-indexes.md
       - Compaction: compaction.md
@@ -86,6 +88,7 @@ nav:
           - Performance: ash-performance.md
       - NVQ (reranking): nvq.md
       - Binary quantization (BQ): bq.md
+      - Affine INT8 graphs: aint8.md
   - Benchmarking:
       - Running benchmarks: benchmarking.md
       - BenchYAML guide: benchyaml-guide.md

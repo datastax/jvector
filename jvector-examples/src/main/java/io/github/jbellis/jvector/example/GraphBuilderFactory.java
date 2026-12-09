@@ -29,6 +29,7 @@ import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.graph.disk.RandomAccessOnDiskGraphIndexWriter;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
+import io.github.jbellis.jvector.quantization.AffineInt8Vectors;
 import io.github.jbellis.jvector.quantization.BQVectors;
 import io.github.jbellis.jvector.quantization.ASHVectors;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
@@ -130,11 +131,13 @@ final class GraphBuilderFactory {
         if (encoded instanceof PQVectors) {
             bsp = BuildScoreProvider.pqBuildScoreProvider(similarity, (PQVectors) encoded);
         } else if (encoded instanceof BQVectors) {
-            bsp = BuildScoreProvider.bqBuildScoreProvider((BQVectors) encoded);
+            bsp = BuildScoreProvider.bqBuildScoreProvider(similarity, (BQVectors) encoded);
         } else if (encoded instanceof ASHVectors) {
             bsp = ASHConstructionScoring.create(similarity, (ASHVectors) encoded, raw, ashMode);
+        } else if (encoded instanceof AffineInt8Vectors) {
+            bsp = BuildScoreProvider.aint8BuildScoreProvider((AffineInt8Vectors) encoded);
         } else {
-            throw new IllegalArgumentException("Construction supports PQ, BQ or ASH build compression");
+            throw new IllegalArgumentException("Construction supports PQ, BQ, ASH or AINT8 build compression");
         }
         return bsp;
     }

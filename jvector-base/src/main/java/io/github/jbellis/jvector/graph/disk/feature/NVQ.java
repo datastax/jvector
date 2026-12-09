@@ -37,12 +37,10 @@ import java.io.UncheckedIOException;
 public class NVQ extends AbstractFeature {
     private final NVQuantization nvq;
     private final NVQScorer scorer;
-    private final ThreadLocal<QuantizedVector> reusableQuantizedVector;
 
     public NVQ(NVQuantization nvq) {
         this.nvq = nvq;
         scorer = new NVQScorer(this.nvq);
-        reusableQuantizedVector = ThreadLocal.withInitial(() -> NVQuantization.QuantizedVector.createEmpty(nvq.subvectorSizesAndOffsets, nvq.bitsPerDimension));
     }
 
     @Override
@@ -110,13 +108,14 @@ public class NVQ extends AbstractFeature {
         var function = scorer.scoreFunctionFor(queryVector, vsf);
 
         return node2 -> {
+            QuantizedVector quantized = NVQScratch.forShape(nvq);
             try {
                 var reader = source.featureReaderForNode(node2, FeatureId.NVQ_VECTORS);
-                QuantizedVector.loadInto(reader, reusableQuantizedVector.get());
+                QuantizedVector.loadInto(reader, quantized);
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
-            return function.similarityTo(reusableQuantizedVector.get());
+            return function.similarityTo(quantized);
         };
     }
 }

@@ -631,6 +631,16 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
     }
 
     /**
+     * The projected dimensions of codes of {@code encodedBits} bits, header included, at {@code bitsPerDimension}
+     * bits per dimension for vectors of {@code dimension}, with the checks training makes.
+     *
+     * @throws IllegalArgumentException if training would reject the configuration
+     */
+    public static int projectedDimensions(int dimension, int encodedBits, int bitsPerDimension) {
+        return validateEncodedBits(encodedBits, HEADER_BITS, dimension, bitsPerDimension);
+    }
+
+    /**
      * Validates encodedBits and returns the projected dimension count.
      */
     private static int validateEncodedBits(

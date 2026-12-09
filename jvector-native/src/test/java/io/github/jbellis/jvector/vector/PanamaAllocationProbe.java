@@ -23,7 +23,11 @@ import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.lang.management.ManagementFactory;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -66,12 +70,25 @@ public final class PanamaAllocationProbe {
             // Widths that score diversity from decoded rows (4 and 8 are above).
             for (int size : new int[]{6, 12}) names.add("pqpair-" + vsf + "-" + size);
         }
+        // Encoding one vector at a time, as inserts and compactions do: uncentered and centered models.
+        for (String centering : new String[]{"plain", "centered"}) {
+            for (int size : PQ_SUBSPACE_SIZES) names.add("pqencode-" + centering + "-" + size);
+        }
         for (String f : new String[]{"dot", "euclidean", "cosine"}) {
             for (int dim : EXACT_DIMS) names.add("exact-" + f + "-" + dim);
         }
         names.add("exact4-dot-768");
         names.add("exact4-euclidean-768");
         names.add("exact4-cosine-768");
+        for (String f : new String[]{"dot", "euclidean", "cosine"}) {
+            for (String order : new String[]{"le", "be"}) {
+                for (int dim : new int[]{100, 768}) {
+                    names.add("inplace-" + f + "-" + order + "-" + dim);
+                    names.add("inplace4-" + f + "-" + order + "-" + dim);
+                    names.add("inplacepair-" + f + "-" + order + "-" + dim);
+                }
+            }
+        }
         names.add("nvq-dot-768");
         names.add("nvq-euclidean-768");
         names.add("nvq-cosine-768");
@@ -85,6 +102,8 @@ public final class PanamaAllocationProbe {
             names.add("int8-dot-" + dim);
             names.add("int8-euclidean-" + dim);
             names.add("int8-cosine-" + dim);
+            names.add("int8rows-pair-" + dim);
+            names.add("int8rows-batch-" + dim);
         }
         names.add("hamming-768");
         names.add("ash-symmetric1-768");
@@ -228,11 +247,16 @@ public final class PanamaAllocationProbe {
         switch (parts[0]) {
             case "pq": return pqCase(parts[1], n, random);
             case "pqpair": return pqPairCase(parts[1], n, random);
+            case "pqencode": return pqEncodeCase(parts[1].equals("centered"), n, random);
             case "exact": return exactCase(parts[1], n, random);
             case "exact4": return exact4Case(parts[1], n, random);
+            case "inplace": return inPlaceCase(parts[1], parts[2], InPlaceMode.SINGLE, n, random);
+            case "inplace4": return inPlaceCase(parts[1], parts[2], InPlaceMode.BULK, n, random);
+            case "inplacepair": return inPlaceCase(parts[1], parts[2], InPlaceMode.PAIR, n, random);
             case "nvq": return nvqCase(parts[1], n, random);
             case "ash": return ashCase(parts[1], n, random);
             case "int8": return int8Case(parts[1], n, random);
+            case "int8rows": return int8RowsCase(parts[1], n, random);
             case "hamming": return hammingCase(n, random);
             case "util": return utilCase(parts[1], n, random);
             case "kmeans": return kmeansCase(parts[1], n, random);
@@ -263,10 +287,27 @@ public final class PanamaAllocationProbe {
             var sf = pqv.precomputedScoreFunctionFor(queries[i & 15], vsf);
             float sum = 0;
             for (int node = 0; node < 16; node++) sum += sf.similarityTo((i * 31 + node * 97) % count);
+            sf.release(); // gives the query table back, as a search's end does
             return sum;
         };
         // The decoder and its centered copy of the query (header, array, wrapper), with room to spare.
         return new Case(op, 4.0 * dim + 512);
+    }
+
+    /** One vector encoded into an existing code, from the transposed codebooks. */
+    private static Case pqEncodeCase(boolean centered, int subspaceSize, Random random) {
+        int dim = subspaceSize == 8 ? 768 : 96;
+        int count = 2000;
+        List<VectorFloat<?>> data = new ArrayList<>();
+        for (int i = 0; i < count; i++) data.add(randomVector(random, dim));
+        var pq = ProductQuantization.compute(new ListRandomAccessVectorValues(data, dim), dim / subspaceSize, 256, centered);
+        var code = VTS.createByteSequence(pq.getSubspaceCount());
+        Op op = i -> {
+            pq.encodeTo(data.get(i % count), code);
+            return code.get(i % code.length());
+        };
+        // Nothing per call, with room to spare.
+        return new Case(op, 64);
     }
 
     private static Case pqPairCase(String function, int subspaceSize, Random random) {
@@ -316,6 +357,38 @@ public final class PanamaAllocationProbe {
         return new Case(op, 8);
     }
 
+    /** How {@link #inPlaceCase} scores: a query against one stored vector, against eight, or two stored vectors. */
+    private enum InPlaceMode { SINGLE, BULK, PAIR }
+
+    /**
+     * Vectors stored off-heap, one byte past an aligned address, scored in place one at a time (as a reranker does),
+     * eight per bulk call (as batch scoring does), or two stored vectors against each other (as a diversity check of
+     * an in-place build does).
+     */
+    private static Case inPlaceCase(String function, String order, InPlaceMode mode, int dim, Random random) {
+        ByteOrder byteOrder = order.equals("be") ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN;
+        var layout = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(byteOrder);
+        var q = randomVector(random, dim);
+        int count = 16;
+        MemorySegment stored = Arena.global().allocate(4L * dim * count + 1, 8);
+        for (long i = 0; i < (long) dim * count; i++) stored.set(layout, 1 + 4 * i, (float) random.nextGaussian());
+        long base = stored.address() + 1;
+        long[] targets = new long[8];
+        for (int j = 0; j < targets.length; j++) targets[j] = base + 4L * dim * ((j * 5) % count);
+        float[] results = new float[8];
+        VectorSimilarityFunction vsf = function.equals("dot") ? VectorSimilarityFunction.DOT_PRODUCT
+                : function.equals("euclidean") ? VectorSimilarityFunction.EUCLIDEAN : VectorSimilarityFunction.COSINE;
+        Op op;
+        switch (mode) {
+            case BULK: op = i -> { vsf.compare(q, targets, byteOrder, 8, results); return results[i & 7]; }; break;
+            case PAIR:
+                op = i -> vsf.compare(base + 4L * dim * (i & 15), base + 4L * dim * ((i >>> 4) & 15), byteOrder, dim);
+                break;
+            default: op = i -> vsf.compare(q, base + 4L * dim * (i & 15), byteOrder);
+        }
+        return new Case(op, 8);
+    }
+
     private static Case nvqCase(String function, int dim, Random random) {
         var q = randomVector(random, dim);
         var centroid = randomVector(random, dim);
@@ -328,6 +401,21 @@ public final class PanamaAllocationProbe {
             // The API returns a new float[2]: 24 bytes by design.
             default: return new Case(i -> VectorUtil.nvqCosine8bit(q, bytes, growth, mid, min, max, centroid)[0], 24 + 8);
         }
+    }
+
+    /** int8 rows as AINT8 scores them: one pair at offsets, or a gathered batch of 16 rows against a query. */
+    private static Case int8RowsCase(String function, int dim, Random random) {
+        int count = 16;
+        byte[] query = new byte[dim];
+        byte[] rows = new byte[count * dim];
+        random.nextBytes(query);
+        random.nextBytes(rows);
+        int[] dots = new int[count];
+        if (function.equals("pair")) return new Case(i -> IMPL.int8DotProduct(query, 0, rows, (i & 15) * dim, dim), 8);
+        return new Case(i -> {
+            IMPL.int8DotProducts(query, 0, rows, dim, count, dim, dots);
+            return dots[i & 15];
+        }, 8);
     }
 
     private static Case int8Case(String function, int dim, Random random) {

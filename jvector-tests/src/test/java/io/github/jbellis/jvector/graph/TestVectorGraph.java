@@ -284,7 +284,8 @@ public class TestVectorGraph extends LuceneTestCase {
 
     private static void assertResumeReturnsEveryNode(String what, SearchScoreProvider ssp, int size, int topK,
                                                      int rerankK, boolean adaptive) throws IOException {
-        try (var searcher = new GraphSearcher(new TestUtil.FullyConnectedGraphIndex(0, size))) {
+        var graph = new TestUtil.FullyConnectedGraphIndex(0, size).withSimilarity(ssp.adaptiveSimilarity());
+        try (var searcher = new GraphSearcher(graph)) {
             if (adaptive) {
                 // a wide margin, so adaptive stopping expands nodes below the cutoff
                 searcher.useAdaptiveTermination(true, 1f);

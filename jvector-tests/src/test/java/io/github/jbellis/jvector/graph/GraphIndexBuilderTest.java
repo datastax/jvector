@@ -695,7 +695,7 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         providers.put("PQ", BuildScoreProvider.pqBuildScoreProvider(vsf, pq.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
         providers.put("ASH", BuildScoreProvider.ashBuildScoreProvider(ash.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
         var bq = io.github.jbellis.jvector.quantization.BinaryQuantization.compute(ravv);
-        providers.put("BQ", BuildScoreProvider.bqBuildScoreProvider(
+        providers.put("BQ", BuildScoreProvider.bqBuildScoreProvider(vsf,
                 (io.github.jbellis.jvector.quantization.BQVectors) bq.encodeAll(ravv, java.util.concurrent.ForkJoinPool.commonPool())));
         int[] reversed = java.util.stream.IntStream.range(0, ravv.size()).map(i -> ravv.size() - 1 - i).toArray();
         providers.put("full precision, ordinal map", BuildScoreProvider.randomAccessScoreProvider(ravv, reversed, vsf));
@@ -1011,6 +1011,78 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
                 }
             }
         }
+    }
+
+    /**
+     * Each node of a region holding over half of a flat graph is cut off, so the repair links many orphans near one
+     * another: the searches repeated for later orphans find enough newly reached nodes that their link choices are
+     * made across the pool. Every node must end up reachable within the degree.
+     */
+    @Test
+    public void testOrphansSearchingAgainChooseLinksInParallel() throws IOException {
+        try (var builder = cutRegionGraph(io.github.jbellis.jvector.util.PhysicalCoreExecutor.pool(),
+                                           ForkJoinPool.commonPool())) {
+            builder.cleanup();
+            assertReachableWithinDegree(builder.getGraph(), "cut region");
+        }
+    }
+
+    /**
+     * The repair makes link choices alongside its parallel searches and uses each one only while it is still the
+     * choice it would make as the edge is added. Repaired on one thread both ways, the cut region graph must come out
+     * the same. Its vectors have small integer components, so every score is exact on any vectorization provider and
+     * JIT tier.
+     */
+    @Test
+    public void testLinkChoicesMadeAheadMatchChoicesMadeWhenLinking() throws IOException {
+        var pool = new ForkJoinPool(1);
+        try (var ahead = cutRegionGraph(pool, pool); var atLink = cutRegionGraph(pool, pool)) {
+            assertGraphEquals(ahead.getGraph(), atLink.getGraph());
+            atLink.reuseLinkChoices = false;
+            ahead.cleanup();
+            atLink.cleanup();
+            assertReachableWithinDegree(ahead.getGraph(), "link choices made ahead");
+            assertGraphEquals(ahead.getGraph(), atLink.getGraph());
+        } finally {
+            pool.shutdown();
+        }
+    }
+
+    /**
+     * A flat graph of degree 32 on 2,000 vectors with integer components from -4 to 4, built one node at a time, with
+     * every in-edge cut to each node (but the entry node) whose first component is 0 or less: about 55% of the nodes,
+     * each now unreachable on its own.
+     */
+    private static GraphIndexBuilder cutRegionGraph(ForkJoinPool simdExecutor, ForkJoinPool parallelExecutor) {
+        int size = 2000, dimension = 16;
+        var random = new Random(1);
+        var vectors = new ArrayList<VectorFloat<?>>();
+        for (int i = 0; i < size; i++) {
+            float[] v = new float[dimension];
+            for (int d = 0; d < dimension; d++) {
+                v[d] = random.nextInt(9) - 4;
+            }
+            vectors.add(vts.createFloatVector(v));
+        }
+        var ravv = new ListRandomAccessVectorValues(vectors, dimension);
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        var builder = new GraphIndexBuilder(bsp, dimension, 32, 100, 1.2f, 1.2f, false, true, simdExecutor,
+                                            parallelExecutor);
+        for (int node = 0; node < size; node++) {
+            builder.addGraphNode(node, ravv.getVector(node));
+        }
+        var graph = (OnHeapGraphIndex) builder.getGraph();
+        int entry = graph.entryNode().node;
+        var cut = new io.github.jbellis.jvector.util.FixedBitSet(size);
+        for (int node = 0; node < size; node++) {
+            if (node != entry && ravv.getVector(node).get(0) <= 0) {
+                cut.set(node);
+            }
+        }
+        for (int node = 0; node < size; node++) {
+            graph.layers[0].replaceDeletedNeighbors(node, cut, new NodeArray(0));
+        }
+        return builder;
     }
 
     private static int cutAndCleanup() throws IOException {

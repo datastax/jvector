@@ -35,6 +35,8 @@ import io.github.jbellis.jvector.quantization.NVQuantization;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.util.Bits;
+import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
@@ -268,6 +270,20 @@ public class TestUtil {
     }
 
     public static class FullyConnectedGraphIndex implements ImmutableGraphIndex {
+        // A graph built from structure alone declares the similarity it is written and searched with.
+        private VectorSimilarityFunction similarity = VectorSimilarityFunction.EUCLIDEAN;
+
+        /** Declares the similarity the graph is written and searched with. */
+        public FullyConnectedGraphIndex withSimilarity(VectorSimilarityFunction similarity) {
+            this.similarity = similarity;
+            return this;
+        }
+
+        @Override
+        public VectorSimilarityFunction similarityFunction() {
+            return similarity;
+        }
+
         private final int entryNode;
         private final List<Integer> layerSizes;
 
@@ -395,6 +411,34 @@ public class TestUtil {
     }
 
     public static class RandomlyConnectedGraphIndex implements ImmutableGraphIndex {
+        // A graph built from structure alone declares the similarity it is written and searched with.
+        private VectorSimilarityFunction similarity = VectorSimilarityFunction.EUCLIDEAN;
+        private ByteVectorSimilarityFunction byteSimilarity;
+
+        /** Declares the similarity the graph is written and searched with. */
+        public RandomlyConnectedGraphIndex withSimilarity(VectorSimilarityFunction similarity) {
+            this.similarity = similarity;
+            this.byteSimilarity = null;
+            return this;
+        }
+
+        /** Declares an int8 similarity instead, for a graph written with int8 vectors. */
+        public RandomlyConnectedGraphIndex withByteSimilarity(ByteVectorSimilarityFunction byteSimilarity) {
+            this.similarity = null;
+            this.byteSimilarity = byteSimilarity;
+            return this;
+        }
+
+        @Override
+        public VectorSimilarityFunction similarityFunction() {
+            return similarity;
+        }
+
+        @Override
+        public ByteVectorSimilarityFunction byteSimilarityFunction() {
+            return byteSimilarity;
+        }
+
         private final List<CommonHeader.LayerInfo> layerInfo;
         private final List<Map<Integer, int[]>> layerAdjacency;
         private final int entryNode;
@@ -549,6 +593,12 @@ public class TestUtil {
     }
 
     public static class EmptyGraphIndex implements ImmutableGraphIndex {
+        // A graph built from structure alone declares the similarity it is written and searched with.
+        @Override
+        public VectorSimilarityFunction similarityFunction() {
+            return VectorSimilarityFunction.EUCLIDEAN;
+        }
+
             private final int dimension;
             private final List<CommonHeader.LayerInfo> layerInfo;
             

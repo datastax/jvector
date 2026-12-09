@@ -180,6 +180,29 @@ public class TestPQDiversityDecoding extends RandomizedTest {
         assertEquals("only this thread's rows remain", 1, pqv.diversityDecoder(vsf).scratchCount());
     }
 
+    /**
+     * A thread whose locals are erased between prunes, as the common pool on JDK 24 and later does between tasks, keeps
+     * one scratch in a decoder rather than adding one per erase, and still scores correctly.
+     */
+    @Test
+    public void testErasedThreadLocalsKeepOneScratch() throws Exception {
+        int dimension = SUBSPACES * 8;
+        List<VectorFloat<?>> vectors = randomVectors(new Random(6), dimension);
+        var ravv = new ListRandomAccessVectorValues(vectors, dimension);
+        PQVectors pqv = ProductQuantization.compute(ravv, SUBSPACES, 256, true).encodeAll(ravv, ForkJoinPool.commonPool());
+        var vsf = VectorSimilarityFunction.DOT_PRODUCT;
+        assumeTrue("needs decode-once at width 8", VectorUtil.pqDecodeSupported(8));
+        var field = PQDiversityDecoder.class.getDeclaredField("SCRATCH");
+        field.setAccessible(true);
+        var threadScratch = (ThreadLocal<?>) field.get(null);
+        for (int erase = 0; erase < 4; erase++) {
+            pqv.beginDiversityPrune();
+            assertEquals(pairScore(pqv, vsf, 0, 1), pqv.diversityFunctionFor(0, vsf).similarityTo(1), 1e-5f);
+            threadScratch.remove(); // what such a pool does to its thread between tasks
+        }
+        assertEquals("one scratch for this thread", 1, pqv.diversityDecoder(vsf).scratchCount());
+    }
+
     /** Prunes of different row layouts taking turns on one thread share the thread's rows, padding included. */
     @Test
     public void testLayoutsTakeTurns() {

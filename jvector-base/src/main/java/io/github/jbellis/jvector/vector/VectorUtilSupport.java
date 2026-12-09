@@ -29,6 +29,7 @@ import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
+import java.nio.ByteOrder;
 import java.util.List;
 
 /**
@@ -485,6 +486,25 @@ public interface VectorUtilSupport {
    */
   float assembleAndSum(VectorFloat<?> data, int baseIndex, ByteSequence<?> baseOffsets, int baseOffsetsOffset, int baseOffsetsLength);
 
+  /** The calling thread's gather scratch for the overloads that take one, or null when this provider needs none. */
+  default int[] gatherScratch() {
+    return null;
+  }
+
+  /** The length of a gather scratch for the overloads that take one, or 0 when this provider needs none. */
+  default int gatherScratchLength() {
+    return 0;
+  }
+
+  /**
+   * As {@link #assembleAndSum(VectorFloat, int, ByteSequence, int, int)}, gathering through {@code scratch}
+   * ({@link #gatherScratch}, used on the thread it came from).
+   */
+  default float assembleAndSum(VectorFloat<?> data, int baseIndex, ByteSequence<?> baseOffsets, int baseOffsetsOffset,
+                               int baseOffsetsLength, int[] scratch) {
+    return assembleAndSum(data, baseIndex, baseOffsets, baseOffsetsOffset, baseOffsetsLength);
+  }
+
   /**
    * The centroid slot width, in floats, for the codebook layout {@link #pqCodePairSimilarity} reads, given the
    * narrowest and widest subspace; 0 keeps each subspace's own width. A nonzero stride is at least {@code maxWidth}.
@@ -601,6 +621,43 @@ public interface VectorUtilSupport {
   float assembleAndSumPQ(VectorFloat<?> codebookPartialSums, int subspaceCount, ByteSequence<?> vector1Ordinals, int vector1OrdinalOffset, ByteSequence<?> node2Ordinals, int node2OrdinalOffset, int clusterCount);
 
   /**
+   * The dot product of the signed int8 values {@code a[aOffset, aOffset + length)} and
+   * {@code b[bOffset, bOffset + length)}: exact while its magnitude is at most 2^24, and within float rounding beyond
+   * (the native kernel returns a float). {@link #int8DotProducts} is always exact.
+   */
+  default int int8DotProduct(byte[] a, int aOffset, byte[] b, int bOffset, int length) {
+    java.util.Objects.checkFromIndexSize(aOffset, length, a.length);
+    java.util.Objects.checkFromIndexSize(bOffset, length, b.length);
+    int sum = 0;
+    for (int i = 0; i < length; i++) {
+      sum += a[aOffset + i] * b[bOffset + i];
+    }
+    return sum;
+  }
+
+  /**
+   * The exact dot products of the signed int8 query {@code query[queryOffset, queryOffset + length)} with
+   * {@code count} rows of {@code length} values, the first at {@code rows[0]} and each {@code stride} bytes after the
+   * last: {@code out[i]} for row {@code i}. Scores a gathered batch of int8 vectors in one call.
+   */
+  default void int8DotProducts(byte[] query, int queryOffset, byte[] rows, int stride, int count, int length, int[] out) {
+    checkInt8Rows(query, queryOffset, rows, stride, count, length, out);
+    for (int r = 0; r < count; r++) {
+      out[r] = int8DotProduct(query, queryOffset, rows, r * stride, length);
+    }
+  }
+
+  /** Checks the arguments of {@link #int8DotProducts}. */
+  static void checkInt8Rows(byte[] query, int queryOffset, byte[] rows, int stride, int count, int length, int[] out) {
+    java.util.Objects.checkFromIndexSize(queryOffset, length, query.length);
+    if (count < 0 || stride < length || count > out.length
+        || (count > 0 && (long) (count - 1) * stride + length > rows.length)) {
+      throw new IndexOutOfBoundsException("int8 rows: count " + count + ", stride " + stride + ", length " + length
+                                          + " in " + rows.length + " bytes, " + out.length + " outputs");
+    }
+  }
+
+  /**
    * Calculates the dot product of two signed int8 byte vectors.
    * The default is a scalar fallback; implementations should override it with a faster version.
    */
@@ -645,14 +702,6 @@ public interface VectorUtilSupport {
   void calculatePartialSums(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> query, int offset, VectorSimilarityFunction vsf, VectorFloat<?> partialSums);
 
   /**
-   * Whether {@link #calculatePartialSumsTransposed} builds query tables faster than calling
-   * {@link #calculatePartialSums} once per subspace.
-   */
-  default boolean supportsTransposedPartialSums() {
-    return false;
-  }
-
-  /**
    * The whole query table from transposed codebooks: for subspace {@code m}, with {@code subspaceSizes[m]} dimensions
    * starting at {@code subspaceOffsets[m]}, and centroid {@code c}, {@code partialSums[m * clusterCount + c]} is the
    * dot product (DOT_PRODUCT) or squared distance (EUCLIDEAN) of the centroid and the query's slice. In
@@ -671,7 +720,28 @@ public interface VectorUtilSupport {
     }
     for (int m = 0; m < subspaceSizes.length; m++) {
       int size = subspaceSizes[m], offset = subspaceOffsets[m], base = clusterCount * offset;
-      for (int c = 0; c < clusterCount; c++) {
+      // eight centroids at a time, so each dimension's row is read in order; each sum still runs over t in order
+      int c = 0;
+      for (; c + 8 <= clusterCount; c += 8) {
+        float s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0;
+        for (int t = 0; t < size; t++) {
+          float y = query.get(offset + t) - center.get(offset + t);
+          int at = base + t * clusterCount + c;
+          float x0 = transposed.get(at), x1 = transposed.get(at + 1), x2 = transposed.get(at + 2), x3 = transposed.get(at + 3);
+          float x4 = transposed.get(at + 4), x5 = transposed.get(at + 5), x6 = transposed.get(at + 6), x7 = transposed.get(at + 7);
+          if (dot) {
+            s0 += x0 * y; s1 += x1 * y; s2 += x2 * y; s3 += x3 * y;
+            s4 += x4 * y; s5 += x5 * y; s6 += x6 * y; s7 += x7 * y;
+          } else {
+            s0 += (x0 - y) * (x0 - y); s1 += (x1 - y) * (x1 - y); s2 += (x2 - y) * (x2 - y); s3 += (x3 - y) * (x3 - y);
+            s4 += (x4 - y) * (x4 - y); s5 += (x5 - y) * (x5 - y); s6 += (x6 - y) * (x6 - y); s7 += (x7 - y) * (x7 - y);
+          }
+        }
+        int to = m * clusterCount + c;
+        partialSums.set(to, s0); partialSums.set(to + 1, s1); partialSums.set(to + 2, s2); partialSums.set(to + 3, s3);
+        partialSums.set(to + 4, s4); partialSums.set(to + 5, s5); partialSums.set(to + 6, s6); partialSums.set(to + 7, s7);
+      }
+      for (; c < clusterCount; c++) {
         float sum = 0;
         for (int t = 0; t < size; t++) {
           float x = transposed.get(base + t * clusterCount + c), y = query.get(offset + t) - center.get(offset + t);
@@ -680,6 +750,62 @@ public interface VectorUtilSupport {
         partialSums.set(m * clusterCount + c, sum);
       }
     }
+  }
+
+  /**
+   * PQ-encodes one point from transposed codebooks, laid out as for {@link #calculatePartialSumsTransposed}: for each
+   * subspace {@code m}, sets {@code codes[m]} to the centroid nearest by squared distance to the point's slice, which
+   * is centered first ({@code point[i] - center[i]}; pass zeros for an uncentered point). Equal distances keep the
+   * first centroid; at most 256 centroids. Returns the sum of the chosen squared distances, which is not finite when
+   * the point is not.
+   */
+  default float closestCentroidsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
+                                           int clusterCount, VectorFloat<?> point, VectorFloat<?> center,
+                                           ByteSequence<?> codes) {
+    float total = 0;
+    for (int m = 0; m < subspaceSizes.length; m++) {
+      int size = subspaceSizes[m], offset = subspaceOffsets[m], base = clusterCount * offset;
+      float min = Float.POSITIVE_INFINITY;
+      int nearest = 0;
+      // eight centroids at a time, so each dimension's row is read in order; each sum still runs over t in order
+      int c = 0;
+      for (; c + 8 <= clusterCount; c += 8) {
+        float s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0;
+        for (int t = 0; t < size; t++) {
+          float x = point.get(offset + t) - center.get(offset + t);
+          int at = base + t * clusterCount + c;
+          float d0 = transposed.get(at) - x, d1 = transposed.get(at + 1) - x;
+          float d2 = transposed.get(at + 2) - x, d3 = transposed.get(at + 3) - x;
+          float d4 = transposed.get(at + 4) - x, d5 = transposed.get(at + 5) - x;
+          float d6 = transposed.get(at + 6) - x, d7 = transposed.get(at + 7) - x;
+          s0 += d0 * d0; s1 += d1 * d1; s2 += d2 * d2; s3 += d3 * d3;
+          s4 += d4 * d4; s5 += d5 * d5; s6 += d6 * d6; s7 += d7 * d7;
+        }
+        // in centroid order, so equal distances keep the first
+        if (s0 < min) { min = s0; nearest = c; }
+        if (s1 < min) { min = s1; nearest = c + 1; }
+        if (s2 < min) { min = s2; nearest = c + 2; }
+        if (s3 < min) { min = s3; nearest = c + 3; }
+        if (s4 < min) { min = s4; nearest = c + 4; }
+        if (s5 < min) { min = s5; nearest = c + 5; }
+        if (s6 < min) { min = s6; nearest = c + 6; }
+        if (s7 < min) { min = s7; nearest = c + 7; }
+      }
+      for (; c < clusterCount; c++) {
+        float sum = 0;
+        for (int t = 0; t < size; t++) {
+          float diff = transposed.get(base + t * clusterCount + c) - (point.get(offset + t) - center.get(offset + t));
+          sum += diff * diff;
+        }
+        if (sum < min) {
+          min = sum;
+          nearest = c;
+        }
+      }
+      codes.set(m, (byte) nearest);
+      total += min;
+    }
+    return total;
   }
 
   default void calculatePartialSelfMagnitudes(VectorFloat<?> codebook, int codebookIndex, int size, int clusterCount, VectorFloat<?> partialMagnitudes) {
@@ -706,6 +832,12 @@ public interface VectorUtilSupport {
   default float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude)
   {
     return pqDecodedCosineSimilarity(encoded, 0, encoded.length(), clusterCount, partialSums, aMagnitude, bMagnitude);
+  }
+
+  /** As the overload without {@code scratch}, gathering through it (see {@link #assembleAndSum(VectorFloat, int, ByteSequence, int, int, int[])}). */
+  default float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount,
+                                          VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude, int[] scratch) {
+    return pqDecodedCosineSimilarity(encoded, encodedOffset, encodedLength, clusterCount, partialSums, aMagnitude, bMagnitude);
   }
 
   default float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount, VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude)
@@ -1099,4 +1231,80 @@ public interface VectorUtilSupport {
     return -1;
   }
 
+  // In-place forms of dotProduct, cosine and squareDistance, for a second vector stored at a native address: its
+  // floats are contiguous from that address in the given byte order, with no alignment required, and the caller keeps
+  // them readable for the call. Providers that support them override every one; the default provider supports none.
+
+  /** Whether this provider scores vectors stored at native addresses (the methods below that take a {@code long}). */
+  default boolean supportsInPlaceScoring() { return false; }
+
+  /** {@link #dotProduct(VectorFloat, VectorFloat)} with {@code b} the {@code a.length()} floats stored at address {@code b}. */
+  default float dotProduct(VectorFloat<?> a, long b, ByteOrder bOrder) {
+    return dotProduct(a, 0, b, bOrder, a.length());
+  }
+
+  /** {@link #dotProduct(VectorFloat, int, VectorFloat, int, int)} with {@code b} the floats stored at address {@code b}. */
+  default float dotProduct(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+    throw new UnsupportedOperationException("This vector provider does not score vectors in place");
+  }
+
+  /** {@link #cosine(VectorFloat, VectorFloat)} with {@code b} the {@code a.length()} floats stored at address {@code b}. */
+  default float cosine(VectorFloat<?> a, long b, ByteOrder bOrder) {
+    return cosine(a, 0, b, bOrder, a.length());
+  }
+
+  /** {@link #cosine(VectorFloat, int, VectorFloat, int, int)} with {@code b} the floats stored at address {@code b}. */
+  default float cosine(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+    throw new UnsupportedOperationException("This vector provider does not score vectors in place");
+  }
+
+  /** {@link #squareDistance(VectorFloat, VectorFloat)} with {@code b} the {@code a.length()} floats stored at address {@code b}. */
+  default float squareDistance(VectorFloat<?> a, long b, ByteOrder bOrder) {
+    return squareDistance(a, 0, b, bOrder, a.length());
+  }
+
+  /** {@link #squareDistance(VectorFloat, int, VectorFloat, int, int)} with {@code b} the floats stored at address {@code b}. */
+  default float squareDistance(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+    throw new UnsupportedOperationException("This vector provider does not score vectors in place");
+  }
+
+  /** {@link #dotProduct(VectorFloat, VectorFloat)} of the {@code length} floats stored at addresses {@code a} and {@code b}, both in {@code order}. */
+  default float dotProduct(long a, long b, ByteOrder order, int length) {
+    throw new UnsupportedOperationException("This vector provider does not score vectors in place");
+  }
+
+  /** {@link #cosine(VectorFloat, VectorFloat)} of the {@code length} floats stored at addresses {@code a} and {@code b}, both in {@code order}. */
+  default float cosine(long a, long b, ByteOrder order, int length) {
+    throw new UnsupportedOperationException("This vector provider does not score vectors in place");
+  }
+
+  /** {@link #squareDistance(VectorFloat, VectorFloat)} of the {@code length} floats stored at addresses {@code a} and {@code b}, both in {@code order}. */
+  default float squareDistance(long a, long b, ByteOrder order, int length) {
+    throw new UnsupportedOperationException("This vector provider does not score vectors in place");
+  }
+
+  /**
+   * The bulk form of {@link #dotProduct(VectorFloat, long, ByteOrder)}, with the contract of the bulk dotProduct, for
+   * {@code q.length()} floats stored at each of {@code targets[0..count)}. A target address of 0 or less is skipped and
+   * its result left unchanged, for the caller to score another way.
+   */
+  default void dotProduct(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+    for (int i = 0; i < count; i++) {
+      if (targets[i] > 0) results[i] = dotProduct(q, targets[i], targetOrder);
+    }
+  }
+
+  /** The bulk form of {@link #cosine(VectorFloat, long, ByteOrder)}; see {@link #dotProduct(VectorFloat, long[], ByteOrder, int, float[])}. */
+  default void cosine(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+    for (int i = 0; i < count; i++) {
+      if (targets[i] > 0) results[i] = cosine(q, targets[i], targetOrder);
+    }
+  }
+
+  /** The bulk form of {@link #squareDistance(VectorFloat, long, ByteOrder)}; see {@link #dotProduct(VectorFloat, long[], ByteOrder, int, float[])}. */
+  default void squareDistance(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+    for (int i = 0; i < count; i++) {
+      if (targets[i] > 0) results[i] = squareDistance(q, targets[i], targetOrder);
+    }
+  }
 }
