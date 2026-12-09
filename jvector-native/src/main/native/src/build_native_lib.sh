@@ -112,6 +112,15 @@ case "${ONEDNN}" in
   *) echo "ERROR: oneDNN flag must be true or false."; exit 1 ;;
 esac
 
+# Cross-compile the Windows x86_64 DLL as well (default: false). Linux x86_64 hosts only;
+# uses the llvm-mingw toolchain (see install_llvm_mingw.sh). The release profile passes true.
+WINDOWS="${4:-false}"
+case "${WINDOWS}" in
+  true|false) ;;
+  *) echo "ERROR: windows flag must be true or false."; exit 1 ;;
+esac
+info "WINDOWS=%s\n" "${WINDOWS}"
+
 mkdir -p "${RESOURCES_DIR}"
 # target/meson-build/ is under target/, which IS cleaned by mvn clean.
 # src/main/resources/ is intentionally NOT written to any more.
@@ -146,6 +155,16 @@ esac
 if [ "${HOST_OS}" != "linux" ] && [ "${ONEDNN}" == "true" ]; then
   echo "WARNING: the oneDNN add-on is only built on Linux; skipping it on ${HOST_OS}."
   ONEDNN=false
+fi
+
+# On a Windows host the native build already produces the DLL; elsewhere the Windows
+# cross-compile needs an x86_64 Linux host (llvm-mingw ships x86_64 Linux binaries).
+if [ "${WINDOWS}" == "true" ]; then
+  if [ "${HOST_OS}" == "windows" ]; then
+    WINDOWS=false
+  elif [ "${HOST_OS}-${HOST_ARCH}" != "linux-x86_64" ]; then
+    echo "ERROR: the Windows DLL can only be cross-compiled on a Linux x86_64 host." ; exit 1
+  fi
 fi
 
 # Name under which the library is bundled in the jar. This must match
@@ -194,6 +213,27 @@ require_cmd() {
   fi
 }
 
+# Puts the llvm-mingw cross compiler on PATH: one already on PATH wins, then the pinned
+# copy install_llvm_mingw.sh keeps in its default location. With --auto-install-deps a
+# missing toolchain is downloaded there; otherwise the script stops with instructions.
+LLVM_MINGW_CXX="x86_64-w64-mingw32-clang++"
+require_llvm_mingw() {
+  if command -v "${LLVM_MINGW_CXX}" &> /dev/null; then return; fi
+  local installer="${NATIVE_DIR}/src/install_llvm_mingw.sh"
+  local bin_dir
+  bin_dir="$(bash "${installer}" --print-bin-dir)"
+  if [[ ! -x "${bin_dir}/${LLVM_MINGW_CXX}" && "${AUTO_INSTALL_DEPS}" == "true" ]]; then
+    bash "${installer}"
+  fi
+  if [[ ! -x "${bin_dir}/${LLVM_MINGW_CXX}" ]]; then
+    echo "ERROR: the llvm-mingw cross compiler (${LLVM_MINGW_CXX}) is needed to build the Windows DLL."
+    echo "       Install the pinned version with:  bash ${installer}"
+    echo "       or put an llvm-mingw bin directory on PATH."
+    exit 2
+  fi
+  export PATH="${bin_dir}:${PATH}"
+}
+
 require_cmd meson  "sudo apt-get install -y meson"
 require_cmd ninja  "sudo apt-get install -y ninja-build"
 if [[ "${ONEDNN}" == "true" ]]; then
@@ -203,7 +243,9 @@ fi
 # ---------------------------------------------------------------------------
 # build_native <os> <arch>
 #   Compiles the library for <os>/<arch>: a native build when that is the host,
-#   otherwise a cross-compile (Linux x86_64 <-> aarch64 only) via the bundled cross file.
+#   otherwise a cross-compile (Linux hosts only) via the bundled cross file:
+#     linux   x86_64 <-> aarch64  GNU cross toolchains
+#     windows x86_64              llvm-mingw (clang, MinGW ABI), from Linux x86_64
 #   Output: RESOURCES_DIR/<bundled_name os arch>
 #           (libjvector-<arch>.so or jvector-windows-<arch>.dll)
 # ---------------------------------------------------------------------------
@@ -260,6 +302,11 @@ build_native() {
     elif [ "${OS}-${ARCH}" == "linux-x86_64" ]; then
       require_cmd x86_64-linux-gnu-g++ "sudo apt-get install -y g++-x86-64-linux-gnu"
       CROSS_FILE="${NATIVE_DIR}/x86_64-cross.ini"
+    elif [ "${OS}-${ARCH}" == "windows-x86_64" ]; then
+      # Not MinGW-w64 GCC: it cannot realign the stack past 16 bytes on Windows (GCC bug
+      # 54412), so spilled AVX2/AVX-512 registers can fault. clang realigns correctly.
+      require_llvm_mingw
+      CROSS_FILE="${NATIVE_DIR}/x86_64-windows-cross.ini"
     else
       echo "ERROR: No cross-compile support for ${OS} ${ARCH}." ; exit 1
     fi
@@ -276,7 +323,7 @@ build_native() {
   # Locate the real (non-symlink) shared library produced by meson:
   #   Linux:   the versioned file, e.g. libjvector.so.0.1.0 (symlinks point to it)
   #   Windows: Meson appends the major version, as jvector-0.dll (clang, MSVC ABI)
-  #            or libjvector-0.dll (MinGW-style toolchains)
+  #            or libjvector-0.dll (llvm-mingw)
   case "${OS}" in
     linux)   LIB_PATTERN='libjvector.so.*' ;;
     windows) LIB_PATTERN='*jvector*.dll' ;;
@@ -331,6 +378,13 @@ if [ "${ONEDNN}" == "false" ]; then
   done
 fi
 
+if [ "${HOST_OS}" == "linux" ] && [ "${WINDOWS}" == "false" ]; then
+  # Likewise, a Linux build without the Windows cross-compile must not package a stale DLL.
+  for resource_dir in "${RESOURCES_DIR}" "${MODULE_ROOT}/target/classes"; do
+    rm -f "${resource_dir}"/jvector-windows-*.dll
+  done
+fi
+
 # Always build the native arch.
 build_native "${HOST_OS}" "${HOST_ARCH}"
 
@@ -341,4 +395,9 @@ if [ "${CROSSARCH}" == "true" ]; then
   else
     echo "WARNING: crossarch is only supported on Linux; ignoring it on ${HOST_OS}."
   fi
+fi
+
+# Optionally cross-compile the Windows DLL.
+if [ "${WINDOWS}" == "true" ]; then
+  build_native windows x86_64
 fi

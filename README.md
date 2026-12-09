@@ -279,7 +279,8 @@ datasets use fused ASH by default.
 
 On Java 22 and later, JVector prefers its native provider, built on
 [Google Highway](https://github.com/google/highway), when the native library is available. Native
-libraries are bundled for Linux x86-64 (SSE4.2 or newer) and Linux AArch64. Java 21 uses the
+libraries are bundled for Linux x86-64 (SSE4.2 or newer), Linux AArch64 and Windows x86-64 (SSE4.2
+or newer), and the loader picks the one for the running platform. Java 21 uses the
 Panama Vector API, and older runtimes use a scalar Java implementation.
 
 Highway lets each kernel be written once and compiled for every instruction-set tier; at startup
@@ -366,3 +367,8 @@ mvn -Dsurefire.failIfNoSpecifiedTests=false -Dtest=TestNeighborArray test   # on
 `failIfNoSpecifiedTests=false` is needed because Surefire otherwise requires a match in every module.
 
 To release, configure `~/.m2/settings.xml` for OSSRH and run `mvn -Prelease clean deploy`.
+Release from a Linux x86-64 machine: the `release` profile also cross-compiles the AArch64 library
+and the Windows x86-64 DLL, which need `g++-aarch64-linux-gnu` and the pinned llvm-mingw toolchain
+(`bash jvector-native/src/main/native/src/install_llvm_mingw.sh`); see the
+[native library README](./jvector-native/src/main/native/README.md#build-the-windows-dll-from-a-linux-x86_64-host).
+Then check that the jar carries all three libraries with `bash jvector-native/verify_native_lib.sh`.

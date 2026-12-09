@@ -21,6 +21,10 @@
              Off by default because building oneDNN takes minutes; CI and the
              release profile turn it on. -->
         <native.onednn>false</native.onednn>
+        <!-- Set to true via -Dnative.crosswindows to also cross-compile jvector-windows-x86_64.dll
+             (Linux x86_64 hosts, with llvm-mingw from src/main/native/src/install_llvm_mingw.sh).
+             The release profile turns it on, so a release jar carries the Linux and Windows libraries. -->
+        <native.crosswindows>false</native.crosswindows>
         <!-- Whether to skip building the native library on this machine. The OS profiles below
              (Linux x86_64/aarch64, Windows x86_64) set it to false. Pass
              -Dnative.skip=true to opt out; the jar is then built without a bundled library and
@@ -147,6 +151,7 @@
                                 <argument>${native.buildtype}</argument>
                                 <argument>${native.crossarch}</argument>
                                 <argument>${native.onednn}</argument>
+                                <argument>${native.crosswindows}</argument>
                             </arguments>
                             <skip>${native.skip}</skip>
                             <workingDirectory>${project.basedir}/src/main/native/src/</workingDirectory>
@@ -216,11 +221,25 @@
             </properties>
         </profile>
 
+        <!-- Activate with -Dnative.crosswindows to also cross-compile the Windows x86_64 DLL -->
+        <profile>
+            <id>native.crosswindows</id>
+            <activation>
+                <property>
+                    <name>native.crosswindows</name>
+                </property>
+            </activation>
+            <properties>
+                <native.crosswindows>true</native.crosswindows>
+            </properties>
+        </profile>
+
         <profile>
             <id>release</id>
             <properties>
                 <native.crossarch>true</native.crossarch>
                 <native.onednn>true</native.onednn>
+                <native.crosswindows>true</native.crosswindows>
             </properties>
         </profile>
 

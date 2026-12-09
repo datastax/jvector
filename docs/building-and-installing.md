@@ -52,7 +52,8 @@ implementation("io.github.jbellis:jvector:4.1.0-rc.1")
 - The core library, compiled for Java 11.
 - The Panama provider, used on Java 21 and newer (`META-INF/versions/20`).
 - The native provider, used on Java 22 and newer (`META-INF/versions/22`), with native libraries
-  for Linux x86-64 and Linux AArch64, and the oneDNN add-on for both.
+  for Linux x86-64, Linux AArch64 and Windows x86-64, and the oneDNN add-on for the two Linux
+  platforms. The library for the running platform is chosen at startup.
 
 There is nothing else to install: the native libraries load from the jar, and oneDNN is built in
 rather than linked against a system `libdnnl`. ASH training uses the system BLAS and LAPACK (MKL or
@@ -103,7 +104,8 @@ without installing; the jar is `jvector-multirelease/target/jvector-<version>.ja
 | Linux x86-64 or AArch64, native | GCC 12 or newer (11 or newer on AArch64), [Meson](https://mesonbuild.com/), [Ninja](https://ninja-build.org/) | `mvn -DskipTests install` |
 | Linux, native with oneDNN (recommended for ASH) | As above, plus CMake 3.13 or newer; adds a few minutes to the first build | `mvn -DskipTests install -Dnative.onednn=true` |
 | Linux, both architectures | As above, plus a cross-compiler (`g++-aarch64-linux-gnu` on x86-64) | `mvn -DskipTests install -Dnative.crossarch` |
-| Linux, both architectures with oneDNN (what a release contains) | All of the above | `mvn -DskipTests install -Dnative.crossarch -Dnative.onednn=true` |
+| Linux, both architectures with oneDNN | All of the above | `mvn -DskipTests install -Dnative.crossarch -Dnative.onednn=true` |
+| Release (Linux x86-64 only): both Linux architectures with oneDNN, plus the Windows x86-64 DLL | All of the above, plus the pinned llvm-mingw toolchain (`bash jvector-native/src/main/native/src/install_llvm_mingw.sh`) | `mvn -DskipTests install -Prelease`; check the jar with `bash jvector-native/verify_native_lib.sh` |
 | Windows x86-64, native | LLVM/clang 22 or newer, Visual Studio Build Tools, Git for Windows, [Meson](https://mesonbuild.com/) and [Ninja](https://ninja-build.org/) (`pip install meson ninja`); run Maven from an x64 Native Tools Command Prompt | `mvn -DskipTests install` |
 | macOS and other platforms | None | `mvn -DskipTests install` (no native library is built; JVector uses Panama or scalar) |
 

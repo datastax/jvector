@@ -22,6 +22,13 @@ project('jvector_simd_kernels', 'cpp',
 
 host_os = host_machine.system()   # 'linux' or 'windows'
 
+# llvm-mingw (the Linux -> Windows cross-compile, MinGW ABI) links libc++ and libunwind as DLLs
+# by default; link them statically so the jvector DLL needs only Windows system libraries.
+# (The native Windows build uses clang with the MSVC ABI, covered by b_vscrt=mt above.)
+if host_os == 'windows' and meson.get_compiler('cpp').get_define('__MINGW32__') != ''
+  add_project_link_arguments('-static', language: 'cpp')
+endif
+
 # Highway is fetched at the revision pinned in subprojects/highway.wrap and used
 # header-only: HWY_COMPILE_ONLY_STATIC / HWY_COMPILE_ONLY_SCALAR bypass the
 # dynamic-dispatch runtime, so only headers are needed at compile time.

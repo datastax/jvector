@@ -24,7 +24,7 @@ Memory (FFM) API, one library per platform:
 |----------|-----------|------------|-----------|
 | Linux x86-64 | SSE4.2, AVX2, AVX-512 | `libjvector-x86_64.so` | GCC 12+ or clang |
 | Linux AArch64 | NEON, SVE, SVE2 | `libjvector-aarch64.so` | GCC 11+ or clang |
-| Windows x86-64 | SSE4.2, AVX2, AVX-512 | `jvector-windows-x86_64.dll` | clang (MSVC ABI) + Visual Studio build tools |
+| Windows x86-64 | SSE4.2, AVX2, AVX-512 | `jvector-windows-x86_64.dll` | On Windows: clang (MSVC ABI) + Visual Studio build tools. Release jars: cross-compiled on Linux x86-64 with llvm-mingw |
 
 > Other platforms (e.g. macOS, Windows on ARM) are not supported yet; there
 > jvector uses the Java Vector API provider.
@@ -47,8 +47,10 @@ assert_hwy_targets.h          - Compile-time assertions that the expected HWY ta
 meson.build                   - Build description
 aarch64-cross.ini             - Meson cross-compile file: build aarch64 from an x86_64 host
 x86_64-cross.ini              - Meson cross-compile file: build x86_64 from an aarch64 host
+x86_64-windows-cross.ini      - Meson cross-compile file: build the Windows x86_64 DLL from a Linux x86_64 host
 jextract_generate_bindings.sh - Generate Java bindings from native headers using jextract
 build_native_lib.sh           - Build the native library (native arch + optional cross-compile)
+install_llvm_mingw.sh         - Install the pinned llvm-mingw toolchain for the Windows cross-compile
 subprojects/highway.wrap      - Google Highway revision, fetched by Meson and used header-only
 ```
 
@@ -125,7 +127,7 @@ sudo apt-get install g++ meson ninja-build cmake
 Run the build script from this directory:
 
 ```bash
-bash src/build_native_lib.sh [buildtype] [crossarch] [onednn]
+bash src/build_native_lib.sh [buildtype] [crossarch] [onednn] [windows]
 ```
 
 Parameters (all optional):
@@ -135,6 +137,7 @@ Parameters (all optional):
 | `buildtype` | `release` | `release`, `debug`, or `debugoptimized` |
 | `crossarch` | `false` | Set to `true` to also cross-compile for the other arch |
 | `onednn` | `false` | Set to `true` to also build and bundle the oneDNN add-on (FP32 batch, FP16 query projection, and INT8 on CPUs without AVX-512 VNNI) |
+| `windows` | `false` | Set to `true` to also cross-compile `jvector-windows-x86_64.dll` (Linux x86_64 hosts; see [Cross-compilation](#build-the-windows-dll-from-a-linux-x86_64-host)) |
 
 To include oneDNN:
 
@@ -154,6 +157,8 @@ The script:
    (relative to the repository root), which Maven includes as a resource.
 6. If `onednn=true`, builds the separate `../onednn` project into
    `target/meson-build-onednn-<arch>/` and copies `libjvector_ash_fp16-<arch>.so` beside it.
+7. If `windows=true`, cross-compiles the Windows DLL into `target/meson-build-windows-x86_64/`
+   and copies it beside the others as `jvector-windows-x86_64.dll`.
    The script does not strip or split debug symbols.
 
 To install all required dependencies automatically and then build, pass `--auto-install-deps` as the first argument:
@@ -211,12 +216,40 @@ bash src/build_native_lib.sh release true
 # jvector-native/target/meson-build/libjvector-x86_64.so
 ```
 
+#### Build the Windows DLL from a Linux x86_64 host
+
+Release jars carry the Windows library too, cross-compiled on Linux with
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) (clang targeting the MinGW ABI with the
+UCRT). Install the pinned toolchain once; it goes to `~/.cache/jvector`, where the build
+script finds it (or pass `--auto-install-deps` to have the script download it):
+
+```bash
+bash src/install_llvm_mingw.sh
+```
+
+Build the Linux library and the Windows DLL:
+
+```bash
+bash src/build_native_lib.sh release false false true
+# produces (relative to the repository root):
+# jvector-native/target/meson-build/libjvector-x86_64.so
+# jvector-native/target/meson-build/jvector-windows-x86_64.dll
+```
+
+The DLL links libc++ and libunwind statically, so it imports only `KERNEL32.dll` and the
+UCRT (`api-ms-win-crt-*.dll`, part of Windows 10 and later); CI checks this. MinGW-w64 GCC
+is not used because it cannot realign the stack past 16 bytes on Windows (GCC bug 54412),
+so spilled AVX2/AVX-512 registers could fault. CI tests the cross-built DLL on Windows
+(`unit-tests-native-desktop.yaml`). To move to a newer llvm-mingw, update the version and
+sha256 in `install_llvm_mingw.sh` together.
+
 The cross-compile file used for each direction lives in this directory:
 
 | File | Direction |
 |------|-----------|
 | [`aarch64-cross.ini`](aarch64-cross.ini) | x86_64 host → aarch64 target |
 | [`x86_64-cross.ini`](x86_64-cross.ini) | aarch64 host → x86_64 target |
+| [`x86_64-windows-cross.ini`](x86_64-windows-cross.ini) | Linux x86_64 host → Windows x86_64 target (llvm-mingw) |
 
 Meson reads the cross file (via `--cross-file`) and sets
 `host_machine.cpu_family` to the target arch, which causes `meson.build` to
@@ -259,10 +292,21 @@ mvn clean install -Dnative.crossarch
 mvn clean install -Dnative.crossarch -Dnative.debug
 ```
 
+**Host library plus the Windows DLL (Linux x86_64):**
+```bash
+mvn clean install -Dnative.crosswindows
+```
+
 The `-Dnative.crossarch` flag activates the `native.crossarch` Maven profile,
-which passes `crossarch=true` as the second argument to `build_native_lib.sh`.
-Without it, only the library for the host architecture is built.
+which passes `crossarch=true` as the second argument to `build_native_lib.sh`;
+`-Dnative.crosswindows` likewise passes `windows=true` as the fourth.
+Without them, only the library for the host platform is built.
 Cross-compilation is Linux-only.
+
+The `release` profile turns on `crossarch`, `onednn` and `crosswindows`, so a release
+built on Linux x86_64 bundles `libjvector-x86_64.so`, `libjvector-aarch64.so` and
+`jvector-windows-x86_64.dll`, and `LibraryLoader` picks the one for the running platform.
+It needs the aarch64 GNU cross toolchain, CMake and llvm-mingw installed as described above.
 
 ### Manual meson build
 
@@ -926,9 +970,10 @@ When changing the native interface:
    missing kernels, automatic fallback, and forced-native startup failure. Update
    the fixtures and assertions when the required ABI or bound functions change.
 5. For release packaging, run `jvector-native/verify_native_lib.sh` from the
-   repository root against the cross-architecture JAR. It requires both shipped
-   libraries and checks their architecture, dependencies, and required exports,
-   including `jvector_supports_abi`, where the inspection tools are available.
+   repository root against the release JAR. It requires all three shipped
+   libraries (Linux x86-64 and AArch64, Windows x86-64) and checks their
+   architecture, dependencies, and required exports, including
+   `jvector_supports_abi`, where the inspection tools are available.
    Export inspection complements the runtime tests; it does not establish ABI
    support by itself.
 

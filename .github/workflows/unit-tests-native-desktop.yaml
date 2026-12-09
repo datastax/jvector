@@ -1,8 +1,11 @@
 name: Unit Test CI — Native (Windows x86_64)
 
-# Builds the native SIMD library on Windows (x86_64, clang), runs the C++ kernel tests, then runs
-# the Java suite requiring NativeVectorizationProvider, so a library that fails to build, export
-# its symbols, or load is a hard failure rather than a silent fallback to the Panama provider.
+# Tests the Windows x86_64 native library two ways, each running the C++ kernel tests and then the
+# Java suite requiring NativeVectorizationProvider, so a library that fails to build, export its
+# symbols, or load is a hard failure rather than a silent fallback to the Panama provider:
+#   windows-x86_64            builds the DLL on Windows (clang, MSVC ABI), as a developer would.
+#   cross-windows-dll         cross-compiles the DLL on Linux with llvm-mingw, as a release does,
+#   windows-x86_64-crossbuilt   and tests that exact DLL on Windows, loaded from the jar resources.
 # Linux is covered by unit-tests.yaml and unit-tests-arm64.yaml.
 
 on:
@@ -121,3 +124,127 @@ jobs:
           name: surefire-results--windows-x86_64-${{ matrix.max_isa }}
           path: "**/target/surefire-reports/**"
 
+  # Cross-compiles the DLL the way a release build does (build_native_lib.sh with windows=true, the
+  # pinned llvm-mingw), checks it needs only Windows system DLLs, and hands it to the job below.
+  cross-windows-dll:
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-cross-windows-dll
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y g++ meson ninja-build
+
+      - name: Cache llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/jvector
+          key: llvm-mingw-${{ hashFiles('jvector-native/src/main/native/src/install_llvm_mingw.sh') }}
+
+      - name: Install llvm-mingw
+        run: |
+          bash jvector-native/src/main/native/src/install_llvm_mingw.sh
+          bash jvector-native/src/main/native/src/install_llvm_mingw.sh --print-bin-dir >> "$GITHUB_PATH"
+
+      - name: Cross-compile the Windows DLL (release path)
+        run: bash jvector-native/src/main/native/src/build_native_lib.sh release false false true
+
+      # Only Windows system libraries may be imported: KERNEL32 and the UCRT (api-ms-win-crt-*,
+      # part of Windows 10 and later). libc++/libunwind/winpthread must be linked in statically.
+      - name: Check DLL imports
+        run: |
+          dll=jvector-native/target/meson-build/jvector-windows-x86_64.dll
+          imports=$(x86_64-w64-mingw32-objdump -p "$dll" | sed -n 's/^\s*DLL Name: //p')
+          echo "$imports"
+          unexpected=$(echo "$imports" | grep -viE '^(kernel32\.dll|api-ms-win-crt-[a-z0-9-]+\.dll)$' || true)
+          if [ -n "$unexpected" ]; then echo "::error::unexpected DLL imports: $unexpected"; exit 1; fi
+          for sym in jvector_supports_abi dot_product_f32; do
+            x86_64-w64-mingw32-objdump -p "$dll" | grep -qw "$sym" || { echo "::error::$sym not exported"; exit 1; }
+          done
+
+      - name: Cross-compile test_simd_kernels
+        working-directory: jvector-native/src/main/native
+        run: |
+          meson wrap install gtest
+          # Build gtest from the wrap (--force-fallback-for) and link it statically, so only the
+          # test and libjvector-0.dll need to reach Windows.
+          meson setup build-win --cross-file x86_64-windows-cross.ini --buildtype=release -Ddefault_library=static --force-fallback-for=gtest_main
+          meson compile -C build-win test_simd_kernels
+          mkdir -p ../../../target/cross-tests
+          cp build-win/test_simd_kernels.exe build-win/*jvector*.dll ../../../target/cross-tests/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jvector-windows-x86_64-crossbuilt
+          path: |
+            jvector-native/target/meson-build/jvector-windows-x86_64.dll
+            jvector-native/target/cross-tests/
+          if-no-files-found: error
+
+  windows-x86_64-crossbuilt:
+    needs: cross-windows-dll
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-windows-x86_64-crossbuilt-${{ matrix.max_isa }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        max_isa: [ auto, avx2, sse42 ]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      JDK: 24
+      JVECTOR_MAX_ISA: ${{ matrix.max_isa == 'auto' && '' || matrix.max_isa }}
+      JAVA_TOOL_OPTIONS: >-
+        ${{ matrix.max_isa == 'sse42' && '-XX:MaxVectorSize=16 -Djvector.test.expected_vector_bits=128' ||
+            matrix.max_isa == 'avx2' && '-XX:MaxVectorSize=32 -Djvector.test.expected_vector_bits=256' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The artifact keeps its paths below jvector-native/target, so the DLL lands where Maven's
+      # resources pick it up (target/meson-build) and is packaged exactly as in a release jar.
+      - uses: actions/download-artifact@v4
+        with:
+          name: jvector-windows-x86_64-crossbuilt
+          path: jvector-native/target
+
+      - name: Run cross-built test_simd_kernels (JVECTOR_MAX_ISA=${{ matrix.max_isa }})
+        run: ./jvector-native/target/cross-tests/test_simd_kernels.exe
+
+      - name: Set up JDK ${{ env.JDK }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JDK }}
+          distribution: temurin
+          cache: maven
+
+      # -Dnative.skip=true: use the cross-built DLL instead of building one here.
+      - name: Verify native-access vector support
+        run: >-
+          mvn -B -pl jvector-tests -am test -Dnative.skip=true
+          -DTest_RequireSpecificVectorizationProvider=NativeVectorizationProvider
+          -Dsurefire.failIfNoSpecifiedTests=false
+          -Dtest=TestVectorizationProvider
+
+      - name: Test full suite with native vectorization
+        run: >-
+          mvn -B test -Dnative.skip=true
+          -DTest_RequireSpecificVectorizationProvider=NativeVectorizationProvider
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2
+        with:
+          paths: |
+            **/target/surefire-reports/TEST-*.xml
+
+      - name: Upload Surefire Test Results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: surefire-results--windows-x86_64-crossbuilt-${{ matrix.max_isa }}
+          path: "**/target/surefire-reports/**"
