@@ -271,6 +271,52 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         assertGraphEquals(graph, builder.graph);
     }
 
+    /**
+     * Loading scores each neighbor again with the builder's scores, which need not keep the saved order: PQ scores are
+     * asymmetric, so a list holding backlinks is not in order as seen from its own node. Each loaded list must be
+     * sorted and hold the saved neighbors.
+     */
+    @Test
+    public void testLoadKeepsNeighborListsSorted() throws IOException {
+        var ravv = MockVectorValues.fromValues(createRandomFloatVectors(500, 32, new Random(21)));
+        var pqv = ProductQuantization.compute(ravv, 8, 256, false).encodeAll(ravv, ForkJoinPool.commonPool());
+        var bsp = BuildScoreProvider.pqBuildScoreProvider(VectorSimilarityFunction.EUCLIDEAN, pqv);
+        Supplier<GraphIndexBuilder> newBuilder =
+                () -> new GraphIndexBuilder(bsp, ravv.dimension(), 16, 50, 1.2f, 1.2f, true);
+        var indexDataPath = testDirectory.resolve("index_builder_pq.data");
+        try (var built = newBuilder.get(); var builder = newBuilder.get()) {
+            var graph = (OnHeapGraphIndex) TestUtil.buildSequentially(built, ravv);
+            try (var out = TestUtil.openDataOutputStream(indexDataPath)) {
+                graph.save(out);
+            }
+            try (var readerSupplier = new SimpleMappedReader.Supplier(indexDataPath)) {
+                builder.load(readerSupplier.get());
+            }
+            for (int level = 0; level <= graph.getMaxLevel(); level++) {
+                for (var it = graph.getNodes(level); it.hasNext(); ) {
+                    int node = it.nextInt();
+                    var saved = graph.getNeighbors(level, node);
+                    var loaded = ((OnHeapGraphIndex) builder.graph).getNeighbors(level, node);
+                    assertEquals("neighbors of " + node + " in layer " + level,
+                                 sortedNodes(saved), sortedNodes(loaded));
+                    for (int i = 1; i < loaded.size(); i++) {
+                        assertTrue("neighbors of " + node + " in layer " + level + " sorted by score",
+                                   loaded.getScore(i - 1) >= loaded.getScore(i));
+                    }
+                }
+            }
+        }
+    }
+
+    private static List<Integer> sortedNodes(NodeArray neighbors) {
+        var nodes = new ArrayList<Integer>();
+        for (int i = 0; i < neighbors.size(); i++) {
+            nodes.add(neighbors.getNode(i));
+        }
+        nodes.sort(null);
+        return nodes;
+    }
+
     @Test
     public void testSaveAndLoadEmptyGraph() throws IOException {
         int dimension = randomIntBetween(2, 32);
