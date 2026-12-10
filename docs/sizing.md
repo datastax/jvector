@@ -5,6 +5,10 @@ how large the index file will be. They are per vector; multiply by the vector co
 build a sample of your own data; the graph writer's `describeRecordLayout()` prints the size of
 each part of a record.
 
+To estimate a whole BenchYAML configuration without building it, including every point of a
+parameter sweep, run the [footprint estimator](footprint-estimator.md): give it the config, a
+dimension and a vector count.
+
 ## Vector and code sizes
 
 `D` is the vector dimension.

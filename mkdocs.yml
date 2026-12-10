@@ -75,6 +75,7 @@ nav:
       - Tuning construction and search: tuning.md
       - Query tables and search lifetime: search-lifetime.md
       - Memory and disk sizing: sizing.md
+      - Footprint estimator: footprint-estimator.md
       - Larger-than-memory indexes: larger-than-memory-indexes.md
       - Compaction: compaction.md
       - Batched input vector access: batched-vector-access.md

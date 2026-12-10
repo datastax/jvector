@@ -54,6 +54,19 @@ public abstract class CompressorParameters {
 
     public abstract VectorCompressor<?> computeCompressor(DataSet ds);
 
+    /**
+     * These parameters for training on a small sample: the same model shape, without settings that address
+     * particular base ordinals. Used to size a model without the full dataset.
+     */
+    public CompressorParameters forSample() {
+        return this;
+    }
+
+    /** Vectors training reads from a base set of {@code baseSize} vectors of {@code dimension}; 0 if none. */
+    public int trainingVectorCount(int baseSize, int dimension) {
+        return 0;
+    }
+
     /** Validate dataset-dependent constraints before allocating codes or training a model. */
     public void validateFor(DataSet ds, boolean fused, String ashConstructionMode) {}
 
@@ -108,6 +121,12 @@ public abstract class CompressorParameters {
             if (!Float.isFinite(anisotropicThreshold) || anisotropicThreshold < -1 || anisotropicThreshold >= 1) {
                 throw new IllegalArgumentException("PQ anisotropicThreshold must be finite and in [-1, 1)");
             }
+        }
+
+        /** PQ trains on at most {@link ProductQuantization#MAX_PQ_TRAINING_SET_SIZE} sampled vectors. */
+        @Override
+        public int trainingVectorCount(int baseSize, int dimension) {
+            return Math.min(baseSize, ProductQuantization.MAX_PQ_TRAINING_SET_SIZE);
         }
 
         @Override
@@ -269,6 +288,27 @@ public abstract class CompressorParameters {
 
         public int bitsPerDimension() {
             return bitsPerDimension;
+        }
+
+        public int optimizer() {
+            return optimizer;
+        }
+
+        public int landmarkCount() {
+            return landmarkCount;
+        }
+
+        /** ASH samples {@code min(n, 20 * dimension)} vectors of its training window, or of the whole set. */
+        @Override
+        public int trainingVectorCount(int baseSize, int dimension) {
+            int window = hasTrainingWindow() ? Math.min(trainingCount, baseSize) : baseSize;
+            return (int) Math.min(window, 20L * dimension);
+        }
+
+        /** Drops the training window, which may lie beyond the sample. */
+        @Override
+        public CompressorParameters forSample() {
+            return new ASHParameters(optimizer, encodedBits, landmarkCount, bitsPerDimension);
         }
 
         private boolean hasTrainingWindow() {
