@@ -14,17 +14,15 @@ on:
 jobs:
   build-arm64:
     concurrency:
-      group: arm64-${{ matrix.max_isa }}-${{ matrix.jdk }}
+      group: arm64-${{ matrix.provider }}-${{ matrix.jdk }}
       cancel-in-progress: false
     strategy:
+      # Let every JDK/provider combination report, so one failure doesn't cancel the rest.
+      fail-fast: false
       matrix:
-        jdk: [ 24 ]
-        # Three ISA tiers in ascending capability order, mirroring avx512f/avx2/sse42.
-        # GitHub-hosted ubuntu-24.04-arm is a Neoverse-N1 (Graviton 2): NEON only, no SVE.
-        # The sve/sve2 matrix entries still exercise the JVECTOR_MAX_ISA cap path and
-        # compile all three ISA variants; the native kernel tests that require actual SVE
-        # hardware are gated on the runtime feature check below.
-        max_isa: [ neon, sve, sve2 ]
+        jdk: [ 22, 24 ]
+        # panama: jdk.incubator.vector (jvector-twenty); native: Highway/FFM provider.
+        provider: [ panama, native ]
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Report ARM64 ISA capabilities
@@ -50,16 +48,19 @@ jobs:
           echo "has_sve2=$has_sve2" >> "$GITHUB_OUTPUT"
 
       - name: Set up GCC
+        if: matrix.provider == 'native'
         run: |
           sudo apt install -y gcc g++
 
       - name: Install native build dependencies and GTest
+        if: matrix.provider == 'native'
         run: |
           sudo apt update && sudo apt install -y cmake meson ninja-build pkg-config libgtest-dev
 
       - uses: actions/checkout@v4
 
       - name: Build test_simd_kernels (native C++)
+        if: matrix.provider == 'native'
         # Meson detects aarch64 and compiles all three ISA variants (neon/sve/sve2)
         # regardless of what the host CPU supports at runtime.
         working-directory: jvector-native/src/main/native
@@ -67,33 +68,19 @@ jobs:
           meson setup build --wipe
           ninja -C build test_simd_kernels
 
-      - name: Run test_simd_kernels — no ISA cap (auto-detect, neon job)
-        if: matrix.max_isa == 'neon'
+      # GitHub-hosted ubuntu-24.04-arm is a Neoverse-N1 (Graviton 2): NEON only, no SVE.
+      # The capped runs below still exercise the JVECTOR_MAX_ISA cap path for every ISA tier;
+      # the uncapped run covers SVE/SVE2 kernels only if the runner actually has them.
+      - name: Run test_simd_kernels — no ISA cap (auto-detect)
+        if: matrix.provider == 'native'
         working-directory: jvector-native/src/main/native
         run: ./build/test_simd_kernels
 
-      - name: Run test_simd_kernels — capped at neon (sve job, host may lack SVE)
-        if: matrix.max_isa == 'sve'
+      - name: Run test_simd_kernels — capped at neon
+        if: matrix.provider == 'native'
         working-directory: jvector-native/src/main/native
         env:
           JVECTOR_MAX_ISA: neon
-        run: ./build/test_simd_kernels
-
-      - name: Run test_simd_kernels — no ISA cap on SVE hardware (sve job)
-        if: matrix.max_isa == 'sve' && steps.cpu-features.outputs.has_sve == 'true'
-        working-directory: jvector-native/src/main/native
-        run: ./build/test_simd_kernels
-
-      - name: Run test_simd_kernels — capped at neon (sve2 job baseline check)
-        if: matrix.max_isa == 'sve2'
-        working-directory: jvector-native/src/main/native
-        env:
-          JVECTOR_MAX_ISA: neon
-        run: ./build/test_simd_kernels
-
-      - name: Run test_simd_kernels — no ISA cap on SVE2 hardware (sve2 job)
-        if: matrix.max_isa == 'sve2' && steps.cpu-features.outputs.has_sve2 == 'true'
-        working-directory: jvector-native/src/main/native
         run: ./build/test_simd_kernels
 
       - name: Set up JDK ${{ matrix.jdk }}
@@ -103,23 +90,42 @@ jobs:
           distribution: temurin
           cache: maven
 
-      - name: Verify native-access vector support (JDK ${{ matrix.jdk }})
-        env:
-          JVECTOR_MAX_ISA: ${{ matrix.max_isa }}
+      - name: Verify Panama vector support (JDK ${{ matrix.jdk }})
+        if: matrix.provider == 'panama'
         run: >-
-          mvn -B -Punix-amd64-profile -Dnative.onednn=true -pl jvector-tests -am test
-          -DTest_RequireSpecificVectorizationProvider=NativeVectorizationProvider
+          mvn -B -Pjdk20 -pl jvector-tests -am test
           -Dsurefire.failIfNoSpecifiedTests=false
           -Dtest=TestVectorizationProvider
+          -DTest_RequireSpecificVectorizationProvider=PanamaVectorizationProvider
+
+      - name: Test full suite with Panama (JDK ${{ matrix.jdk }})
+        if: matrix.provider == 'panama'
+        run: >-
+          mvn -B -Pjdk20 -pl jvector-tests -am test
+          -DTest_RequireSpecificVectorizationProvider=PanamaVectorizationProvider
+
+      - name: Verify native-access vector support at each ISA cap (JDK ${{ matrix.jdk }})
+        if: matrix.provider == 'native'
+        run: |
+          # Run every cap even if one fails, then fail the step at the end.
+          rc=0
+          for isa in neon sve sve2; do
+            echo "::group::TestVectorizationProvider with JVECTOR_MAX_ISA=$isa"
+            JVECTOR_MAX_ISA=$isa mvn -B -Punix-amd64-profile -Dnative.onednn=true -pl jvector-tests -am test \
+              -DTest_RequireSpecificVectorizationProvider=NativeVectorizationProvider \
+              -Dsurefire.failIfNoSpecifiedTests=false \
+              -Dtest=TestVectorizationProvider || { echo "FAILED at JVECTOR_MAX_ISA=$isa"; rc=1; }
+            echo "::endgroup::"
+          done
+          exit $rc
 
       - name: Test full suite with native vectorization (JDK ${{ matrix.jdk }})
-        env:
-          JVECTOR_MAX_ISA: ${{ matrix.max_isa }}
+        if: matrix.provider == 'native'
         run: >-
           mvn -B -Punix-amd64-profile -Dnative.onednn=true test
           -DTest_RequireSpecificVectorizationProvider=NativeVectorizationProvider
 
-      - name: Test Summary for (ARM64/max:${{ matrix.max_isa }},JDK${{ matrix.jdk }})
+      - name: Test Summary for (ARM64/${{ matrix.provider }},JDK${{ matrix.jdk }})
         if: always()
         uses: test-summary/action@v2
         with:
@@ -130,5 +136,5 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: surefire-results--arm64-${{ matrix.max_isa }}-${{ matrix.jdk }}
+          name: surefire-results--arm64-${{ matrix.provider }}-${{ matrix.jdk }}
           path: "**/target/surefire-reports/**"
