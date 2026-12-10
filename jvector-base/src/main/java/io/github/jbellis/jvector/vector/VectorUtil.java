@@ -315,6 +315,15 @@ public final class VectorUtil {
   }
 
   /**
+   * As {@link #tryClosestCentroids}, also writing each point's second-closest minus closest squared L2 distance into
+   * {@code gaps}. Returns {@code false} without writing when unsupported.
+   */
+  public static boolean tryClosestTwoCentroids(VectorFloat<?> block, int count, int dimension,
+                                               VectorFloat<?> centroids, int centroidCount, int[] nearest, float[] gaps) {
+    return impl.tryClosestTwoCentroids(block, count, dimension, centroids, centroidCount, nearest, gaps);
+  }
+
+  /**
    * As {@link #tryClosestCentroids}, by the anisotropic loss of unit-length points (see
    * {@link VectorUtilSupport#tryClosestCentroidsAnisotropic}). Returns {@code false} without writing when unsupported.
    */
