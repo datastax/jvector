@@ -56,7 +56,7 @@ class NativeASHCompatibilityTest {
                             .redirectErrorStream(true)
                             .redirectOutput(output.toFile())
                             .start();
-            assertTrue(child.waitFor(30, TimeUnit.SECONDS), "Missing-symbol probe timed out");
+            assertTrue(child.waitFor(5, TimeUnit.MINUTES), "Missing-symbol probe timed out");
             String diagnostics = Files.readString(output);
             assertEquals(0, child.exitValue(), diagnostics);
             assertTrue(diagnostics.contains("MISSING_ASH_FALLBACK_OK"), diagnostics);

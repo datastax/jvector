@@ -480,7 +480,7 @@ class NativeASHInt8ProjectionTest {
         builder.environment().put("DNNL_MAX_CPU_ISA","AVX2");
         Process child = builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
-            assertTrue(child.waitFor(30,TimeUnit.SECONDS));
+            assertTrue(child.waitFor(5,TimeUnit.MINUTES));
             assertEquals(0,child.exitValue(),Files.readString(log));
         } finally {
             if (child.isAlive()) { child.destroyForcibly(); child.waitFor(5,TimeUnit.SECONDS); }

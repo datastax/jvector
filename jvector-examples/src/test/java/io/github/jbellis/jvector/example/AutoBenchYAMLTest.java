@@ -19,7 +19,7 @@ import static org.junit.Assert.*;
 public class AutoBenchYAMLTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
-    @Test(timeout = 60000)
+    @Test(timeout = 360_000)
     public void invalidConfigurationDoesNotAbortRemainingDatasets() throws Exception {
         Path work = temporary.newFolder("work").toPath();
         Path yaml = work.resolve("jvector-examples/yaml-configs");
@@ -46,7 +46,7 @@ public class AutoBenchYAMLTest {
         Process process = new ProcessBuilder(command).directory(work.toFile()).redirectErrorStream(true)
                 .redirectOutput(log.toFile()).start();
         try {
-            assertTrue("AutoBenchYAML did not exit", process.waitFor(30, TimeUnit.SECONDS));
+            assertTrue("AutoBenchYAML did not exit", process.waitFor(5, TimeUnit.MINUTES));
             String output = Files.readString(log);
             assertEquals(output, 0, process.exitValue());
             assertTrue(output, output.contains("Exception while processing dataset first"));

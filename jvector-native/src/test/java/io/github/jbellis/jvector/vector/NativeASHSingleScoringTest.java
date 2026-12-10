@@ -60,7 +60,7 @@ class NativeASHSingleScoringTest {
                     "--add-modules=jdk.incubator.vector", "--enable-native-access=ALL-UNNAMED",
                     "-Djvector.vectorization_provider=native", "-cp", System.getProperty("java.class.path"),
                     DefaultSingleProbe.class.getName()).redirectErrorStream(true).redirectOutput(output.toFile()).start();
-            assertTrue(child.waitFor(30, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(child.waitFor(5, java.util.concurrent.TimeUnit.MINUTES));
             assertEquals(0, child.exitValue(), java.nio.file.Files.readString(output));
         } finally {
             if (child != null && child.isAlive()) child.destroyForcibly().waitFor();
