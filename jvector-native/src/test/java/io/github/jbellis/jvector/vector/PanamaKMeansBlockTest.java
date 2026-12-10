@@ -201,6 +201,56 @@ class PanamaKMeansBlockTest {
         }
     }
 
+    /** Nearest and second-nearest by a scalar scan in the kernel's order; returns {nearest, gap bits}. */
+    private static int[] nearestTwo(float[] point, float[] centroids, int centroidCount, int dim) {
+        float best = Float.POSITIVE_INFINITY, second = Float.POSITIVE_INFINITY;
+        int index = 0;
+        for (int c = 0; c < centroidCount; c++) {
+            float d = distance(point, centroids, c * dim, dim);
+            if (d < best) {
+                second = best;
+                best = d;
+                index = c;
+            } else if (d < second) {
+                second = d;
+            }
+        }
+        return new int[]{index, Float.floatToIntBits(second - best)};
+    }
+
+    @Test
+    void closestTwoCentroidsMatchScalarScan() {
+        Random random = new Random(1804);
+        for (int dim : DIMENSIONS) {
+            for (int count : COUNTS) {
+                for (int centroidCount : new int[]{1, 2, 3, 17, 256}) {
+                    // integral values make many exact ties, between nearest and second as well
+                    for (boolean integral : new boolean[]{true, false}) {
+                        float[][] points = new float[count][];
+                        for (int i = 0; i < count; i++) points[i] = values(random, dim, integral);
+                        float[] block = block(points, dim), codebook = values(random, centroidCount * dim + 3, integral);
+                        int[] nearest = new int[count + 2];
+                        float[] gaps = new float[count + 2];
+                        Arrays.fill(nearest, -7);
+                        Arrays.fill(gaps, -7);
+                        String where = "dim=" + dim + " count=" + count + " centroids=" + centroidCount + " integral=" + integral;
+                        assertTrue(panama.tryClosestTwoCentroids(vectors.createFloatVector(block), count, dim,
+                                                                 vectors.createFloatVector(codebook), centroidCount, nearest, gaps), where);
+                        for (int i = 0; i < count; i++) {
+                            int[] expected = nearestTwo(points[i], codebook, centroidCount, dim);
+                            assertEquals(expected[0], nearest[i], where + " point=" + i);
+                            assertEquals(Float.intBitsToFloat(expected[1]), gaps[i], where + " point=" + i);
+                            // and the nearest agrees with the single-nearest kernel's definition
+                            assertEquals(nearest(points[i], codebook, centroidCount, dim), nearest[i], where + " point=" + i);
+                        }
+                        assertEquals(-7, nearest[count], where);
+                        assertEquals(-7, gaps[count], where);
+                    }
+                }
+            }
+        }
+    }
+
     @Test
     void rejectsInvalidRegions() {
         var block = vectors.createFloatVector(64);
@@ -218,6 +268,10 @@ class PanamaKMeansBlockTest {
                                                                                                centroids, minima, 8, 2, nearest));
         assertThrows(IllegalArgumentException.class, () -> panama.tryClosestCentroidsAnisotropic(block, 16, 4, minima, centroids, minima,
                                                                                               0, 2, nearest));
+        assertThrows(IllegalArgumentException.class, () -> panama.tryClosestTwoCentroids(block, 16, 4, centroids, 0, nearest, new float[16]));
+        assertThrows(IndexOutOfBoundsException.class, () -> panama.tryClosestTwoCentroids(block, 17, 4, centroids, 8, nearest, new float[17]));
+        assertThrows(IndexOutOfBoundsException.class, () -> panama.tryClosestTwoCentroids(block, 16, 4, centroids, 9, nearest, new float[16]));
+        assertThrows(IndexOutOfBoundsException.class, () -> panama.tryClosestTwoCentroids(block, 16, 4, centroids, 8, nearest, new float[15]));
         assertThrows(IndexOutOfBoundsException.class, () -> panama.tryUpdateMinima(block, 17, 4, centroids, 0, minima, 0));
         assertThrows(IndexOutOfBoundsException.class, () -> panama.tryUpdateMinima(block, 16, 4, centroids, 29, minima, 0));
         assertThrows(IndexOutOfBoundsException.class, () -> panama.tryUpdateMinima(block, 16, 4, centroids, 0, minima, 1));

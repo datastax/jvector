@@ -897,11 +897,43 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
         return globalCentroid;
     }
 
+    /**
+     * Experimental: selects the clusterer used to train new codebooks. {@code "kmeans"} (default) runs
+     * k-means++ seeding plus {@link #K_MEANS_ITERATIONS} Lloyd iterations; {@code "emeans"} runs
+     * {@link EMeansClusterer} for {@link #E_MEANS_EPOCHS} epochs. Only isotropic training uses e-means;
+     * anisotropic training and {@code refine} always use Lloyd. Read on each call, so one JVM can compare both.
+     */
+    public static final String CLUSTERER_PROPERTY = "jvector.pq.clusterer";
+    static final int E_MEANS_EPOCHS = 3;
+    static final long E_MEANS_SEED = 0x5EEDL;
+
+    static boolean useEMeans(float anisotropicThreshold) {
+        String v = System.getProperty(CLUSTERER_PROPERTY, "kmeans").trim().toLowerCase(java.util.Locale.ROOT);
+        switch (v) {
+            case "kmeans":
+                return false;
+            case "emeans":
+                if (anisotropicThreshold != UNWEIGHTED) {
+                    LOG.warning(CLUSTERER_PROPERTY + "=emeans does not support anisotropic training; using Lloyd");
+                    return false;
+                }
+                return true;
+            default:
+                throw new IllegalArgumentException(CLUSTERER_PROPERTY + " must be kmeans or emeans, got " + v);
+        }
+    }
+
     static VectorFloat<?>[] createCodebooks(List<VectorFloat<?>> vectors, int[][] subvectorSizeAndOffset, int clusters,
                                             float anisotropicThreshold, ForkJoinPool simdExecutor,
                                             VectorFloat<?> globalCentroid) {
         int M = subvectorSizeAndOffset.length;
+        boolean eMeans = useEMeans(anisotropicThreshold);
         Callable<VectorFloat<?>[]> callable = () -> IntStream.range(0, M).parallel().mapToObj(m -> {
+            if (eMeans) {
+                // fixed seed per subspace keeps training reproducible regardless of thread scheduling
+                return new EMeansClusterer(centeredSubvectors(vectors, m, subvectorSizeAndOffset, globalCentroid),
+                                           clusters, E_MEANS_EPOCHS, E_MEANS_SEED + m).cluster();
+            }
             var blocks = subvectorBlocks(vectors, m, subvectorSizeAndOffset, globalCentroid);
             var clusterer = KMeansPlusPlusClusterer.ofBlocks(blocks, vectors.size(), subvectorSizeAndOffset[m][0],
                                                              clusters, anisotropicThreshold);
@@ -918,6 +950,24 @@ public class ProductQuantization implements VectorCompressor<ByteSequence<?>>, A
                                                     VectorFloat<?> globalCentroid) {
         return KMeansPlusPlusClusterer.blocks(vectors::get, vectors.size(), subvectorSizeAndOffset[m][1],
                                               subvectorSizeAndOffset[m][0], globalCentroid);
+    }
+
+    /** Subspace m of each vector, less the global centroid's coordinates when it is non-null, for e-means. */
+    private static VectorFloat<?>[] centeredSubvectors(List<VectorFloat<?>> vectors, int m, int[][] subvectorSizeAndOffset,
+                                                       VectorFloat<?> globalCentroid) {
+        int size = subvectorSizeAndOffset[m][0], offset = subvectorSizeAndOffset[m][1];
+        var subvectors = new VectorFloat<?>[vectors.size()];
+        for (int i = 0; i < subvectors.length; i++) {
+            var subvector = vectorTypeSupport.createFloatVector(size);
+            subvector.copyFrom(vectors.get(i), offset, 0, size);
+            if (globalCentroid != null) {
+                for (int j = 0; j < size; j++) {
+                    subvector.set(j, subvector.get(j) - globalCentroid.get(offset + j));
+                }
+            }
+            subvectors[i] = subvector;
+        }
+        return subvectors;
     }
 
     /**

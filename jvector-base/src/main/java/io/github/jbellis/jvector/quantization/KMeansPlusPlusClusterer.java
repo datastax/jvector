@@ -274,6 +274,12 @@ public class KMeansPlusPlusClusterer {
      * @return an array of initial centroids.
      */
     private static VectorFloat<?> chooseInitialCentroids(VectorFloat<?>[] blocks, int pointCount, int dimension, int k) {
+        return chooseInitialCentroids(blocks, pointCount, dimension, k, ThreadLocalRandom.current());
+    }
+
+    /** As above, sampling from the given random, so a seeded caller (e-means) gets a reproducible seeding. */
+    static VectorFloat<?> chooseInitialCentroids(VectorFloat<?>[] blocks, int pointCount, int dimension, int k,
+                                                 java.util.Random random) {
         if (k <= 0) {
             throw new IllegalArgumentException("Number of clusters must be positive.");
         }
@@ -281,7 +287,6 @@ public class KMeansPlusPlusClusterer {
             throw new IllegalArgumentException(String.format("Number of clusters %d cannot exceed number of points %d", k, pointCount));
         }
 
-        var random = ThreadLocalRandom.current();
         VectorFloat<?> centroids = vectorTypeSupport.createFloatVector(k * dimension);
 
         float[] distances = new float[pointCount];

@@ -122,7 +122,11 @@ public abstract class CompressorParameters {
 
         @Override
         public String idStringFor(DataSet ds) {
-            return String.format("PQ_%s_%d_%d_%s_%s", ds.getName(), m, k, isCentered, anisotropicThreshold);
+            // codebooks trained by another clusterer are cached apart; the default keeps its original key
+            String clusterer = System.getProperty(ProductQuantization.CLUSTERER_PROPERTY, "kmeans").trim()
+                    .toLowerCase(java.util.Locale.ROOT);
+            String suffix = clusterer.equals("kmeans") ? "" : "_" + clusterer;
+            return String.format("PQ_%s_%d_%d_%s_%s%s", ds.getName(), m, k, isCentered, anisotropicThreshold, suffix);
         }
 
         @Override

@@ -523,6 +523,24 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
         return Math.scalb(1f, -Math.getExponent(rms));
     }
 
+    /**
+     * Experimental: selects the clusterer that trains landmarks when {@code landmarkCount > 1}.
+     * {@code "minibatch"} (default) runs {@link MiniBatchKMeansClusterer} for 20 epochs; {@code "emeans"} runs
+     * {@link EMeansClusterer} for {@link #E_MEANS_EPOCHS} epochs. Read on each call, so one JVM can compare both.
+     */
+    public static final String CLUSTERER_TYPE_PROPERTY = "jvector.ash.clusterer";
+    static final int E_MEANS_EPOCHS = 3;
+
+    static boolean useEMeansLandmarks() {
+        String v = System.getProperty(CLUSTERER_TYPE_PROPERTY, "kmeans").trim().toLowerCase(java.util.Locale.ROOT);
+        switch (v) {
+            case "kmeans": return false;
+            case "emeans": return true;
+            default:
+                throw new IllegalArgumentException(CLUSTERER_TYPE_PROPERTY + " must be kmeans or emeans, got " + v);
+        }
+    }
+
     private static AsymmetricHashing train(RandomAccessVectorValues ravv,
                                            VectorSimilarityFunction similarityFunction,
                                            int optimizer,
@@ -578,8 +596,10 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
             for (VectorFloat<?> point : points) squaredNorms += VectorUtil.dotProduct(point, point);
             meanSquaredNorm = squaredNorms / points.length;
             long kmStart = System.nanoTime();
-            MiniBatchKMeansClusterer km = new MiniBatchKMeansClusterer(points, landmarkCount, 1024);
-            VectorFloat<?> packed = km.cluster(/*unweightedIterations*/ 20, /*anisotropicIterations*/ 0);
+            VectorFloat<?> packed = useEMeansLandmarks()
+                    ? new EMeansClusterer(points, landmarkCount, E_MEANS_EPOCHS, TRAINING_SEED).cluster()
+                    : new MiniBatchKMeansClusterer(points, landmarkCount, 1024)
+                            .cluster(/*unweightedIterations*/ 20, /*anisotropicIterations*/ 0);
             long kmEnd = System.nanoTime();
             if (LOG.isInfoEnabled()) {
                 LOG.info("ASH landmark k-means ({} landmarks, {} vectors, {} dimensions) finished in {} s",

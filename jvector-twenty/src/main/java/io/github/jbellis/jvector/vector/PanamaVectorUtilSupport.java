@@ -1985,6 +1985,19 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
     }
 
     @Override
+    public boolean tryClosestTwoCentroids(VectorFloat<?> block, int count, int dimension,
+                                          VectorFloat<?> centroids, int centroidCount, int[] nearest, float[] gaps) {
+        boolean usable = usableKMeansArrays(block, count, dimension, centroids, centroidCount, nearest);
+        Objects.checkFromIndexSize(0, count, gaps.length);
+        if (!usable) {
+            return false;
+        }
+        closestTwoCentroids(((FloatArray) block).array(), count, dimension, ((FloatArray) centroids).array(), centroidCount,
+                            nearest, gaps);
+        return true;
+    }
+
+    @Override
     public boolean tryClosestCentroidsAnisotropic(VectorFloat<?> block, int count, int dimension, VectorFloat<?> pointNormsSquared,
                                                   VectorFloat<?> centroids, VectorFloat<?> centroidNormsSquared,
                                                   int centroidCount, float parallelCostMultiplier, int[] nearest) {
@@ -2135,6 +2148,96 @@ class PanamaVectorUtilSupport implements VectorUtilSupport {
         ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index3)).intoArray(indexes, 3 * lanes);
         for (int t = 0; t < 4 * lanes; t++) {
             nearest[i + t] = (int) indexes[t];
+        }
+    }
+
+    /**
+     * The nearest centroid to each point of the block (layout as in {@link #closestCentroids}) and the gap from its
+     * squared distance to the second-nearest one's, scanning centroids in order: a strictly closer centroid becomes the
+     * nearest and the old nearest the second; otherwise the second is lowered to the distance. Ties keep the first as
+     * the nearest. As in closestCentroids, the vector work runs one group of points per call.
+     */
+    private static void closestTwoCentroids(float[] p, int n, int w, float[] c, int k, int[] nearest, float[] gaps) {
+        int step = 4 * KMEANS_FLOATS.length();
+        float[] scratch = new float[2 * step];
+        int i = 0;
+        for (; i + step <= n; i += step) {
+            closestTwoCentroidsGroup(p, n, w, c, k, i, scratch, nearest, gaps);
+        }
+        for (; i < n; i++) {
+            float best = Float.POSITIVE_INFINITY, second = Float.POSITIVE_INFINITY;
+            int index = 0;
+            for (int centroid = 0, at = 0; centroid < k; centroid++, at += w) {
+                float sum = 0;
+                for (int j = 0, row = i; j < w; j++, row += n) {
+                    float d = p[row] - c[at + j];
+                    sum = Math.fma(d, d, sum);
+                }
+                if (sum < best) {
+                    second = best;
+                    best = sum;
+                    index = centroid;
+                } else {
+                    second = Math.min(second, sum);
+                }
+            }
+            nearest[i] = index;
+            gaps[i] = second - best;
+        }
+    }
+
+    /**
+     * {@link #closestTwoCentroids} for points [i, i + 4 * lanes): four groups of lanes, each carrying its nearest and
+     * second-nearest squared distances and the nearest index (a float, as in {@link #closestCentroidsGroup}).
+     * scratch holds 8 * lanes floats. Loop-carried and stored vectors are cast to the exact class, as there.
+     */
+    private static void closestTwoCentroidsGroup(float[] p, int n, int w, float[] c, int k, int i, float[] scratch,
+                                                 int[] nearest, float[] gaps) {
+        int lanes = KMEANS_FLOATS.length();
+        FloatVector inf = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.broadcast(KMEANS_FLOATS, Float.POSITIVE_INFINITY));
+        FloatVector best0 = inf, best1 = inf, best2 = inf, best3 = inf, second0 = inf, second1 = inf, second2 = inf, second3 = inf;
+        FloatVector index0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), index1 = index0, index2 = index0, index3 = index0;
+        for (int centroid = 0, at = 0; centroid < k; centroid++, at += w) {
+            FloatVector sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.zero(KMEANS_FLOATS)), sum1 = sum0, sum2 = sum0, sum3 = sum0;
+            for (int j = 0, row = i; j < w; j++, row += n) {
+                float cj = c[at + j];
+                FloatVector d0 = FloatVector.fromArray(KMEANS_FLOATS, p, row).lanewise(VectorOperators.SUB, cj);
+                FloatVector d1 = FloatVector.fromArray(KMEANS_FLOATS, p, row + lanes).lanewise(VectorOperators.SUB, cj);
+                FloatVector d2 = FloatVector.fromArray(KMEANS_FLOATS, p, row + 2 * lanes).lanewise(VectorOperators.SUB, cj);
+                FloatVector d3 = FloatVector.fromArray(KMEANS_FLOATS, p, row + 3 * lanes).lanewise(VectorOperators.SUB, cj);
+                sum0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d0.lanewise(VectorOperators.FMA, d0, sum0));
+                sum1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d1.lanewise(VectorOperators.FMA, d1, sum1));
+                sum2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d2.lanewise(VectorOperators.FMA, d2, sum2));
+                sum3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(d3.lanewise(VectorOperators.FMA, d3, sum3));
+            }
+            VectorMask<Float> closer0 = sum0.compare(VectorOperators.LT, best0), closer1 = sum1.compare(VectorOperators.LT, best1),
+                    closer2 = sum2.compare(VectorOperators.LT, best2), closer3 = sum3.compare(VectorOperators.LT, best3);
+            // a new nearest demotes the old one to second; otherwise the distance may lower the second
+            second0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(second0.lanewise(VectorOperators.MIN, sum0).blend(best0, closer0));
+            second1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(second1.lanewise(VectorOperators.MIN, sum1).blend(best1, closer1));
+            second2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(second2.lanewise(VectorOperators.MIN, sum2).blend(best2, closer2));
+            second3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(second3.lanewise(VectorOperators.MIN, sum3).blend(best3, closer3));
+            best0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best0.blend(sum0, closer0));
+            best1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best1.blend(sum1, closer1));
+            best2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best2.blend(sum2, closer2));
+            best3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(best3.blend(sum3, closer3));
+            FloatVector id = (FloatVector) PREFERRED_FLOAT_CLASS.cast(FloatVector.broadcast(KMEANS_FLOATS, (float) centroid));
+            index0 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index0.blend(id, closer0));
+            index1 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index1.blend(id, closer1));
+            index2 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index2.blend(id, closer2));
+            index3 = (FloatVector) PREFERRED_FLOAT_CLASS.cast(index3.blend(id, closer3));
+        }
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index0)).intoArray(scratch, 0);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index1)).intoArray(scratch, lanes);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index2)).intoArray(scratch, 2 * lanes);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(index3)).intoArray(scratch, 3 * lanes);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(second0.lanewise(VectorOperators.SUB, best0))).intoArray(scratch, 4 * lanes);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(second1.lanewise(VectorOperators.SUB, best1))).intoArray(scratch, 5 * lanes);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(second2.lanewise(VectorOperators.SUB, best2))).intoArray(scratch, 6 * lanes);
+        ((FloatVector) PREFERRED_FLOAT_CLASS.cast(second3.lanewise(VectorOperators.SUB, best3))).intoArray(scratch, 7 * lanes);
+        for (int t = 0; t < 4 * lanes; t++) {
+            nearest[i + t] = (int) scratch[t];
+            gaps[i + t] = scratch[4 * lanes + t];
         }
     }
 

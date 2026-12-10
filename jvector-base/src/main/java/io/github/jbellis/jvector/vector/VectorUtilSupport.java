@@ -403,6 +403,17 @@ public interface VectorUtilSupport {
   }
 
   /**
+   * As {@link #tryClosestCentroids}, and also writes into {@code gaps[i]} the squared L2 distance from point i to its
+   * second-closest centroid less that to its closest ({@code +Infinity} with a single centroid), for e-means' removal
+   * cost. Equal distances keep the first centroid as the closest. Implementations validate the regions. Returns false
+   * without writing when unsupported.
+   */
+  default boolean tryClosestTwoCentroids(VectorFloat<?> block, int count, int dimension,
+                                         VectorFloat<?> centroids, int centroidCount, int[] nearest, float[] gaps) {
+    return false;
+  }
+
+  /**
    * As {@link #tryClosestCentroids}, by the anisotropic loss of unit-length points: for point x and centroid c,
    * {@code pcm * p * p + (|c|^2 - 2 c.x + |x|^2 - p * p)} with {@code p = c.x - |x|^2}. {@code pointNormsSquared[i]}
    * holds |x|^2 for point i and {@code centroidNormsSquared[c]} holds |c|^2. Returns false without writing when
