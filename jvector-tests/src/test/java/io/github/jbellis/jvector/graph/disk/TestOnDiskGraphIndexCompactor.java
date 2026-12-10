@@ -1392,39 +1392,6 @@ public class TestOnDiskGraphIndexCompactor extends RandomizedTest {
     }
 
     /**
-     * The hub map scored on ASH codes of the hubs ({@code withHubCodes}): cells and probes come from the asymmetric
-     * estimates instead of exact hub scores, and the merge still reaches the join's recall bar, for DOT_PRODUCT
-     * and COSINE (whose hubs ASH normalizes itself) and at two code widths.
-     */
-    @Test
-    public void testCellJoinMergeRecallAshHubs() throws Exception {
-        double exact = cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false);
-        double coded = cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false, c -> c.withHubCodes(2));
-        assertTrue("hub codes at 2 bits: recall " + coded + " against " + exact + " exact", coded >= exact - 0.05);
-        cellJoinMergeRecall(VectorSimilarityFunction.COSINE, true, c -> c.withHubCodes(4));
-    }
-
-    /**
-     * The cell walk swept and the node pass scored on ASH codes ({@code withWalkCodes}): the join's candidates are
-     * estimates of the node's vector against each row's code, the diversity test compares codes, and the merge still
-     * stays close to the exact merge's recall, at 2 bits (DOT_PRODUCT, full-precision sources) and 4 bits (COSINE and
-     * EUCLIDEAN, fused).
-     */
-    @Test
-    public void testCellJoinMergeRecallAshWalk() throws Exception {
-        // the same seeded sources merged exactly and on codes: the estimates may cost a little recall, not much
-        double exact = cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false);
-        double coded = cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false, c -> c.withWalkCodes(2));
-        assertTrue("walk codes at 2 bits: recall " + coded + " against " + exact + " exact", coded >= exact - 0.05);
-        cellJoinMergeRecall(VectorSimilarityFunction.COSINE, true, c -> c.withWalkCodes(4));
-        // EUCLIDEAN: the node pass scores codes, the sweep stays exact over the unrotated store
-        cellJoinMergeRecall(VectorSimilarityFunction.EUCLIDEAN, true, c -> c.withWalkCodes(4));
-        // the direct-read sweep over the rotated store (the path a store larger than memory takes), with fixed budgets
-        cellJoinMergeRecall(VectorSimilarityFunction.DOT_PRODUCT, false,
-                            c -> c.withWalkCodes(2).withWalkDirectReads(true).withCellWalkBudgets(64L << 20, 64L << 20));
-    }
-
-    /**
      * {@code withVersion}: the output is written at the requested on-disk format version, whatever
      * the sources' version, and reads back through the versioned loader with its vectors, its
      * hierarchy and a working search. Versions that cannot hold the output are rejected up front:

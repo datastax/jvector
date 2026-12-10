@@ -292,14 +292,13 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
     // The on-disk format version of the output.
     private int version = OnDiskGraphIndex.CURRENT_VERSION;
-    // Bits per dimension of the ASH codes the hub map scores with (see HubMap.encodeHubs); 0 = the hubs' exact
-    // vectors. Default from -Djvector.compaction.hubAshBits (validated as withHubCodes does), so a benchmark can
-    // switch it without new parameters.
-    private int hubCodeBits = checkHubBits(Integer.getInteger("jvector.compaction.hubAshBits", 0));
-    // Bits per dimension of the ASH codes the cell walk sweeps and the node pass scores (the second store of the
-    // pre-encode, in place of the wide PQ); 0 = the sweeps on the vectors themselves, the wide PQ for diversity.
-    // Default from -Djvector.compaction.walkAshBits (validated as withWalkCodes does).
-    private int walkCodeBits = checkWalkBits(Integer.getInteger("jvector.compaction.walkAshBits", 0));
+    // Bits per dimension of the ASH codes the merge works on: the cell walk sweeps them and the node pass scores them
+    // (the second store of the pre-encode, in place of the wide PQ), and the hub map encodes its hubs with the same
+    // model. Two bits measured equal in recall to the exact merge and well ahead of it in time; wider codes buy nothing.
+    static final int ASH_BITS = 2;
+    // Below this many dimensions a 2-bit code holds too few bits to rank candidates (a 2-d merge of 60 nodes lost the
+    // edge to a node's best match), so narrower merges run the exact join; embeddings are wider by an order of magnitude.
+    static final int ASH_MIN_DIMENSION = 16;
     private AsymmetricHashing ashWalk;          // the walk's ASH model, trained once per compaction (shared by shards)
     private boolean ashWalkMode;                // level 0 sweeps and scores on the ASH code store (diversityCache)
     private boolean storeRotated;               // the vector store's rows are the vectors rotated by the walk's model (DOT_PRODUCT, COSINE)
@@ -404,40 +403,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             throw new IllegalArgumentException(e.getMessage(), e);
         }
         this.version = version;
-        return this;
-    }
-
-    /**
-     * Scores the merged hub map (cell assignment and the cell walk's probes) against ASH codes of the hubs,
-     * {@code bitsPerDimension} bits per dimension (1 to 9), instead of their exact vectors; 0 keeps the exact vectors.
-     * With {@link #withWalkCodes} the hubs are encoded by the walk's model at the walk's width instead, whatever is
-     * set here: the walk's queries reach the hub codes rotated by that model.
-     */
-    @Experimental
-    public OnDiskGraphIndexCompactor withHubCodes(int bitsPerDimension) {
-        this.hubCodeBits = checkHubBits(bitsPerDimension);
-        return this;
-    }
-
-    private static int checkHubBits(int bitsPerDimension) {
-        if (bitsPerDimension < 0 || bitsPerDimension > 9) throw new IllegalArgumentException("bitsPerDimension must be 0 (exact) or 1..9");
-        return bitsPerDimension;
-    }
-
-    private static int checkWalkBits(int bitsPerDimension) {
-        if (bitsPerDimension != 0 && bitsPerDimension != 2 && bitsPerDimension != 4) throw new IllegalArgumentException("bitsPerDimension must be 0 (exact), 2 or 4");
-        return bitsPerDimension;
-    }
-
-    /**
-     * Sweeps the cell walk and scores the node pass on ASH codes of the nodes, {@code bitsPerDimension} bits per
-     * dimension (2 or 4): the walk's store holds codes a sixteenth or an eighth the size of the vectors, every
-     * candidate score is the node's exact vector against a code (an estimate on the similarity's own scale), and the
-     * diversity test compares codes. 0 keeps the sweeps on the vectors and the wide PQ for diversity.
-     */
-    @Experimental
-    public OnDiskGraphIndexCompactor withWalkCodes(int bitsPerDimension) {
-        this.walkCodeBits = checkWalkBits(bitsPerDimension);
         return this;
     }
 
@@ -744,9 +709,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         }
     }
 
-    /** The walk's ASH model at {@link #walkCodeBits}, trained on a sample of the live nodes. */
+    /** The merge's ASH model, {@value #ASH_BITS} bits per dimension, trained on a sample of the live nodes. */
     private AsymmetricHashing trainWalkAsh() {
-        return new PQRetrainer(sources, liveNodes, dimension).trainAsh(similarityFunction, walkCodeBits, executor);
+        return new PQRetrainer(sources, liveNodes, dimension).trainAsh(similarityFunction, ASH_BITS, executor);
     }
 
     /** The wide diversity code (see {@link #wideSubspaces}), trained on the live nodes. */
@@ -838,8 +803,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         recordAnnounceAhead = parent.recordAnnounceAhead;
         walkDirectSetting = parent.walkDirectSetting;
         reconnectSetting = parent.reconnectSetting;
-        hubCodeBits = parent.hubCodeBits;
-        walkCodeBits = parent.walkCodeBits;
     }
 
     @Experimental
@@ -1106,8 +1069,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             throw new RuntimeException(e);
         }
         try {
-        // the walk's ASH model first: the hub map, built with the ordinals, encodes its hubs with the same model
-        if (walkCodeBits > 0 && mergedSrc != null && mergedSrc.length > 1 && mergedSrc[1].length > 0) {
+        // the merge's ASH model first: the hub map, built with the ordinals, encodes its hubs with the same model
+        if (dimension >= ASH_MIN_DIMENSION && mergedSrc != null && mergedSrc.length > 1 && mergedSrc[1].length > 0) {
             ashWalk = shared != null ? shared.ash.get() : trainWalkAsh();
         }
         remappers = buildRegionOrdinalMappers(pq);
@@ -1123,7 +1086,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 storeRotated = similarityFunction != VectorSimilarityFunction.EUCLIDEAN && ashWalk.quantizedDim == dimension;
                 if (storeRotated) vectorStore.adoptCompressor(ASHCodeRows.rotatedVectors(ashWalk));
                 log.info("Cell walk and diversity on {}-bit ASH codes ({} B per node){}; the node pass scores each candidate's code against the node's vector",
-                         walkCodeBits, ashNodeBytes,
+                         ASH_BITS, ashNodeBytes,
                          storeRotated ? ": the vector store holds the vectors rotated, the sweeps score each node's code against the rows" : "");
             } else {
                 pqWide = shared != null ? shared.wide.get() : trainWide();
@@ -1787,11 +1750,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         }
         log.info("Merged cells: hub map from the merged upper layers (levels 1..{}, {} level-1 nodes, {} MB of level-1 vectors mapped) in {} ms",
                  topLevel, h.nodes[1].length, ((long) h.nodes[1].length * 4 * dimension) >> 20, (System.nanoTime() - t0) / 1_000_000);
-        if ((hubCodeBits > 0 || ashWalk != null) && h.nodes[1].length > 0) {
-            if (ashWalk != null && hubCodeBits > 0 && hubCodeBits != walkCodeBits) {
-                log.warn("Hub codes at {} bits were asked for, but with walk codes the hubs are encoded by the walk's model at {} bits", hubCodeBits, walkCodeBits);
-            }
-            h.encodeHubs(ashWalk, hubCodeBits, executor);   // the walk's model when there is one, else a hub model at hubCodeBits
+        if (ashWalk != null && h.nodes[1].length > 0) {
+            h.encodeHubs(ashWalk, executor);   // the merge's model: the walk's rotated queries meet hub codes in the same rotation
         }
         return h;
     }

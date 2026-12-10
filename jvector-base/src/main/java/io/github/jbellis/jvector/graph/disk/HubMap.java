@@ -87,7 +87,6 @@ final class HubMap implements AutoCloseable {
     // The hubs as ASH codes, per level (see encodeHubs): the beams and descents then score a node's exact vector
     // against hub codes with the asymmetric kernel, in place of a float dot product per hub; null = exact vectors.
     AsymmetricHashing ash;
-    private boolean ownsModel;        // the model is this map's (counted here), not the merge's
     ASHVectors[] codes;               // per level: the hubs' codes, scored by the model's per-code kernel
     // level-1 vectors: read-only file mapping, row = position, in chunks
     private MappedByteBuffer[] level1Chunks;
@@ -230,24 +229,15 @@ final class HubMap implements AutoCloseable {
     }
 
     /**
-     * Encodes every hub as an ASH code of {@code bitsPerDimension} bits per dimension: one model, trained on a sample
-     * of the level-1 hubs, encodes every level. The scorers then estimate a node's similarity to a hub from the
-     * node's exact vector and the hub's code (the asymmetric kernel, on the similarity's own scale), which decides
-     * cells and probes as the exact scores did; the exact vectors stay for the walk's other uses.
+     * Encodes every hub of every level as an ASH code of the merge's {@code model} (trained on its level-0 sample; the
+     * hubs are level-0 nodes too, and the walk's rotated queries must meet hub codes in the same rotation). The
+     * scorers then estimate a node's similarity to a hub from the node's exact vector and the hub's code (the
+     * asymmetric kernel, on the similarity's own scale), which decides cells and probes as the exact scores did; the
+     * exact hub vectors are released.
      */
-    void encodeHubs(AsymmetricHashing model, int bitsPerDimension, ForkJoinPool pool) throws IOException {
+    void encodeHubs(AsymmetricHashing model, ForkJoinPool pool) throws IOException {
         long t0 = System.nanoTime();
-        if (model != null) {
-            // the merge's model, trained on its level-0 sample (the hubs are level-0 nodes too); bitsPerDimension is
-            // the model's: the walk's rotated queries must meet hub codes in the same rotation
-            ash = model;
-            ownsModel = false;
-        } else {
-            ownsModel = true;
-            int encodedBits = AsymmetricHashing.HEADER_BITS + bitsPerDimension * dimension;
-            ash = AsymmetricHashing.initialize(new HubVectors(1), similarityFunction, AsymmetricHashing.ITQ, encodedBits, 1,
-                                               bitsPerDimension, pool);
-        }
+        ash = Objects.requireNonNull(model, "model");
         codes = new ASHVectors[topLevel + 1];
         long hubs = 0, codeBytes = 0;
         for (int level = 1; level <= topLevel; level++) {
@@ -256,9 +246,8 @@ final class HubMap implements AutoCloseable {
             hubs += nodes[level].length;
             codeBytes += codes[level].ramBytesUsed();
         }
-        log.info("Hub map: {} hubs encoded as {}-bit ASH codes ({} MB) in {} ms{}; the exact hub vectors are released", hubs,
-                 ash.bitsPerDimension, codeBytes >> 20, (System.nanoTime() - t0) / 1_000_000,
-                 model != null ? " with the merge's model" : "");
+        log.info("Hub map: {} hubs encoded as {}-bit ASH codes ({} MB) in {} ms with the merge's model; the exact hub vectors are released", hubs,
+                 ash.bitsPerDimension, codeBytes >> 20, (System.nanoTime() - t0) / 1_000_000);
         // the scorers read the codes from here on: the mapped level-1 vectors, the heap levels and the norms go
         releaseLevel1Mapping();
         Arrays.fill(vectors, null);
@@ -508,7 +497,6 @@ final class HubMap implements AutoCloseable {
                 if (n != null) size += RamUsageEstimator.sizeOf(n);
             }
         }
-        if (ash != null && ownsModel) size += ash.ramBytesUsed();
         if (codes != null) {
             for (var c : codes) {
                 if (c != null) size += c.ramBytesUsed();

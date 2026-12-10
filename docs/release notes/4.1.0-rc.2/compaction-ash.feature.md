@@ -2,17 +2,16 @@
 
 **Description**
 
-`OnDiskGraphIndexCompactor` can run parts of a merge on ASH codes (`AsymmetricHashing`: a rotation and 2 or 4 bits per
-dimension), where it scored exact vectors before:
+`OnDiskGraphIndexCompactor` runs the full-precision merge's cell join on ASH codes (`AsymmetricHashing`: a rotation
+and 2 bits per dimension, one model trained on the merge's sample), where it scored exact vectors before:
 
-- `withHubCodes(bits)`: the merged hub map, which assigns every node to a cell and picks the cells a node probes, holds
-  the hubs as ASH codes and scores a node's exact vector against them with the asymmetric kernel.
-- `withWalkCodes(bits)`: the cell walk sweeps with each probing node as a code against the rows, so what a range of
-  nodes keeps resident is a code row per node rather than its vector, and the stores are streamed that many times
-  less; the node pass scores every candidate's code against the node's exact vector and prunes for diversity code
-  against code. The full-precision scratch store then holds the vectors rotated by the walk's model, so neither the
-  sweep nor the probes rotate anything; the output's vectors come from the sources and are unchanged. With walk codes
-  the hubs are encoded by the same model at the same width.
+- The merged hub map, which assigns every node to a cell and picks the cells a node probes, holds the hubs as ASH
+  codes and scores a node's exact vector against them with the asymmetric kernel.
+- The cell walk sweeps with each probing node as a code against the rows, so what a range of nodes keeps resident is
+  a code row per node rather than its vector, and the stores are streamed that many times less; the node pass scores
+  every candidate's code against the node's exact vector and prunes for diversity code against code. The scratch
+  store holds the vectors rotated by the model, so neither the sweep nor the probes rotate anything; the output's
+  vectors come from the sources and are unchanged.
 
 On a sample of a 384-dimension graph, ranking every row for a thousand probing nodes, the probing node as the coded
 side recovers more of the exact top-k than the rows as the coded side at every k: at 2 bits 0.82 against 0.80 of the
@@ -21,9 +20,10 @@ top 10 and 0.84 against 0.82 of the top 64; at 4 bits 0.94 against 0.93 and 0.95
 
 **How to Enable**
 
-Off by default. `withHubCodes(2|4)` and `withWalkCodes(2|4)` on the compactor, or `-Djvector.compaction.hubAshBits`
-and `-Djvector.compaction.walkAshBits`. Both are experimental. EUCLIDEAN merges keep the exact sweep; their node pass
-scores codes.
+Always on, with no setting: two bits measured equal in recall to the exact join and a quarter faster on the merges
+below, so the exact join has no switch. EUCLIDEAN merges keep the exact sweep (the coded kernel estimates dot
+products, not distances); their node pass scores codes. Merges of fused or sidecar-compressed sources are unchanged:
+their candidates come from the searches, not the cell join.
 
 The native backend (`-Djvector.vectorization_provider=native`, the default where the native library loads) runs every
 kernel of the coded merge in C++: the per-code and symmetric kernels it already had, and now the sweep's block table
