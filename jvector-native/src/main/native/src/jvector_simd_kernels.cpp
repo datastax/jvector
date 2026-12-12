@@ -22,6 +22,7 @@
 #include "jvector_simd.h"
 #include "hwy/highway.h"
 #include "assert_hwy_targets.h"
+#include "kernel_restrict.h"        // MSVC ABI: keep kernel names matching their declarations
 
 // =============================================================================
 // Highway macro usage in this file
@@ -748,10 +749,10 @@ HWY_FLATTEN int closest_centroid_f32(const float *point, size_t pointOffset,
 //
 // Clang does not support the GCC "rename-registers" optimisation attribute and
 // warns on unknown attributes, so we suppress it on Clang builds.
-#ifdef __clang__
-#  define JV_RENAME_REGS
-#else
+#if defined(__GNUC__) && !defined(__clang__)
 #  define JV_RENAME_REGS __attribute__((optimize("rename-registers")))
+#else
+#  define JV_RENAME_REGS
 #endif
 
 JV_RENAME_REGS

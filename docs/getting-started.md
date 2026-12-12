@@ -25,8 +25,8 @@ kernels:
 --enable-native-access=ALL-UNNAMED
 ```
 
-On Java 22 and later JVector prefers its native library (bundled for Linux x86-64 and AArch64),
-on Java 21 it uses the Panama Vector API, and older runtimes use plain Java.
+On Java 22 and later JVector prefers its native library (bundled for Linux x86-64 and AArch64, and
+Windows x86-64), on Java 21 it uses the Panama Vector API, and older runtimes use plain Java.
 [Building and installing](building-and-installing.md) explains each backend and how to check
 which one is in use.
 

@@ -76,6 +76,10 @@ and one index can hold far more vectors than would fit uncompressed:
   AArch64), [Meson](https://mesonbuild.com/) and [Ninja](https://ninja-build.org/); the
   `-Dnative.onednn=true` option below also needs CMake 3.13 or newer. On Ubuntu,
   `bash build_native_lib.sh --auto-install-deps` (in `jvector-native/src/main/native/src`) installs them.
+- **Windows x86-64** for the native library needs LLVM/clang 22 or newer, Visual Studio Build Tools, Git for
+  Windows, Meson and Ninja; run Maven from an x64 Native Tools Command Prompt (see the
+  [native library README](./jvector-native/src/main/native/README.md)). The oneDNN add-on is
+  Linux-only, so on Windows HelloASHWorldFp16 cannot run and HelloASHWorldInt8 needs AVX-512 VNNI.
 - **macOS and other platforms** build without the native library and use the Panama Vector API on
   Java 21 and newer. Everything below runs there except HelloASHWorldInt8 and HelloASHWorldFp16.
 
@@ -275,7 +279,8 @@ datasets use fused ASH by default.
 
 On Java 22 and later, JVector prefers its native provider, built on
 [Google Highway](https://github.com/google/highway), when the native library is available. Native
-libraries are bundled for Linux x86-64 (SSE4.2 or newer) and Linux AArch64. Java 21 uses the
+libraries are bundled for Linux x86-64 (SSE4.2 or newer), Linux AArch64 and Windows x86-64 (SSE4.2
+or newer), and the loader picks the one for the running platform. Java 21 uses the
 Panama Vector API, and older runtimes use a scalar Java implementation.
 
 Highway lets each kernel be written once and compiled for every instruction-set tier; at startup
@@ -338,7 +343,8 @@ that produces a multirelease JAR usable from Java 11:
 | [jvector-tests](./jvector-tests) | Tests, runnable on Java 11 and newer |
 
 Build with JDK 22 or newer. The native library is built with [Meson](https://mesonbuild.com/) and
-[Ninja](https://ninja-build.org/) and needs GCC 12 or newer on x86-64 (11 or newer on AArch64); Meson fetches the pinned Google Highway
+[Ninja](https://ninja-build.org/) and needs GCC 12 or newer on x86-64 (11 or newer on AArch64), or
+clang with the Visual Studio Build Tools on Windows x86-64; Meson fetches the pinned Google Highway
 source on first build. The optional oneDNN add-on for ASH query projection is a separate Meson
 project; it also needs CMake 3.13 or newer and takes a few minutes to build, so Maven builds it only
 with `-Dnative.onednn=true` (the `release` profile and CI turn it on). The [native library README](./jvector-native/src/main/native/README.md) covers build
@@ -361,3 +367,8 @@ mvn -Dsurefire.failIfNoSpecifiedTests=false -Dtest=TestNeighborArray test   # on
 `failIfNoSpecifiedTests=false` is needed because Surefire otherwise requires a match in every module.
 
 To release, configure `~/.m2/settings.xml` for OSSRH and run `mvn -Prelease clean deploy`.
+Release from a Linux x86-64 machine: the `release` profile also cross-compiles the AArch64 library
+and the Windows x86-64 DLL, which need `g++-aarch64-linux-gnu` and the pinned llvm-mingw toolchain
+(`bash jvector-native/src/main/native/src/install_llvm_mingw.sh`); see the
+[native library README](./jvector-native/src/main/native/README.md#build-the-windows-dll-from-a-linux-x86_64-host).
+Then check that the jar carries all three libraries with `bash jvector-native/verify_native_lib.sh`.

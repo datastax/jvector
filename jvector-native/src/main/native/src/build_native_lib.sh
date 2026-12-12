@@ -112,6 +112,15 @@ case "${ONEDNN}" in
   *) echo "ERROR: oneDNN flag must be true or false."; exit 1 ;;
 esac
 
+# Cross-compile the Windows x86_64 DLL as well (default: false). Linux x86_64 hosts only;
+# uses the llvm-mingw toolchain (see install_llvm_mingw.sh). The release profile passes true.
+WINDOWS="${4:-false}"
+case "${WINDOWS}" in
+  true|false) ;;
+  *) echo "ERROR: windows flag must be true or false."; exit 1 ;;
+esac
+info "WINDOWS=%s\n" "${WINDOWS}"
+
 mkdir -p "${RESOURCES_DIR}"
 # target/meson-build/ is under target/, which IS cleaned by mvn clean.
 # src/main/resources/ is intentionally NOT written to any more.
@@ -119,19 +128,78 @@ mkdir -p "${RESOURCES_DIR}"
 # Meson fetches Google Highway at the revision pinned in
 # ${NATIVE_DIR}/subprojects/highway.wrap on first setup.
 
+# ---------------------------------------------------------------------------
+# Detect the host operating system and CPU architecture.
+#   HOST_OS   : linux | windows           (windows = Git Bash / MSYS2 / Cygwin)
+#   HOST_ARCH : x86_64 | aarch64
+# Supported platforms: linux x86_64, linux aarch64, windows x86_64.
+# ---------------------------------------------------------------------------
+case "$(uname -s)" in
+  Linux*)               HOST_OS="linux" ;;
+  MINGW*|MSYS*|CYGWIN*) HOST_OS="windows" ;;
+  *) echo "ERROR: Unsupported operating system '$(uname -s)'. Supported: Linux, Windows." ; exit 1 ;;
+esac
+case "$(uname -m)" in
+  x86_64|amd64)  HOST_ARCH="x86_64" ;;
+  aarch64|arm64) HOST_ARCH="aarch64" ;;
+  *) echo "ERROR: Unsupported host architecture '$(uname -m)'. Supported: x86_64, aarch64." ; exit 1 ;;
+esac
+info "HOST_OS=%s\nHOST_ARCH=%s\n" "${HOST_OS}" "${HOST_ARCH}"
+
+case "${HOST_OS}-${HOST_ARCH}" in
+  linux-x86_64|linux-aarch64|windows-x86_64) ;;
+  *) echo "ERROR: ${HOST_OS} on ${HOST_ARCH} is not supported. Supported: linux x86_64/aarch64, windows x86_64." ; exit 1 ;;
+esac
+
+# The oneDNN add-on (libjvector_ash_fp16) is built and bundled for Linux only.
+if [ "${HOST_OS}" != "linux" ] && [ "${ONEDNN}" == "true" ]; then
+  echo "WARNING: the oneDNN add-on is only built on Linux; skipping it on ${HOST_OS}."
+  ONEDNN=false
+fi
+
+# On a Windows host the native build already produces the DLL; elsewhere the Windows
+# cross-compile needs an x86_64 Linux host (llvm-mingw ships x86_64 Linux binaries).
+if [ "${WINDOWS}" == "true" ]; then
+  if [ "${HOST_OS}" == "windows" ]; then
+    WINDOWS=false
+  elif [ "${HOST_OS}-${HOST_ARCH}" != "linux-x86_64" ]; then
+    echo "ERROR: the Windows DLL can only be cross-compiled on a Linux x86_64 host." ; exit 1
+  fi
+fi
+
+# Name under which the library is bundled in the jar. This must match
+# LibraryLoader.resourceNameFor() in the Java sources, and the includes in the pom.
+# Usage: bundled_name <os> <arch>
+bundled_name() {
+  case "$1" in
+    linux)   echo "libjvector-$2.so" ;;
+    windows) echo "jvector-windows-$2.dll" ;;
+  esac
+}
+
 # Desired minimum GCC version: the x86_64 build targets Sapphire Rapids, and Highway's
 # HWY_AVX3_SPR target needs GCC 12 or newer (third_party/highway/hwy/detect_targets.h)
 MIN_GCC_VERSION=11
-if [ "$(uname -m)" == "x86_64" ]; then
+if [ "${HOST_ARCH}" == "x86_64" ]; then
   MIN_GCC_VERSION=12
 fi
 
+# Where to get missing tools on platforms other than Ubuntu.
+case "${HOST_OS}" in
+  windows) OTHER_OS_HINT="pip install meson ninja (and install LLVM/clang, e.g. 'choco install llvm')" ;;
+  *)       OTHER_OS_HINT="" ;;
+esac
+
 # Ensures $1 (a command) is available. If not and AUTO_INSTALL_DEPS=true, runs
 # the Ubuntu apt/pip install given in $2; otherwise prints $2 as a hint and exits.
+# On Windows nothing is installed automatically; the hint above is printed.
 # Usage: require_cmd <cmd> <ubuntu-install-cmd>
 require_cmd() {
   local cmd="$1" ubuntu_install="$2"
   if command -v "${cmd}" &> /dev/null; then return; fi
+  if [ "${HOST_OS}" != "linux" ]; then
+    printf "'%s' is not installed. To install it, run: %s\n" "${cmd}" "${OTHER_OS_HINT}" ; exit 2
+  fi
   if [ "${AUTO_INSTALL_DEPS}" == "true" ]; then
     LSB_RELEASE=$(lsb_release --id --short)
     printf "LSB_RELEASE=%s\n" "${LSB_RELEASE}"
@@ -145,6 +213,27 @@ require_cmd() {
   fi
 }
 
+# Puts the llvm-mingw cross compiler on PATH: one already on PATH wins, then the pinned
+# copy install_llvm_mingw.sh keeps in its default location. With --auto-install-deps a
+# missing toolchain is downloaded there; otherwise the script stops with instructions.
+LLVM_MINGW_CXX="x86_64-w64-mingw32-clang++"
+require_llvm_mingw() {
+  if command -v "${LLVM_MINGW_CXX}" &> /dev/null; then return; fi
+  local installer="${NATIVE_DIR}/src/install_llvm_mingw.sh"
+  local bin_dir
+  bin_dir="$(bash "${installer}" --print-bin-dir)"
+  if [[ ! -x "${bin_dir}/${LLVM_MINGW_CXX}" && "${AUTO_INSTALL_DEPS}" == "true" ]]; then
+    bash "${installer}"
+  fi
+  if [[ ! -x "${bin_dir}/${LLVM_MINGW_CXX}" ]]; then
+    echo "ERROR: the llvm-mingw cross compiler (${LLVM_MINGW_CXX}) is needed to build the Windows DLL."
+    echo "       Install the pinned version with:  bash ${installer}"
+    echo "       or put an llvm-mingw bin directory on PATH."
+    exit 2
+  fi
+  export PATH="${bin_dir}:${PATH}"
+}
+
 require_cmd meson  "sudo apt-get install -y meson"
 require_cmd ninja  "sudo apt-get install -y ninja-build"
 if [[ "${ONEDNN}" == "true" ]]; then
@@ -152,78 +241,110 @@ if [[ "${ONEDNN}" == "true" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Detect the host CPU architecture.
-# ---------------------------------------------------------------------------
-HOST_ARCH="$(uname -m)"   # e.g. x86_64 or aarch64
-info "HOST_ARCH=%s\n" "${HOST_ARCH}"
-
-# ---------------------------------------------------------------------------
-# build_native <arch>
-#   Compiles the library for <arch> using either a native build (when arch ==
-#   HOST_ARCH) or a cross-compile via the bundled cross file.
-#   Output: RESOURCES_DIR/libjvector-<arch>.so
+# build_native <os> <arch>
+#   Compiles the library for <os>/<arch>: a native build when that is the host,
+#   otherwise a cross-compile (Linux hosts only) via the bundled cross file:
+#     linux   x86_64 <-> aarch64  GNU cross toolchains
+#     windows x86_64              llvm-mingw (clang, MinGW ABI), from Linux x86_64
+#   Output: RESOURCES_DIR/<bundled_name os arch>
+#           (libjvector-<arch>.so or jvector-windows-<arch>.dll)
 # ---------------------------------------------------------------------------
 build_native() {
-  local ARCH="$1"
+  local OS="$1" ARCH="$2"
   local BUILD_DIR="${MODULE_ROOT}/target/meson-build-${ARCH}"
-  local OUT_SO="${RESOURCES_DIR}/libjvector-${ARCH}.so"
+  if [ "${OS}" != "linux" ]; then BUILD_DIR="${MODULE_ROOT}/target/meson-build-${OS}-${ARCH}"; fi
+  local OUT_LIB="${RESOURCES_DIR}/$(bundled_name "${OS}" "${ARCH}")"
 
-  rm -rf "${OUT_SO}"
+  rm -rf "${OUT_LIB}"
 
   # Configured builds are reused, so repeated Maven phases keep incremental native outputs.
   local cross_options=()
 
-  if [ "${ARCH}" == "${HOST_ARCH}" ]; then
+  if [ "${OS}-${ARCH}" == "${HOST_OS}-${HOST_ARCH}" ]; then
     # ---- Native build ------------------------------------------------------
-    # meson compiles with $CXX when it is set, so check that compiler
-    CXX_CMD="${CXX:-g++}"
-    require_cmd "${CXX_CMD}" "sudo apt-get install -y g++"
+    case "${HOST_OS}" in
+      linux)
+        # meson compiles with $CXX when it is set, so check that compiler
+        CXX_CMD="${CXX:-g++}"
+        require_cmd "${CXX_CMD}" "sudo apt-get install -y g++"
 
-    CURRENT_GPP_VERSION=$(${CXX_CMD} -dumpfullversion -dumpversion)
-    if [ "$(printf '%s\n' "$MIN_GCC_VERSION" "$CURRENT_GPP_VERSION" | sort -V | head -n1)" != "$MIN_GCC_VERSION" ]; then
-      echo "ERROR: ${CXX_CMD} version $CURRENT_GPP_VERSION is too old. Please upgrade to g++ $MIN_GCC_VERSION or newer, or set CXX to one."
-      exit 1
-    fi
+        CURRENT_GPP_VERSION=$(${CXX_CMD} -dumpfullversion -dumpversion)
+        if [ "$(printf '%s\n' "$MIN_GCC_VERSION" "$CURRENT_GPP_VERSION" | sort -V | head -n1)" != "$MIN_GCC_VERSION" ]; then
+          echo "ERROR: ${CXX_CMD} version $CURRENT_GPP_VERSION is too old. Please upgrade to g++ $MIN_GCC_VERSION or newer, or set CXX to one."
+          exit 1
+        fi
+        ;;
+      windows)
+        # Use clang (not MSVC): the ISA variants rely on GCC-style -march flags and
+        # Highway's AVX-512 targets, which MSVC's cl.exe does not support. clang targets
+        # the MSVC ABI and links with the MSVC linker or lld, so a Visual Studio build
+        # environment (vcvars / "x64 Native Tools" prompt) must be active.
+        export CXX="${CXX:-clang++}"
+        export CC="${CC:-clang}"
+        export CXX_LD="${CXX_LD:-lld}"
+        require_cmd "${CXX}" ""
+        if [ -z "${LIB:-}" ]; then
+          echo "WARNING: the LIB environment variable is unset; the Visual Studio build environment"
+          echo "         does not appear to be active, so linking will likely fail. Run from an"
+          echo "         'x64 Native Tools Command Prompt' or use ilammy/msvc-dev-cmd in CI."
+        fi
+        ;;
+    esac
 
   else
     # ---- Cross-compile build -----------------------------------------------
-    # Only x86_64 <-> aarch64 is supported.
-    if [ "${ARCH}" == "aarch64" ]; then
-      CROSS_TOOLCHAIN="aarch64-linux-gnu-g++"
-      CROSS_INSTALL="sudo apt-get install -y g++-aarch64-linux-gnu"
-      CROSS_FILE="${NATIVE_DIR}/aarch64-cross.ini"
-    elif [ "${ARCH}" == "x86_64" ]; then
-      CROSS_TOOLCHAIN="x86_64-linux-gnu-g++"
-      CROSS_INSTALL="sudo apt-get install -y g++-x86-64-linux-gnu"
-      CROSS_FILE="${NATIVE_DIR}/x86_64-cross.ini"
-    else
-      echo "ERROR: No cross-compile support for arch '${ARCH}'." ; exit 1
+    if [ "${HOST_OS}" != "linux" ]; then
+      echo "ERROR: cross-compilation is only supported on Linux." ; exit 1
     fi
-
-    require_cmd "${CROSS_TOOLCHAIN}" "${CROSS_INSTALL}"
+    if [ "${OS}-${ARCH}" == "linux-aarch64" ]; then
+      require_cmd aarch64-linux-gnu-g++ "sudo apt-get install -y g++-aarch64-linux-gnu"
+      CROSS_FILE="${NATIVE_DIR}/aarch64-cross.ini"
+    elif [ "${OS}-${ARCH}" == "linux-x86_64" ]; then
+      require_cmd x86_64-linux-gnu-g++ "sudo apt-get install -y g++-x86-64-linux-gnu"
+      CROSS_FILE="${NATIVE_DIR}/x86_64-cross.ini"
+    elif [ "${OS}-${ARCH}" == "windows-x86_64" ]; then
+      # Not MinGW-w64 GCC: it cannot realign the stack past 16 bytes on Windows (GCC bug
+      # 54412), so spilled AVX2/AVX-512 registers can fault. clang realigns correctly.
+      require_llvm_mingw
+      CROSS_FILE="${NATIVE_DIR}/x86_64-windows-cross.ini"
+    else
+      echo "ERROR: No cross-compile support for ${OS} ${ARCH}." ; exit 1
+    fi
     cross_options=(--cross-file "${CROSS_FILE}")
   fi
 
-  announce_start "${BUILD_DIR}" "the native library for ${ARCH}" "a few minutes"
+  announce_start "${BUILD_DIR}" "the native library for ${OS} ${ARCH}" "a few minutes"
   local started=${SECONDS}
-  setup_if_needed "${BUILD_DIR}" "${NATIVE_DIR}" "${cross_options[@]}" --buildtype="${BUILDTYPE}"
+  # Only the library is needed here: no gtest program or benchmarks (see meson_options.txt).
+  setup_if_needed "${BUILD_DIR}" "${NATIVE_DIR}" "${cross_options[@]}" --buildtype="${BUILDTYPE}" \
+      -Dtests=false -Dbenchmarks=false
   run_step "${BUILD_DIR}.compile.log" meson compile -C "${BUILD_DIR}"
 
-  # The versioned .so (e.g. libjvector.so.0.1.0) is the real file; symlinks point to it.
-  SOFILE=$(find "${BUILD_DIR}" -maxdepth 1 -name 'libjvector.so.*' -type f | head -1)
+  # Locate the real (non-symlink) shared library produced by meson:
+  #   Linux:   the versioned file, e.g. libjvector.so.0.1.0 (symlinks point to it)
+  #   Windows: Meson appends the major version, as jvector-0.dll (clang, MSVC ABI)
+  #            or libjvector-0.dll (llvm-mingw)
+  case "${OS}" in
+    linux)   LIB_PATTERN='libjvector.so.*' ;;
+    windows) LIB_PATTERN='*jvector*.dll' ;;
+  esac
+  SOFILE=$(find "${BUILD_DIR}" -maxdepth 1 -name "${LIB_PATTERN}" -type f | head -1)
   if [ -z "${SOFILE}" ]; then
-    echo "ERROR: libjvector.so not found in ${BUILD_DIR} after ${ARCH} build."
+    echo "ERROR: no file matching '${LIB_PATTERN}' found in ${BUILD_DIR} after the ${OS} ${ARCH} build."
     exit 1
   fi
-  cp "${SOFILE}" "${OUT_SO}"
-  report_built "${BUILD_DIR}.compile.log" "$(basename "${OUT_SO}")" "${started}"
+  cp "${SOFILE}" "${OUT_LIB}"
+  report_built "${BUILD_DIR}.compile.log" "$(basename "${OUT_LIB}")" "${started}"
 
+  # The oneDNN add-on is Linux-only.
+  if [ "${OS}" != "linux" ]; then return; fi
   local FP16_OUT="${RESOURCES_DIR}/libjvector_ash_fp16-${ARCH}.so"
   if [ "${ONEDNN}" == "true" ]; then
     local ONEDNN_BUILD_DIR="${MODULE_ROOT}/target/meson-build-onednn-${ARCH}"
     announce_start "${ONEDNN_BUILD_DIR}" "the oneDNN add-on for ${ARCH}" "several minutes"
     started=${SECONDS}
-    setup_if_needed "${ONEDNN_BUILD_DIR}" "${ONEDNN_DIR}" "${cross_options[@]}" --buildtype="${BUILDTYPE}"
+    setup_if_needed "${ONEDNN_BUILD_DIR}" "${ONEDNN_DIR}" "${cross_options[@]}" --buildtype="${BUILDTYPE}" \
+        -Dtests=false
     run_step "${ONEDNN_BUILD_DIR}.compile.log" meson compile -C "${ONEDNN_BUILD_DIR}"
     cp "${ONEDNN_BUILD_DIR}/libjvector_ash_fp16.so" "${FP16_OUT}"
     report_built "${ONEDNN_BUILD_DIR}.compile.log" "$(basename "${FP16_OUT}")" "${started}"
@@ -257,10 +378,26 @@ if [ "${ONEDNN}" == "false" ]; then
   done
 fi
 
+if [ "${HOST_OS}" == "linux" ] && [ "${WINDOWS}" == "false" ]; then
+  # Likewise, a Linux build without the Windows cross-compile must not package a stale DLL.
+  for resource_dir in "${RESOURCES_DIR}" "${MODULE_ROOT}/target/classes"; do
+    rm -f "${resource_dir}"/jvector-windows-*.dll
+  done
+fi
+
 # Always build the native arch.
-build_native "${HOST_ARCH}"
+build_native "${HOST_OS}" "${HOST_ARCH}"
 
 # Optionally cross-compile the other arch.
 if [ "${CROSSARCH}" == "true" ]; then
-  build_native "${OTHER_ARCH}"
+  if [ "${HOST_OS}" == "linux" ]; then
+    build_native linux "${OTHER_ARCH}"
+  else
+    echo "WARNING: crossarch is only supported on Linux; ignoring it on ${HOST_OS}."
+  fi
+fi
+
+# Optionally cross-compile the Windows DLL.
+if [ "${WINDOWS}" == "true" ]; then
+  build_native windows x86_64
 fi
