@@ -140,4 +140,20 @@ public interface RandomAccessReader extends AutoCloseable {
      * @throws IOException if an I/O error occurs
      */
     long length() throws IOException;
+
+    /**
+     * The native address of the {@code length} bytes at {@code offset} of this reader's source, so they can be read
+     * where they are, without copying them out; or 0 when this reader does not expose its storage that way (the
+     * default) or the range is not inside it. Does not move the position.
+     * <p>
+     * The address stays valid, with the same contents, until the {@link ReaderSupplier} that made this reader is
+     * closed. Reading through it after that is undefined: it can crash the JVM instead of throwing.
+     *
+     * @param offset the first byte, as for {@link #seek}
+     * @param length how many bytes, from {@code offset}
+     * @return the address of the byte at {@code offset}, or 0
+     */
+    default long address(long offset, long length) {
+        return 0;
+    }
 }
