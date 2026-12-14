@@ -20,6 +20,7 @@ import io.github.jbellis.jvector.annotations.VisibleForTesting;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
 import io.github.jbellis.jvector.disk.ReaderSupplier;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
+import io.github.jbellis.jvector.graph.InPlaceVectorValues;
 import io.github.jbellis.jvector.graph.NodesIterator;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
@@ -44,6 +45,7 @@ import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -51,6 +53,7 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteOrder;
 import java.nio.file.Path;
 import java.util.EnumMap;
 import java.util.Collections;
@@ -659,8 +662,18 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
         return java.util.Optional.of(new io.github.jbellis.jvector.quantization.ASHQueryPreparer(((FusedASH) feature).getASH()));
     }
 
-    public class View implements FeatureSource, ScoringView, RandomAccessVectorValues {
+    /**
+     * A thread's view of the graph. Its full-resolution vectors (inline or separated) are an {@link InPlaceVectorValues}:
+     * when the reader exposes its storage ({@link RandomAccessReader#address}, as the memory-mapped
+     * {@code MemorySegmentReader} does) and the vector provider scores in place, they are scored where they sit in the
+     * file, in its big-endian byte order, instead of being copied into a vector first. Otherwise they are read as before.
+     */
+    public class View implements FeatureSource, ScoringView, InPlaceVectorValues {
         protected final RandomAccessReader reader;
+        // The feature holding the full-resolution vectors, or null when the graph has none
+        private final FeatureId fullVectors;
+        // Whether the full-resolution vectors are scored in place: they exist, the provider can and the reader exposes them
+        private final boolean inPlace;
         private final int[] neighbors;
         private int nodeDegree;
         // The node whose layer-0 neighbors are in neighbors[0, nodeDegree), or -1
@@ -694,6 +707,27 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
         public View(RandomAccessReader reader) {
             this.reader = reader;
             this.neighbors = new int[layerInfo.stream().mapToInt(li -> li.degree).max().orElse(0)];
+            this.fullVectors = features.containsKey(FeatureId.INLINE_VECTORS) ? FeatureId.INLINE_VECTORS
+                    : features.containsKey(FeatureId.SEPARATED_VECTORS) ? FeatureId.SEPARATED_VECTORS : null;
+            this.inPlace = fullVectors != null && VectorUtil.supportsInPlaceScoring() && reader.address(0, 0) > 0;
+        }
+
+        /** jvector writes floats big-endian. */
+        @Override
+        public ByteOrder storedByteOrder() {
+            return ByteOrder.BIG_ENDIAN;
+        }
+
+        /**
+         * Where {@code node}'s full-resolution vector sits in the mapped file, or 0 when it is not scored in place (see
+         * {@link View}). Safe from any thread: it reads only the reader's fixed mapping, never its position.
+         */
+        @Override
+        public long storedAddress(int node) {
+            if (!inPlace) {
+                return 0;
+            }
+            return reader.address(offsetFor(node, fullVectors), (long) dimension * Float.BYTES);
         }
 
         @Override
@@ -711,9 +745,16 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
         private VectorFloat<?>[] bulkTargets;
         private final float[] bulkScores = new float[4];
 
-        /** Reads the vectors into ones this view reuses, so scoring in bulk makes no new vector per read. */
+        /**
+         * Scores the vectors where they are when this view scores in place (see {@link View}); otherwise reads them into
+         * vectors this view reuses, so scoring in bulk makes no new vector per read.
+         */
         @Override
         public void similarityTo(VectorFloat<?> query, VectorSimilarityFunction vsf, int[] nodes, int count, float[] results) {
+            if (inPlace) {
+                InPlaceVectorValues.super.similarityTo(query, vsf, nodes, count, results);
+                return;
+            }
             if (bulkTargets == null) {
                 bulkTargets = new VectorFloat<?>[4];
                 for (int j = 0; j < 4; j++) {
@@ -731,7 +772,7 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
         }
 
         @Override
-        public RandomAccessVectorValues copy() {
+        public InPlaceVectorValues copy() {
             throw new UnsupportedOperationException(); // need to copy reader
         }
 
@@ -1052,8 +1093,23 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
 
                     @Override
                     public float similarityTo(int node2) {
+                        long address = storedAddress(node2);
+                        if (address > 0) {
+                            return vsf.compare(queryVector, address, ByteOrder.BIG_ENDIAN);
+                        }
                         getVectorInto(node2, scratch, 0);
                         return vsf.compare(queryVector, scratch);
+                    }
+
+                    // In place, a list of nodes is scored in one bulk call on their addresses (see View#similarityTo).
+                    @Override
+                    public boolean supportsBatchScoring() {
+                        return inPlace;
+                    }
+
+                    @Override
+                    public void similarityTo(int[] nodes, int count, float[] scores) {
+                        View.this.similarityTo(queryVector, vsf, nodes, count, scores);
                     }
 
                     @Override

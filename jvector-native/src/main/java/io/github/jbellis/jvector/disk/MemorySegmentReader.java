@@ -167,6 +167,15 @@ public class MemorySegmentReader implements RandomAccessReader {
         return memory.byteSize();
     }
 
+    /** The mapping's address plus {@code offset}: it stays mapped until the {@link Supplier} is closed. */
+    @Override
+    public long address(long offset, long length) {
+        if (offset < 0 || length < 0 || offset > memory.byteSize() - length) {
+            return 0;
+        }
+        return memory.address() + offset;
+    }
+
     /**
      * Loads the contents of the mapped segment into physical memory.
      * This is a best-effort mechanism.
