@@ -290,9 +290,32 @@ change. Compute-bound search runs best with one worker per physical core. Search
 that waits on storage needs more queries in flight than cores; see
 [Building and serving larger-than-memory indexes](larger-than-memory-indexes.md#serving-queries).
 
+### BLAS and LAPACK libraries
+
+ASH training is the only BLAS and LAPACK user, through seven routines (`dgemm`,
+`sgemm`, `dsyrk`, `dsymv`, `dgesdd`, `sgesdd`, `dsyevd`). Which implementation
+it uses depends on the Java version, not the operating system:
+
+| Runtime | System BLAS and LAPACK found | Not found |
+| --- | --- | --- |
+| Java 22+, native access enabled | Called directly through FFM | netlib's pure-Java implementation |
+| Java 11-21, or Java 22+ without native access | netlib's JNI connector, where it loads | netlib's pure-Java implementation |
+
+The libraries are `libblas.so.3` and `liblapack.so.3`, or the files named by
+netlib's `dev.ludovic.netlib.blas.nativeLibPath` / `nativeLib` and
+`dev.ludovic.netlib.lapack.nativeLibPath` / `nativeLib` properties. The FFM
+path needs both libraries and all seven routines; if either library is missing,
+all seven use pure Java, so install the LAPACK package alongside BLAS. On Java 22
+and later, netlib's JNI connector is never used: its prebuilt binaries need
+glibc 2.34, so on older distributions such as Ubuntu 20.04 it cannot load and
+training would fall back to pure Java even with OpenBLAS installed. The FFM path
+calls the same Fortran routines in the same libraries as the connector, and
+produces bit-identical results where both load. JVector logs the choice once, at
+the first training: `ASH training uses BLAS and LAPACK through ...`.
+
 ### BLAS threads
 
-ASH training is the only BLAS and LAPACK user. JVector sets the native BLAS
+JVector sets the native BLAS
 thread count for its own calls, so a host does not need to configure MKL or
 OpenBLAS: training uses one BLAS thread, or as many as the executor passed to
 `AsymmetricHashing.initialize(..., ForkJoinPool executor)`. Queries never call

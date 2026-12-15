@@ -16,11 +16,10 @@
 
 package io.github.jbellis.jvector.quantization;
 
-import dev.ludovic.netlib.blas.BLAS;
-import dev.ludovic.netlib.lapack.LAPACK;
 import org.netlib.util.intW;
 
 import io.github.jbellis.jvector.util.BlasThreads;
+import io.github.jbellis.jvector.util.LinearAlgebra;
 
 import java.util.Objects;
 
@@ -44,8 +43,7 @@ final class ASHFloatOrthogonalizer {
     private final int[] iwork;
     private final float[] work;
     private final intW info = new intW(0);
-    private final LAPACK lapack = LAPACK.getInstance();
-    private final BLAS blas = BLAS.getInstance();
+    private final LinearAlgebra linearAlgebra = LinearAlgebra.getInstance();
 
     ASHFloatOrthogonalizer(int rows, int cols) {
         if (rows <= 0 || cols <= 0 || (long) rows * cols > Integer.MAX_VALUE) {
@@ -61,7 +59,7 @@ final class ASHFloatOrthogonalizer {
         singularValues = new float[rank];
         iwork = new int[Math.multiplyExact(8, rank)];
         float[] query = new float[1];
-        lapack.sgesdd("S", rows, cols, input, rows, singularValues, u, rows,
+        linearAlgebra.sgesdd("S", rows, cols, input, rows, singularValues, u, rows,
                 vt, rank, query, -1, iwork, info);
         if (info.val != 0) {
             throw new IllegalStateException("FP32 ASH SVD workspace query failed with info=" + info.val);
@@ -103,7 +101,7 @@ final class ASHFloatOrthogonalizer {
             input[i] = value;
         }
         info.val = 0;
-        lapack.sgesdd("S", rows, cols, input, rows, singularValues, u, rows,
+        linearAlgebra.sgesdd("S", rows, cols, input, rows, singularValues, u, rows,
                 vt, rank, work, work.length, iwork, info);
         if (info.val != 0) {
             throw new IllegalStateException("FP32 ASH SVD failed with info=" + info.val);
@@ -114,7 +112,7 @@ final class ASHFloatOrthogonalizer {
             }
         }
         // The destructive SVD input is dead and can hold the FP32 polar factor.
-        blas.sgemm("N", "N", rows, cols, rank, 1.0f, u, rows,
+        linearAlgebra.sgemm("N", "N", rows, cols, rank, 1.0f, u, rows,
                 vt, rank, 0.0f, input, rows);
         for (int i = 0; i < elements; i++) {
             if (!Float.isFinite(input[i])) {

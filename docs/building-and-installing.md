@@ -56,8 +56,8 @@ implementation("io.github.jbellis:jvector:4.1.0-rc.1")
 
 There is nothing else to install: the native libraries load from the jar, and oneDNN is built in
 rather than linked against a system `libdnnl`. ASH training uses the system BLAS and LAPACK (MKL or
-OpenBLAS) when installed and a slower Java implementation otherwise; see
-[BLAS threads](./ash-configuration.md#blas-threads).
+OpenBLAS) when installed and a slower Java implementation otherwise, called directly through FFM on
+Java 22 and newer; see [BLAS and LAPACK libraries](./ash-configuration.md#blas-and-lapack-libraries).
 
 ### JVM options
 

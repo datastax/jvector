@@ -226,7 +226,7 @@ An ASH model is trained for one similarity, `DOT_PRODUCT`, `EUCLIDEAN` or `COSIN
 created and saved with it; every scorer of its codes uses it. ASH does not require normalized vectors. See
 [Similarity](./docs/ash-configuration.md#similarity).
 Training uses the system BLAS and LAPACK (MKL or OpenBLAS) when installed, with a slower Java
-fallback; see [BLAS threads](./docs/ash-configuration.md#blas-threads).
+fallback; see [BLAS and LAPACK libraries](./docs/ash-configuration.md#blas-and-lapack-libraries).
 
 ASH also brings:
 

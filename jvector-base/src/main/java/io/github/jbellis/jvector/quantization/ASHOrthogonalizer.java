@@ -16,11 +16,10 @@
 
 package io.github.jbellis.jvector.quantization;
 
-import dev.ludovic.netlib.blas.BLAS;
-import dev.ludovic.netlib.lapack.LAPACK;
 import org.netlib.util.intW;
 
 import io.github.jbellis.jvector.util.BlasThreads;
+import io.github.jbellis.jvector.util.LinearAlgebra;
 
 import java.util.Objects;
 
@@ -43,8 +42,7 @@ final class ASHOrthogonalizer {
     private final int[] iwork;
     private final double[] work;
     private final intW info = new intW(0);
-    private final LAPACK lapack = LAPACK.getInstance();
-    private final BLAS blas = BLAS.getInstance();
+    private final LinearAlgebra linearAlgebra = LinearAlgebra.getInstance();
 
     ASHOrthogonalizer(int rows, int cols) {
         if (rows <= 0 || cols <= 0 || (long) rows * cols > Integer.MAX_VALUE) {
@@ -60,7 +58,7 @@ final class ASHOrthogonalizer {
         singularValues = new double[rank];
         iwork = new int[Math.multiplyExact(8, rank)];
         double[] query = new double[1];
-        lapack.dgesdd("S", rows, cols, input, rows, singularValues, u, rows,
+        linearAlgebra.dgesdd("S", rows, cols, input, rows, singularValues, u, rows,
                 vt, rank, query, -1, iwork, info);
         if (info.val != 0) {
             throw new IllegalStateException("ASH SVD workspace query failed with info=" + info.val);
@@ -96,7 +94,7 @@ final class ASHOrthogonalizer {
             input[i] = value;
         }
         info.val = 0;
-        lapack.dgesdd("S", rows, cols, input, rows, singularValues, u, rows,
+        linearAlgebra.dgesdd("S", rows, cols, input, rows, singularValues, u, rows,
                 vt, rank, work, work.length, iwork, info);
         if (info.val != 0) {
             throw new IllegalStateException("ASH SVD failed with info=" + info.val);
@@ -106,7 +104,7 @@ final class ASHOrthogonalizer {
                 throw new IllegalStateException("ASH SVD returned an invalid singular value");
             }
         }
-        blas.dgemm("N", "N", rows, cols, rank, 1.0, u, rows,
+        linearAlgebra.dgemm("N", "N", rows, cols, rank, 1.0, u, rows,
                 vt, rank, 0.0, destination, rows);
     }
 }
