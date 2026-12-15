@@ -1,0 +1,9 @@
+v4-inline-cosine 4 COSINE 16 pq INLINE_VECTORS
+v4-gaps-euclidean 4 EUCLIDEAN 16 - INLINE_VECTORS
+v4-separated-nvq-dot 4 DOT_PRODUCT 0 pq NVQ_VECTORS,SEPARATED_VECTORS
+v4-inline-separatednvq-cosine 4 COSINE 0 bq INLINE_VECTORS,SEPARATED_NVQ
+v5-inline-euclidean 5 EUCLIDEAN 0 pq INLINE_VECTORS
+v6-fusedpq-dot 6 DOT_PRODUCT 0 - INLINE_VECTORS,FUSED_PQ
+v4-nvq-cosine 4 COSINE 16 pq NVQ_VECTORS
+v6-inline-fusedpq-cosine 6 COSINE 16 pqcodebook INLINE_VECTORS,FUSED_PQ
+v6-nvq-fusedpq-euclidean 6 EUCLIDEAN 16 pqcodebook NVQ_VECTORS,FUSED_PQ

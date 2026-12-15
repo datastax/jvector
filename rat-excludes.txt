@@ -46,3 +46,5 @@ mkdocs.yml
 .github/workflows/docs-site.yml
 .github/docs-site/requirements.txt
 .github/docs-site/hooks.py
+resources/legacy-formats/manifest.txt
+resources/legacy-formats/README.md
