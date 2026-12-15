@@ -67,6 +67,7 @@ import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
 import static io.github.jbellis.jvector.graph.disk.FormatCompatibility.assertMappedGraph;
+import static io.github.jbellis.jvector.graph.disk.FormatCompatibility.assertNVQEncodes;
 import static io.github.jbellis.jvector.graph.disk.FormatCompatibility.assertRecall;
 import static io.github.jbellis.jvector.graph.disk.FormatCompatibility.assertVectors;
 import static io.github.jbellis.jvector.graph.disk.FormatCompatibility.exact;
@@ -208,7 +209,7 @@ public class TestLegacyFormatFixtures extends RandomizedTest {
                         if (!f.features.contains(id)) continue;
                         var nvq = nvqOf(index, id);
                         for (var e : vectors.entrySet()) {
-                            assertEquals(what + ": " + id + " of " + e.getKey(), nvq.encode(e.getValue()),
+                            assertNVQEncodes(what + ": " + id + " of " + e.getKey(), nvq, e.getValue(),
                                     storedNVQ(view, e.getKey(), id));
                         }
                     }
@@ -365,7 +366,7 @@ public class TestLegacyFormatFixtures extends RandomizedTest {
                 rewrite(OnDiskGraphIndex.load(rs, f.offset, f.vsf), vectors, current, OnDiskGraphIndex.CURRENT_VERSION, f.offset);
             }
             for (var second : List.of(f.graph(), current)) {
-                for (int target : new int[]{f.version, OnDiskGraphIndex.CURRENT_VERSION}) {
+                for (int target : FormatCompatibility.sameAndCurrent(f.version)) {
                     String what = f.name + " with " + (second == current ? "itself at the current version" : "itself")
                             + " compacted at " + target;
                     compact(what, f, List.of(f.graph(), second), sidecar, vectors, queries, target);

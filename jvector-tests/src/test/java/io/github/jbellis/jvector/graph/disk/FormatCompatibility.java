@@ -25,8 +25,11 @@ import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
+import io.github.jbellis.jvector.quantization.NVQScorer;
+import io.github.jbellis.jvector.quantization.NVQuantization;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.io.IOException;
@@ -62,12 +65,28 @@ final class FormatCompatibility {
     static final int TOP_K = 10;
     static final int RERANK_K = 40;
 
+    /**
+     * How much larger than a fresh encoding's a stored NVQ code's reconstruction error may be. The native and Java
+     * growth-rate searches try the same candidates; they pick different ones only where two candidates' losses are
+     * within rounding of each other, so the errors are close. A code read from the wrong place is off by orders of
+     * magnitude.
+     */
+    static final double NVQ_ERROR_RATIO = 1.25;
+
     private FormatCompatibility() {
     }
 
     /** Every version from {@link #OLDEST_TESTED_VERSION} to {@link OnDiskGraphIndex#CURRENT_VERSION}. */
     static int[] testedVersions() {
         return IntStream.rangeClosed(OLDEST_TESTED_VERSION, OnDiskGraphIndex.CURRENT_VERSION).toArray();
+    }
+
+    /**
+     * The versions an index at {@code version} is compacted to: its own and {@link OnDiskGraphIndex#CURRENT_VERSION},
+     * once each, so that no output path is written twice.
+     */
+    static int[] sameAndCurrent(int version) {
+        return IntStream.of(version, OnDiskGraphIndex.CURRENT_VERSION).distinct().toArray();
     }
 
     /** The ways an index is written, each of them public API. */
@@ -339,5 +358,36 @@ final class FormatCompatibility {
         for (var e : vectors.entrySet()) {
             assertEquals(what + ": vector " + e.getKey(), e.getValue(), view.getVector(e.getKey()));
         }
+    }
+
+    /**
+     * Asserts that {@code stored} is {@code nvq}'s code for {@code vector}. A code is not compared with a fresh
+     * encoding bit for bit: the growth rate is found by a floating-point search that runs natively or in Java,
+     * with results that differ by platform, and the codes follow it. The parameters that come from exact operations
+     * (each subvector's size, bits, minimum, maximum and midpoint) must match; the code must then reconstruct the
+     * vector about as well as a fresh encoding does.
+     */
+    static void assertNVQEncodes(String what, NVQuantization nvq, VectorFloat<?> vector,
+                                 NVQuantization.QuantizedVector stored) {
+        var fresh = nvq.encode(vector);
+        assertEquals(what + ": subvectors", fresh.subVectors.length, stored.subVectors.length);
+        for (int i = 0; i < fresh.subVectors.length; i++) {
+            var f = fresh.subVectors[i];
+            var s = stored.subVectors[i];
+            String sv = what + ": subvector " + i;
+            assertEquals(sv + " bits", f.bitsPerDimension, s.bitsPerDimension);
+            assertEquals(sv + " dimensions", f.originalDimensions, s.originalDimensions);
+            assertEquals(sv + " length", f.bytes.length(), s.bytes.length());
+            assertEquals(sv + " minimum", f.minValue, s.minValue, 0f);
+            assertEquals(sv + " maximum", f.maxValue, s.maxValue, 0f);
+            assertEquals(sv + " midpoint", f.midpoint, s.midpoint, 0f);
+        }
+        // The Euclidean score of a vector against a code is 1 / (1 + squared reconstruction error).
+        var score = new NVQScorer(nvq).scoreFunctionFor(vector, VectorSimilarityFunction.EUCLIDEAN);
+        double freshError = 1 / score.similarityTo(fresh) - 1;
+        double storedError = 1 / score.similarityTo(stored) - 1;
+        double scale = VectorUtil.dotProduct(vector, vector);
+        assertTrue(what + ": reconstruction error " + storedError + " against " + freshError + " for a fresh encoding",
+                storedError <= NVQ_ERROR_RATIO * freshError + 1e-6 * scale);
     }
 }

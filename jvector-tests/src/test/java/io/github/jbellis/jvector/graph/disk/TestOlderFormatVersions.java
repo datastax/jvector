@@ -76,6 +76,7 @@ import java.util.stream.IntStream;
 
 import static io.github.jbellis.jvector.graph.disk.FormatCompatibility.PREFIX;
 import static io.github.jbellis.jvector.graph.disk.FormatCompatibility.assertMappedGraph;
+import static io.github.jbellis.jvector.graph.disk.FormatCompatibility.assertNVQEncodes;
 import static io.github.jbellis.jvector.graph.disk.FormatCompatibility.assertRecall;
 import static io.github.jbellis.jvector.graph.disk.FormatCompatibility.assertVectors;
 import static io.github.jbellis.jvector.graph.disk.FormatCompatibility.byNewOrdinal;
@@ -308,7 +309,7 @@ public class TestOlderFormatVersions extends RandomizedTest {
                         write(Writer.RANDOM_ACCESS, path, m, m.halves[s], layout, version, mappers.get(s));
                         sources.add(path);
                     }
-                    for (int target : new int[]{version, OnDiskGraphIndex.CURRENT_VERSION}) {
+                    for (int target : FormatCompatibility.sameAndCurrent(version)) {
                         compactAndVerify(vsf + " " + layout + " version " + version + " compacted at " + target,
                                 m, sources, List.of(mappers.get(0), mappers.get(1)), layout, target);
                     }
@@ -370,7 +371,7 @@ public class TestOlderFormatVersions extends RandomizedTest {
                     sources.add(path);
                     mappers.add(mapper);
                 }
-                for (int target : new int[]{version, OnDiskGraphIndex.CURRENT_VERSION}) {
+                for (int target : FormatCompatibility.sameAndCurrent(version)) {
                     String what = "PQ sidecars at version " + version + " compacted at " + target;
                     Path graphOut = dir.resolve("sidecar_out_v" + version + "_v" + target);
                     Path pqOut = dir.resolve("sidecar_out_v" + version + "_v" + target + ".pq");
@@ -677,7 +678,7 @@ public class TestOlderFormatVersions extends RandomizedTest {
                         if (!layout.ids.contains(id)) continue;
                         for (int i = 0; i < part.size(); i += 13) {
                             try (var reader = view.featureReaderForNode(mapper.oldToNew(i), id)) {
-                                assertEquals(loaded + ": " + id + " of " + i, m.nvq.encode(part.vectors.get(i)),
+                                assertNVQEncodes(loaded + ": " + id + " of " + i, m.nvq, part.vectors.get(i),
                                         NVQuantization.QuantizedVector.load(reader));
                             }
                         }
@@ -841,7 +842,8 @@ public class TestOlderFormatVersions extends RandomizedTest {
     }
 
     private CompressedVectors load(String kind, byte[] bytes) throws IOException {
-        Path path = dir.resolve("compressed");
+        // A file of its own each time: on Windows a file cannot be rewritten while a mapping of it is open.
+        Path path = Files.createTempFile(dir, "compressed", null);
         Files.write(path, bytes);
         try (var rs = ReaderSupplierFactory.open(path); var reader = rs.get()) {
             switch (kind) {
