@@ -540,6 +540,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -569,6 +592,29 @@
   
   <span class="md-ellipsis">
     Tuning construction and search
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-lifetime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query tables and search lifetime
     
   </span>
   
@@ -821,6 +867,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#refine" class="md-nav__link">
+    <span class="md-ellipsis">
+      Refine
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#build-and-search" class="md-nav__link">
     <span class="md-ellipsis">
       Build and search
@@ -1023,6 +1078,29 @@
   
   <span class="md-ellipsis">
     Binary quantization (BQ)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
     
   </span>
   
@@ -1651,6 +1729,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#refine" class="md-nav__link">
+    <span class="md-ellipsis">
+      Refine
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#build-and-search" class="md-nav__link">
     <span class="md-ellipsis">
       Build and search
@@ -1737,17 +1824,28 @@ that subspace. With 256 centroids per subspace, each subvector becomes one byte,
 </table>
 <p>Training samples a bounded subset of the vectors, so it does not need the whole dataset in memory;
 see <a href="../batched-vector-access/">Batched input vector access</a> for training straight from a file.</p>
+<h2 id="refine">Refine<a class="headerlink" href="#refine" title="Permanent link">&para;</a></h2>
+<p><code>pq.refine(moreVectors)</code> fine-tunes the codebooks on new vectors with one Lloyd round and keeps the
+model's settings, including its anisotropic threshold. The five-argument overload sets the rounds,
+the threshold and the pools; pass <code>pq.getAnisotropicThreshold()</code> to keep the threshold. Anisotropic
+rounds take longer than unweighted ones. Compaction refines the first source's model the same way;
+see <a href="../compaction/">Compaction</a>.</p>
 <h2 id="build-and-search">Build and search<a class="headerlink" href="#build-and-search" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Construction:</strong> <code>BuildScoreProvider.pqBuildScoreProvider(similarity, codes)</code> scores codes
-  instead of full vectors; see <a href="../graph-construction/">Graph construction</a>.</li>
+  instead of full vectors; see <a href="../graph-construction/">Graph construction</a>. Diversity scoring
+  decodes each vector once per prune and compares the decoded vectors, when every subspace has
+  the same width (or pads to one) of 3 to 8 or 12 floats; otherwise it compares code pairs
+  straight from the codebooks.</li>
 <li><strong>Search with codes in memory:</strong> <code>codes.precomputedScoreFunctionFor(query, similarity)</code> gives
   the traversal scores; rerank with full or NVQ vectors from the index.
   <a href="../tutorials/3-larger-than-memory-tutorial/">Tutorial 3</a> walks through the whole flow.</li>
 <li><strong>Fused PQ:</strong> write the graph with <code>new FusedPQ(maxDegree, pq)</code> so each record carries its
   neighbors' codes; see <a href="../fused-and-separated/">Fused and separated layouts</a>.</li>
 <li><strong>Saving codes:</strong> <code>codes.write(out)</code> and <code>PQVectors.load(reader)</code> store and reload separate
-  codes.</li>
+  codes; <code>codes.write(out, version, newToOld)</code> writes them in a renumbered graph's order; see
+  <a href="../fused-and-separated/#traversal-codes-fused-or-separate">Fused and separated layouts</a>. Formats before 3 cannot store an anisotropic threshold, so an anisotropic model needs
+  version 3 or above.</li>
 </ul>
 <h2 id="sizes">Sizes<a class="headerlink" href="#sizes" title="Permanent link">&para;</a></h2>
 <table>
@@ -1765,6 +1863,10 @@ see <a href="../batched-vector-access/">Batched input vector access</a> for trai
 <tr>
 <td>Codebooks</td>
 <td>about 4 × 256 × dimension, once per model</td>
+</tr>
+<tr>
+<td>Diversity codebook copy</td>
+<td>about 4 × 256 × dimension, once diversity is first scored</td>
 </tr>
 </tbody>
 </table>

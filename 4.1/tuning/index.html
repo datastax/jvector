@@ -16,7 +16,7 @@
         <link rel="prev" href="../fused-and-separated/">
       
       
-        <link rel="next" href="../sizing/">
+        <link rel="next" href="../search-lifetime/">
       
       
       <link rel="icon" href="../assets/images/favicon.png">
@@ -542,6 +542,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -660,6 +683,29 @@
   
 </nav>
       
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-lifetime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query tables and search lifetime
+    
+  </span>
+  
+
+      </a>
     </li>
   
 
@@ -1029,6 +1075,29 @@
   
   <span class="md-ellipsis">
     Binary quantization (BQ)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
     
   </span>
   
@@ -1762,6 +1831,13 @@ setting at a time.</p>
 <td>on</td>
 <td>During cleanup, searches again for the neighbors of the nodes in the upper layers. Runs only on hierarchical graphs.</td>
 </tr>
+<tr>
+<td>Reconnection</td>
+<td><code>GraphIndexBuilderConfig</code> (<code>-Djvector.reconnectOrphans</code>)</td>
+<td>—</td>
+<td>on</td>
+<td>At the end of cleanup, reconnects any node pruning left unreachable from the entry node; see <a href="../graph-construction/#reconnecting-unreachable-nodes">Reconnecting unreachable nodes</a>.</td>
+</tr>
 </tbody>
 </table>
 <p>Construction scoring can use full vectors or compact codes. Building from ASH codes
@@ -1776,7 +1852,9 @@ candidates using the codes, then rescores them with the reranking vectors and ke
 <div class="highlight"><pre><span></span><code><span class="kt">int</span><span class="w"> </span><span class="n">topK</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">10</span><span class="p">;</span>
 <span class="kt">float</span><span class="w"> </span><span class="n">overquery</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">5.0f</span><span class="p">;</span><span class="w">                          </span><span class="c1">// try 1, 2, 5, 10</span>
 <span class="kt">int</span><span class="w"> </span><span class="n">rerankK</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="kt">int</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="n">topK</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="n">overquery</span><span class="p">);</span>
-<span class="n">SearchResult</span><span class="w"> </span><span class="n">sr</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">searcher</span><span class="p">.</span><span class="na">search</span><span class="p">(</span><span class="n">scoreProvider</span><span class="p">,</span><span class="w"> </span><span class="n">topK</span><span class="p">,</span><span class="w"> </span><span class="n">rerankK</span><span class="p">,</span><span class="w"> </span><span class="mf">0.0f</span><span class="p">,</span><span class="w"> </span><span class="mf">0.0f</span><span class="p">,</span><span class="w"> </span><span class="n">Bits</span><span class="p">.</span><span class="na">ALL</span><span class="p">);</span>
+<span class="c1">// no threshold and no rerank floor</span>
+<span class="n">SearchResult</span><span class="w"> </span><span class="n">sr</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">searcher</span><span class="p">.</span><span class="na">search</span><span class="p">(</span><span class="n">scoreProvider</span><span class="p">,</span><span class="w"> </span><span class="n">topK</span><span class="p">,</span><span class="w"> </span><span class="n">rerankK</span><span class="p">,</span>
+<span class="w">                                  </span><span class="n">Float</span><span class="p">.</span><span class="na">NEGATIVE_INFINITY</span><span class="p">,</span><span class="w"> </span><span class="n">Float</span><span class="p">.</span><span class="na">NEGATIVE_INFINITY</span><span class="p">,</span><span class="w"> </span><span class="n">Bits</span><span class="p">.</span><span class="na">ALL</span><span class="p">);</span>
 </code></pre></div>
 <table>
 <thead>
@@ -1798,7 +1876,13 @@ candidates using the codes, then rescores them with the reranking vectors and ke
 <td>Threshold</td>
 <td><code>threshold</code></td>
 <td>—</td>
-<td>Stops once more results above a similarity are unlikely; useful for "all matches above X" queries. Use <code>Float.NEGATIVE_INFINITY</code> with unnormalized <code>DOT_PRODUCT</code>.</td>
+<td>Minimum similarity to return; <code>Float.NEGATIVE_INFINITY</code> means none. Don't use 0 for that: it drops results for <code>DOT_PRODUCT</code> on vectors that are not unit length and for compressed scores below 0. A threshold above 0 also stops the search once more results above it are unlikely, for "all matches above X" queries. <code>resume()</code> keeps it.</td>
+</tr>
+<tr>
+<td>Rerank floor</td>
+<td><code>rerankFloor</code></td>
+<td>—</td>
+<td>Candidates whose approximate score is at least this are reranked; <code>Float.NEGATIVE_INFINITY</code> reranks all <code>rerankK</code>.</td>
 </tr>
 <tr>
 <td>Filter</td>
@@ -1834,7 +1918,9 @@ from the query as the k-th best result found (default gamma about 0.005; pass an
 <code>useAdaptiveTermination(true, gamma)</code>). Scores are read back as true distances, so gamma means
 the same for <code>DOT_PRODUCT</code>, <code>EUCLIDEAN</code> and <code>COSINE</code> and for vectors of any length. For dot
 products the distance is measured from the query's length times the largest stored vector length,
-which format version 7 stores; without it the standard rule decides.</p>
+which format version 7 stores; without it the standard rule decides. A search stops adaptively when
+its score provider names a similarity (or its score function requires it), and the distance is the
+index's similarity when the index knows it (see <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/UPGRADING.md">UPGRADING</a>).</p>
 <p>A search that stops adaptively expands at least the nodes the standard rule would and at most the
 nodes a standard search with twice the beam would. It is off by default for search: with
 compressed scores and reranking, raising the overquery has so far given more recall at the same
@@ -1906,13 +1992,13 @@ so the numbers reflect production behavior; see <a href="../benchmarking/">Runni
         
         
           
-          <a href="../sizing/" class="md-footer__link md-footer__link--next" aria-label="Next: Memory and disk sizing">
+          <a href="../search-lifetime/" class="md-footer__link md-footer__link--next" aria-label="Next: Query tables and search lifetime">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Memory and disk sizing
+                Query tables and search lifetime
               </div>
             </div>
             <div class="md-footer__button md-icon">

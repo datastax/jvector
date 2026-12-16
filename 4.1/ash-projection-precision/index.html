@@ -540,6 +540,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -569,6 +592,29 @@
   
   <span class="md-ellipsis">
     Tuning construction and search
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-lifetime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query tables and search lifetime
     
   </span>
   
@@ -1052,6 +1098,29 @@
   
   <span class="md-ellipsis">
     Binary quantization (BQ)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
     
   </span>
   
@@ -1791,6 +1860,16 @@ instructions the processor supports:</p>
 <td>FP32</td>
 <td></td>
 </tr>
+<tr>
+<td>Panama provider (JDK 21+)</td>
+<td>FP32</td>
+<td><code>int8</code> and <code>fp16</code> run in Java there, more slowly than FP32; the native provider is recommended for ASH.</td>
+</tr>
+<tr>
+<td>Scalar provider (including Java 20)</td>
+<td>FP32</td>
+<td><code>int8</code> and <code>fp16</code> are not supported; use <code>auto</code> or <code>fp32</code>.</td>
+</tr>
 </tbody>
 </table>
 <p>To require INT8 and fail if it is unavailable, rather than fall back:</p>
@@ -1882,7 +1961,7 @@ under each precision in separate JVM runs.</p>
 <p>FP16 requires the native vector provider, a CPU with AVX-512 FP16, and the oneDNN
 add-on. INT8 requires the native vector provider, and the add-on only on CPUs
 without AVX-512 VNNI. Published release JARs include the add-on; source builds
-add it with <code>-Dnative.onednn=true</code>, which also needs CMake. See the <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-native/src/main/native/README.md#recommended-onednn-build-and-package">native development guide</a>
+add it with <code>-Dnative.onednn=true</code>, which also needs CMake. See the <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-native/src/main/native/README.md#recommended-onednn-build-and-package">native development guide</a>
 for build commands, supported runtime behavior, diagnostics and tests.</p>
 <h2 id="validate-a-selection">Validate a selection<a class="headerlink" href="#validate-a-selection" title="Permanent link">&para;</a></h2>
 <p>Use <code>DistancesASH</code> to check projection throughput and numerical behavior.

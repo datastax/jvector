@@ -540,6 +540,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -569,6 +592,29 @@
   
   <span class="md-ellipsis">
     Tuning construction and search
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-lifetime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query tables and search lifetime
     
   </span>
   
@@ -1130,6 +1176,29 @@
   
   <span class="md-ellipsis">
     Binary quantization (BQ)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
     
   </span>
   
@@ -1909,13 +1978,20 @@
 and query execution. This reference covers library parameters and BenchYAML
 controls. The <a href="../benchyaml-guide/">BenchYAML Guide</a> defines the index YAML
 fields. Recipes specify their own graph and compression values.</p>
+<p>ASH runs on every vectorization provider. The native provider (the jvector-native library, Java 22 or later on
+Linux x86-64 or AArch64) is recommended: it supports the computations ASH relies on best, such as neighborhood scoring and
+batched, INT8 and FP16 query projection. The Panama provider runs these more slowly, and runs INT8 and FP16 only on JDK 21
+and later; the scalar provider projects in FP32 only.</p>
 <p>Set JVM properties before the affected model, provider or executor is initialized.
 Query views and pools are cached; changing a property later does not reconfigure
 existing objects. CPU-count properties do not pin threads.</p>
 <h2 id="similarity">Similarity<a class="headerlink" href="#similarity" title="Permanent link">&para;</a></h2>
 <p>An ASH model is trained for one similarity, <code>DOT_PRODUCT</code>, <code>EUCLIDEAN</code> or
 <code>COSINE</code>, which <code>AsymmetricHashing.initialize</code> requires as its second argument,
-as <code>GraphIndexBuilder</code> does; an ASH index cannot be built without one. The model
+as <code>GraphIndexBuilder</code> does; an ASH index cannot be built without one. Every
+similarity works at every setting: 1 to 9 bits, any landmark count, <code>ITQ</code> and
+<code>RANDOM</code>, in-memory, symmetric, fused, separated and streaming scoring, and every
+kernel mode and provider (<code>TestASHMetricMatrix</code> covers them). The model
 saves it, and its codes and every scorer of them use it; asking a scorer for
 another similarity throws <code>IllegalArgumentException</code>, and every ASH score
 function reports it in <code>similarityFunction()</code>, which adaptive stopping reads.
@@ -1961,7 +2037,8 @@ or searches, as <code>l2normalize</code> does, so callers must reject zero vecto
 <span class="kd">var</span><span class="w"> </span><span class="n">approximate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">codes</span><span class="p">.</span><span class="na">scoreFunctionFor</span><span class="p">(</span><span class="n">query</span><span class="p">,</span><span class="w"> </span><span class="n">similarity</span><span class="p">);</span>
 <span class="kd">var</span><span class="w"> </span><span class="n">reranker</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">vectors</span><span class="p">.</span><span class="na">rerankerFor</span><span class="p">(</span><span class="n">query</span><span class="p">,</span><span class="w"> </span><span class="n">similarity</span><span class="p">);</span>
 <span class="k">try</span><span class="w"> </span><span class="p">(</span><span class="kd">var</span><span class="w"> </span><span class="n">searcher</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">GraphSearcher</span><span class="p">(</span><span class="n">graph</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
-<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">result</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">searcher</span><span class="p">.</span><span class="na">search</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">DefaultSearchScoreProvider</span><span class="p">(</span><span class="n">approximate</span><span class="p">,</span><span class="w"> </span><span class="n">reranker</span><span class="p">),</span><span class="w"> </span><span class="mi">10</span><span class="p">,</span><span class="w"> </span><span class="mi">50</span><span class="p">,</span><span class="w"> </span><span class="mf">0f</span><span class="p">,</span><span class="w"> </span><span class="mf">0f</span><span class="p">,</span><span class="w"> </span><span class="n">Bits</span><span class="p">.</span><span class="na">ALL</span><span class="p">);</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">result</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">searcher</span><span class="p">.</span><span class="na">search</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">DefaultSearchScoreProvider</span><span class="p">(</span><span class="n">approximate</span><span class="p">,</span><span class="w"> </span><span class="n">reranker</span><span class="p">),</span><span class="w"> </span><span class="mi">10</span><span class="p">,</span><span class="w"> </span><span class="mi">50</span><span class="p">,</span>
+<span class="w">                                 </span><span class="n">Float</span><span class="p">.</span><span class="na">NEGATIVE_INFINITY</span><span class="p">,</span><span class="w"> </span><span class="n">Float</span><span class="p">.</span><span class="na">NEGATIVE_INFINITY</span><span class="p">,</span><span class="w"> </span><span class="n">Bits</span><span class="p">.</span><span class="na">ALL</span><span class="p">);</span>
 <span class="p">}</span>
 </code></pre></div>
 <p>A fused index reads the similarity from its saved model:
@@ -2144,6 +2221,11 @@ builder. For library integration, obtain a provider using
 insertion. The overload taking an original vector retains asymmetric query
 preparation. Both policies use the same stored ASH vectors; application queries
 continue to use asymmetric scoring.</p>
+<p>Symmetric scoring has SIMD kernels at every width. 1, 2 and 4-bit codes use the
+native Highway kernels or Panama; 3 and 5 to 9-bit codes use a Panama kernel
+that decodes fields in registers and sums their products exactly, so it scores
+the same as the scalar path. CPUs with 4-lane vectors (for example NEON) decode
+these widths in Java.</p>
 <p>Construction policy can change the graph, recall and QPS. Use fresh indexes
 when comparing modes: the graph cache key does not include this JVM property,
 so changing it does not invalidate an existing cached graph.</p>
@@ -2153,9 +2235,9 @@ so changing it does not invalidate an existing cached graph.</p>
 distinct ordinals. Its <code>live()</code> view scores codes while they fill in, so a graph
 can be built over them at the same time; score a code only after its batch is
 encoded. <code>build(size)</code> returns the finished, immutable <code>ASHVectors</code>. Ordinals
-never encoded keep the all-zero code. For an index whose model changes while it
-grows, <code>StreamingASHIndex</code> uses <code>MutableASHVectors</code>, which re-encodes its pages
-for a new model one at a time.</p>
+never encoded keep the all-zero code. <code>StreamingASHIndex</code> fills a
+<code>MutableASHVectors</code> as vectors arrive, all encoded with the one model the index
+keeps for its life.</p>
 <h3 id="in-memory-code-layout">In-memory code layout<a class="headerlink" href="#in-memory-code-layout" title="Permanent link">&para;</a></h3>
 <p><code>ASHVectors</code> keeps one copy of the codes, in compact pages. Each vector's code
 body sits back to back with the others: sign words at 1 bit, sign-magnitude
@@ -2217,9 +2299,11 @@ not build them.</p>
 depends on the bit width. 1-bit codes use a SIMD masked add over their sign bits.
 2- and 4-bit codes use a projection dot that decodes codes in registers: native
 Highway kernels, or with Panama a contiguous-query kernel on JDK 25+ and a
-query-gather kernel on earlier JDKs. The other widths use the native nibble-LUT
-dot; with Panama they are decoded in scalar Java, so prefer 1, 2 or 4 bits there.
-Fused graphs score base-layer neighborhoods with whole-block kernels at every width.</p>
+field-decode kernel on earlier JDKs. The other widths (3 and 5 to 9 bits) use
+the field-decode kernel with either provider. Fused graphs score base-layer
+neighborhoods with whole-block kernels at every width, with either provider; with
+more than one landmark, 3 and 5 to 9-bit neighborhoods sum each neighbor's INT8
+dot product in SIMD.</p>
 <p>To choose these per model in code, call <code>setQueryOptions</code> before the model
 projects its first query, for example right after opening an index. Later calls
 throw <code>IllegalStateException</code>, because the prepared projection is fixed for the
@@ -2375,10 +2459,10 @@ repetitions are launch choices, not model defaults; preserve individual CSVs.</p
 <code>JVECTOR_BENCH_NUMA_POLICY</code> (<code>bind:0</code>; alternatively <code>interleave:&lt;nodes&gt;</code>).
 These defaults belong to the script, not the library. See
 <a href="../ash-pq-benchmark/">Reproducing ASH versus PQ</a> for launch and artifact details.</p>
-<p>Implementation references: <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/src/main/java/io/github/jbellis/jvector/example/yaml/Compression.java">YAML compression parsing</a>,
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-base/src/main/java/io/github/jbellis/jvector/quantization/AsymmetricHashing.java">ASH model</a>,
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/src/main/java/io/github/jbellis/jvector/example/ASHConstructionScoring.java">construction modes</a>,
-and <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/src/main/java/io/github/jbellis/jvector/example/yaml/RunConfig.java">run configuration</a>.</p>
+<p>Implementation references: <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/src/main/java/io/github/jbellis/jvector/example/yaml/Compression.java">YAML compression parsing</a>,
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-base/src/main/java/io/github/jbellis/jvector/quantization/AsymmetricHashing.java">ASH model</a>,
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/src/main/java/io/github/jbellis/jvector/example/ASHConstructionScoring.java">construction modes</a>,
+and <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/src/main/java/io/github/jbellis/jvector/example/yaml/RunConfig.java">run configuration</a>.</p>
 
 
 

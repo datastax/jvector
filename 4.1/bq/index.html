@@ -16,7 +16,7 @@
         <link rel="prev" href="../nvq/">
       
       
-        <link rel="next" href="../benchmarking/">
+        <link rel="next" href="../aint8/">
       
       
       <link rel="icon" href="../assets/images/favicon.png">
@@ -540,6 +540,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -569,6 +592,29 @@
   
   <span class="md-ellipsis">
     Tuning construction and search
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-lifetime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query tables and search lifetime
     
   </span>
   
@@ -1019,6 +1065,29 @@
   
 </nav>
       
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
+    
+  </span>
+  
+
+      </a>
     </li>
   
 
@@ -1700,10 +1769,10 @@ the cheapest code to compute and compare, but also the coarsest.</p>
 <span class="kd">var</span><span class="w"> </span><span class="n">asf</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">codes</span><span class="p">.</span><span class="na">scoreFunctionFor</span><span class="p">(</span><span class="n">query</span><span class="p">,</span><span class="w"> </span><span class="n">similarity</span><span class="p">);</span>
 <span class="kd">var</span><span class="w"> </span><span class="n">reranker</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">vectors</span><span class="p">.</span><span class="na">rerankerFor</span><span class="p">(</span><span class="n">query</span><span class="p">,</span><span class="w"> </span><span class="n">similarity</span><span class="p">);</span>
 <span class="kd">var</span><span class="w"> </span><span class="n">result</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">searcher</span><span class="p">.</span><span class="na">search</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">DefaultSearchScoreProvider</span><span class="p">(</span><span class="n">asf</span><span class="p">,</span><span class="w"> </span><span class="n">reranker</span><span class="p">),</span><span class="w"> </span><span class="n">topK</span><span class="p">,</span><span class="w"> </span><span class="n">rerankK</span><span class="p">,</span>
-<span class="w">                             </span><span class="mf">0.0f</span><span class="p">,</span><span class="w"> </span><span class="mf">0.0f</span><span class="p">,</span><span class="w"> </span><span class="n">Bits</span><span class="p">.</span><span class="na">ALL</span><span class="p">);</span>
+<span class="w">                             </span><span class="n">Float</span><span class="p">.</span><span class="na">NEGATIVE_INFINITY</span><span class="p">,</span><span class="w"> </span><span class="n">Float</span><span class="p">.</span><span class="na">NEGATIVE_INFINITY</span><span class="p">,</span><span class="w"> </span><span class="n">Bits</span><span class="p">.</span><span class="na">ALL</span><span class="p">);</span>
 </code></pre></div>
 <p>BQ codes are kept in memory beside the graph; there is no fused BQ layout. The
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/yaml-configs/index-parameters/in-memory-bq/README.md">in-memory BQ example configuration</a>
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/yaml-configs/index-parameters/in-memory-bq/README.md">in-memory BQ example configuration</a>
 runs this pipeline in BenchYAML.</p>
 <h2 id="size">Size<a class="headerlink" href="#size" title="Permanent link">&para;</a></h2>
 <p><code>8 × ⌈dimension / 64⌉</code> bytes per vector: 128 bytes for 1,024 dimensions (32× smaller than FP32).</p>
@@ -1759,13 +1828,13 @@ runs this pipeline in BenchYAML.</p>
         
         
           
-          <a href="../benchmarking/" class="md-footer__link md-footer__link--next" aria-label="Next: Running benchmarks">
+          <a href="../aint8/" class="md-footer__link md-footer__link--next" aria-label="Next: Affine INT8 graphs">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Running benchmarks
+                Affine INT8 graphs
               </div>
             </div>
             <div class="md-footer__button md-icon">

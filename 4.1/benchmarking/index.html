@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://datastax.github.io/jvector/4.1/benchmarking/">
       
       
-        <link rel="prev" href="../bq/">
+        <link rel="prev" href="../aint8/">
       
       
         <link rel="next" href="../benchyaml-guide/">
@@ -540,6 +540,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -569,6 +592,29 @@
   
   <span class="md-ellipsis">
     Tuning construction and search
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-lifetime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query tables and search lifetime
     
   </span>
   
@@ -943,6 +989,29 @@
   
   <span class="md-ellipsis">
     Binary quantization (BQ)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
     
   </span>
   
@@ -1784,8 +1853,8 @@
 <div class="highlight"><pre><span></span><code>mvn<span class="w"> </span>compile<span class="w"> </span>exec:exec@bench<span class="w"> </span>-pl<span class="w"> </span>jvector-examples<span class="w"> </span>-am<span class="w"> </span>-DbenchArgs<span class="o">=</span>cohere-english-v3-100k
 </code></pre></div>
 It downloads the dataset on first use (about 430 MB), builds and searches 100,000 vectors with the default
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/yaml-configs/index-parameters/default.yml">index parameters</a> and
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/yaml-configs/run-config.yml">run configuration</a>, and prints one table of throughput,
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/yaml-configs/index-parameters/default.yml">index parameters</a> and
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/yaml-configs/run-config.yml">run configuration</a>, and prints one table of throughput,
 nodes visited and recall for each overquery, in about a minute.</p>
 <p>To run a benchmark
 - Decide which dataset(s) you want to benchmark. A dataset consists of
@@ -1819,7 +1888,7 @@ nodes visited and recall for each overquery, in about a minute.</p>
 <h2 id="setting-benchmark-parameters">Setting benchmark parameters<a class="headerlink" href="#setting-benchmark-parameters" title="Permanent link">&para;</a></h2>
 <h3 id="defaultyml-dataset-nameyml">default.yml / \&lt;dataset-name&gt;.yml<a class="headerlink" href="#defaultyml-dataset-nameyml" title="Permanent link">&para;</a></h3>
 <p><code>jvector-examples/yaml-configs/index-parameters/default.yml</code> specifies the default index construction and search parameters to be used by <code>bench</code> for all datasets.</p>
-<p>You can specify a custom set of a parameters for any given dataset by creating a file called <code>&lt;dataset-name&gt;.yml</code>, with <code>&lt;dataset-name&gt;</code> replaced by the actual name of the dataset. This is the same as the identifier used in <code>datasets.yml</code>. The format of this file is exactly the same as <code>default.yml</code>. The name must match exactly, including case, and the file's <code>dataset:</code> field must name the same dataset; BenchYAML stops with an error otherwise. Place the file directly in <code>index-parameters</code>, not a subfolder. Subfolders hold <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/yaml-configs/index-parameters/README.md">example pipelines</a> that you run by path.</p>
+<p>You can specify a custom set of a parameters for any given dataset by creating a file called <code>&lt;dataset-name&gt;.yml</code>, with <code>&lt;dataset-name&gt;</code> replaced by the actual name of the dataset. This is the same as the identifier used in <code>datasets.yml</code>. The format of this file is exactly the same as <code>default.yml</code>. The name must match exactly, including case, and the file's <code>dataset:</code> field must name the same dataset; BenchYAML stops with an error otherwise. Place the file directly in <code>index-parameters</code>, not a subfolder. Subfolders hold <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/yaml-configs/index-parameters/README.md">example pipelines</a> that you run by path.</p>
 <p>See the <a href="../benchyaml-guide/">BenchYAML Guide</a> for the field reference and an
 example index configuration.</p>
 <p>Most parameters can be specified as an array. For these parameters, a separate benchmark is run for each value of the parameter. If multiple parameters are specified as arrays, a benchmark is run for each combination (i.e. taking the Cartesian product). For example:
@@ -1916,7 +1985,7 @@ larger datasets.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../bq/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Binary quantization (BQ)">
+          <a href="../aint8/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Affine INT8 graphs">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -1926,7 +1995,7 @@ larger datasets.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Binary quantization (BQ)
+                Affine INT8 graphs
               </div>
             </div>
           </a>

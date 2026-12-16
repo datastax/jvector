@@ -542,6 +542,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -571,6 +594,29 @@
   
   <span class="md-ellipsis">
     Tuning construction and search
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-lifetime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query tables and search lifetime
     
   </span>
   
@@ -1032,6 +1078,29 @@
   
   <span class="md-ellipsis">
     Binary quantization (BQ)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
     
   </span>
   
@@ -1716,7 +1785,7 @@ system's page cache. Construction then has to avoid holding the source vectors, 
 nodes from storage. This guide covers sizing, construction, the record layout on disk, and query settings
 for that case. It applies to any on-disk graph; the examples use fused ASH traversal codes with NVQ
 reranking, the layout that keeps the most of a search on one node read.</p>
-<p>The <a href="https://github.com/datastax/jvector/tree/4.1.0-rc.1/jvector-examples/yaml-configs/index-parameters/larger-than-memory">larger-than-memory BenchYAML example</a>
+<p>The <a href="https://github.com/datastax/jvector/tree/4.1.0-rc.2/jvector-examples/yaml-configs/index-parameters/larger-than-memory">larger-than-memory BenchYAML example</a>
 runs the same pipeline.</p>
 <h2 id="sizing">Sizing<a class="headerlink" href="#sizing" title="Permanent link">&para;</a></h2>
 <p><strong>Disk.</strong> Each base-layer node is one record:</p>
@@ -1868,7 +1937,7 @@ and page reads from that same pass.</p>
 <p>In BenchYAML, the index configuration sets <code>useDatasetPrefetching</code>, <code>construction.pageAlignment</code>,
 <code>search.workers</code>, <code>search.queryExecution: queued</code>, <code>search.requestsPerWorker</code> and the ASH
 <code>maxBatchSize</code>, and the
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/yaml-configs/run-config-larger-than-memory.yml">larger-than-memory run configuration</a>
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/yaml-configs/run-config-larger-than-memory.yml">larger-than-memory run configuration</a>
 sets the measurement: <code>evictIndex</code>, base-vector warmup until compiled, one timed pass, and the response-time
 and page-read metrics. Only the first search case in a JVM gives cold queries; later cases repeat them on a
 warmer index, so for a cold measurement of each worker count, run each in its own JVM. See <a href="../benchyaml-guide/#run-configuration">Run configuration</a>.</p>

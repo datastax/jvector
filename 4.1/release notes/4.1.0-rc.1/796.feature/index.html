@@ -536,6 +536,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../fused-and-separated/" class="md-nav__link">
         
   
@@ -565,6 +588,29 @@
   
   <span class="md-ellipsis">
     Tuning construction and search
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../search-lifetime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query tables and search lifetime
     
   </span>
   
@@ -939,6 +985,29 @@
   
   <span class="md-ellipsis">
     Binary quantization (BQ)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
     
   </span>
   
@@ -1600,12 +1669,12 @@ ASH is <code>@Experimental</code>; PQ remains the stable default.</p>
 <li><strong>Page-aligned records:</strong> <code>withPageAlignment(pageBytes)</code> keeps base-layer records from crossing page boundaries, for indexes larger than memory.</li>
 </ul>
 <p><strong>How to Enable</strong></p>
-<p>ASH is opt-in. See <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/src/main/java/io/github/jbellis/jvector/example/HelloASHWorldFp16.java">HelloASHWorldFp16</a>
+<p>ASH is opt-in. See <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/src/main/java/io/github/jbellis/jvector/example/HelloASHWorldFp16.java">HelloASHWorldFp16</a>
 for a complete fused ASH build and search, and <a href="../../../ash-configuration/">ASH configuration and defaults</a>
 for settings.</p>
 <p><strong>Notes</strong></p>
 <ul>
-<li><strong>Format version 7.</strong> New files default to version 7, which JVector 4.0.x cannot read; pass <code>withVersion(6)</code> to keep rollback possible. See <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/UPGRADING.md">UPGRADING.md</a>.</li>
+<li><strong>Format version 7.</strong> New files default to version 7, which JVector 4.0.x cannot read; pass <code>withVersion(6)</code> to keep rollback possible. See <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/UPGRADING.md">UPGRADING.md</a>.</li>
 <li><strong>Similarity.</strong> A model is trained for <code>DOT_PRODUCT</code>, <code>EUCLIDEAN</code> or <code>COSINE</code> and rejects other functions; vectors need not be normalized.</li>
 <li><strong>Adaptive termination.</strong> <code>GraphSearcher.useAdaptiveTermination(true)</code> is experimental and off by default for search.</li>
 <li><strong>BLAS threads.</strong> ASH training sets the native BLAS thread count; <code>MKL_NUM_THREADS</code> is no longer needed.</li>
@@ -1618,8 +1687,8 @@ for settings.</p>
 <a href="../../../ash-projection-precision/">projection precision</a>,
 <a href="../../../larger-than-memory-indexes/">larger-than-memory indexes</a>,
 <a href="../../../ash-pq-benchmark/">reproducing ASH versus PQ</a>,
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-native/src/main/native/README.md#recommended-onednn-build-and-package">native build</a> and
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/README.md#hello-ash-world">Hello ASH examples</a>.</p>
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-native/src/main/native/README.md#recommended-onednn-build-and-package">native build</a> and
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/README.md#hello-ash-world">Hello ASH examples</a>.</p>
 
 
 

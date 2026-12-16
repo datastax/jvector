@@ -620,6 +620,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -649,6 +672,29 @@
   
   <span class="md-ellipsis">
     Tuning construction and search
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-lifetime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query tables and search lifetime
     
   </span>
   
@@ -1023,6 +1069,29 @@
   
   <span class="md-ellipsis">
     Binary quantization (BQ)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
     
   </span>
   
@@ -1710,7 +1779,7 @@ kernels:</p>
 --enable-native-access=ALL-UNNAMED
 </code></pre></div>
 <p>On Java 22 and later JVector prefers its native library (bundled for Linux x86-64 and AArch64),
-on Java 20 and 21 it uses the Panama Vector API, and older runtimes use plain Java.
+on Java 21 it uses the Panama Vector API, and older runtimes use plain Java.
 <a href="../building-and-installing/">Building and installing</a> explains each backend and how to check
 which one is in use.</p>
 <h2 id="build-and-search-an-index">Build and search an index<a class="headerlink" href="#build-and-search-an-index" title="Permanent link">&para;</a></h2>
@@ -1733,9 +1802,9 @@ query:</p>
 <span class="p">}</span>
 </code></pre></div>
 <p>The complete program is
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/src/main/java/io/github/jbellis/jvector/example/HelloVectorWorld.java">HelloVectorWorld</a>.
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/src/main/java/io/github/jbellis/jvector/example/HelloVectorWorld.java">HelloVectorWorld</a>.
 It downloads a small public dataset on first use; the
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/README.md">examples README</a> shows how to build and run it and the other
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/README.md">examples README</a> shows how to build and run it and the other
 hello-world programs, including HelloASHWorld, which writes a compressed on-disk index and
 searches it.</p>
 <h2 id="next-steps">Next steps<a class="headerlink" href="#next-steps" title="Permanent link">&para;</a></h2>
@@ -1744,7 +1813,7 @@ searches it.</p>
 <li><a href="../tutorials/2-disk-tutorial/">Tutorial 2</a>: writing an index to disk and searching it.</li>
 <li><a href="../tutorials/3-larger-than-memory-tutorial/">Tutorial 3</a>: compressed vectors and reranking for
    indexes larger than memory.</li>
-<li><a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/src/main/java/io/github/jbellis/jvector/example/tutorial/Int8Example.java">Int8Example</a>:
+<li><a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/src/main/java/io/github/jbellis/jvector/example/tutorial/Int8Example.java">Int8Example</a>:
    building, writing and searching an index of signed int8 vectors
    (<code>mvn compile exec:exec@tutorial -Dtutorial=int8 -pl jvector-examples -am</code>).</li>
 <li><a href="../choosing-an-index/">Choosing an index</a> and <a href="../tuning/">Tuning</a> for production settings.</li>

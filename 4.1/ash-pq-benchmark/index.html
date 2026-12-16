@@ -540,6 +540,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -569,6 +592,29 @@
   
   <span class="md-ellipsis">
     Tuning construction and search
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-lifetime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query tables and search lifetime
     
   </span>
   
@@ -943,6 +989,29 @@
   
   <span class="md-ellipsis">
     Binary quantization (BQ)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
     
   </span>
   
@@ -1787,7 +1856,7 @@ output: CSV files and the tables it prints.</p>
 <p>Every case comes in two forms with the same index settings:</p>
 <ul>
 <li><strong>One JVM per measurement</strong>
-  (<a href="https://github.com/datastax/jvector/tree/4.1.0-rc.1/jvector-examples/yaml-configs/index-parameters/studies/ash-vs-pq"><code>studies/ash-vs-pq</code></a>),
+  (<a href="https://github.com/datastax/jvector/tree/4.1.0-rc.2/jvector-examples/yaml-configs/index-parameters/studies/ash-vs-pq"><code>studies/ash-vs-pq</code></a>),
   run by <code>run-ash-pq-study.py</code>. One JVM builds and saves the index, then a fresh
   JVM measures each query core budget and overquery. Each JVM sees only its CPU
   budget (<code>-XX:ActiveProcessorCount</code> and a CPU list), so a 1-core measurement
@@ -1795,7 +1864,7 @@ output: CSV files and the tables it prints.</p>
   no measurement inherits JIT, heap or cache state from construction or from an
   earlier measurement. Use this form for comparisons you report.</li>
 <li><strong>One JVM per case</strong>
-  (<a href="https://github.com/datastax/jvector/tree/4.1.0-rc.1/jvector-examples/yaml-configs/index-parameters/studies/ash-vs-pq-single-jvm"><code>studies/ash-vs-pq-single-jvm</code></a>),
+  (<a href="https://github.com/datastax/jvector/tree/4.1.0-rc.2/jvector-examples/yaml-configs/index-parameters/studies/ash-vs-pq-single-jvm"><code>studies/ash-vs-pq-single-jvm</code></a>),
   run by <code>benchyaml-play.sh</code>. One JVM builds the index, then queries it once with 8
   search workers at overquery 1. It is quicker and closer to an application that
   builds and serves in one process, but its queries run in the JVM that just built
@@ -1803,7 +1872,7 @@ output: CSV files and the tables it prints.</p>
 </ul>
 <h2 id="build-the-checkout">Build the checkout<a class="headerlink" href="#build-the-checkout" title="Permanent link">&para;</a></h2>
 <p>Use JDK 22 or later on Linux, with <code>numactl</code> and <code>lscpu</code>. Follow the
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-native/src/main/native/README.md">native prerequisites</a>, including the
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-native/src/main/native/README.md">native prerequisites</a>, including the
 compiler, Meson, Ninja and CMake. Native packaging fetches the pinned oneDNN
 source and includes the ASH add-on. ASH training also uses the installed
 BLAS/LAPACK provider; note which one you have, since a Java fallback trains
@@ -1930,9 +1999,9 @@ at the top of the script list every option.</p>
 <h2 id="run-a-case-in-one-jvm">Run a case in one JVM<a class="headerlink" href="#run-a-case-in-one-jvm" title="Permanent link">&para;</a></h2>
 <p><code>benchyaml-play.sh</code> rebuilds the checkout, then runs one recipe in a single JVM on
 one hardware thread of each physical core. Copy
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/bench-profiles/example.env"><code>bench-profiles/example.env</code></a> to
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/bench-profiles/example.env"><code>bench-profiles/example.env</code></a> to
 <code>bench-profiles/local/profile.env</code> and set the JDK, a working directory and the
-data directory (see the <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/bench-profiles/README.md">benchmark launcher</a>).</p>
+data directory (see the <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/bench-profiles/README.md">benchmark launcher</a>).</p>
 <div class="highlight"><pre><span></span><code><span class="nv">BENCH_RUN_CONFIG</span><span class="o">=</span>jvector-examples/yaml-configs/ash-pq/run-single-jvm.yml<span class="w"> </span><span class="nv">BENCH_ADAPTIVE</span><span class="o">=</span><span class="nb">true</span><span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>jvector-examples/benchyaml-play.sh<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>jvector-examples/yaml-configs/index-parameters/studies/ash-vs-pq-single-jvm/cohere-2bit-ash.yml
@@ -1944,7 +2013,7 @@ measured as in the study. Keep one search case per JVM: a second case would repe
 queries the first already ran, so its queries would no longer be cold.</p>
 <h2 id="what-is-measured">What is measured<a class="headerlink" href="#what-is-measured" title="Permanent link">&para;</a></h2>
 <p>The run configurations in
-<a href="https://github.com/datastax/jvector/tree/4.1.0-rc.1/jvector-examples/yaml-configs/ash-pq"><code>yaml-configs/ash-pq</code></a> select what BenchYAML
+<a href="https://github.com/datastax/jvector/tree/4.1.0-rc.2/jvector-examples/yaml-configs/ash-pq"><code>yaml-configs/ash-pq</code></a> select what BenchYAML
 measures and records.</p>
 <ul>
 <li><strong>Construction:</strong> BenchYAML's training, encoding, NVQ and graph-write timers.

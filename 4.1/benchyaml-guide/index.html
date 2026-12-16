@@ -540,6 +540,29 @@
   
   
     <li class="md-nav__item">
+      <a href="../streaming-indexes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Streaming index construction
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../fused-and-separated/" class="md-nav__link">
         
   
@@ -569,6 +592,29 @@
   
   <span class="md-ellipsis">
     Tuning construction and search
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-lifetime/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Query tables and search lifetime
     
   </span>
   
@@ -943,6 +989,29 @@
   
   <span class="md-ellipsis">
     Binary quantization (BQ)
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../aint8/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Affine INT8 graphs
     
   </span>
   
@@ -1915,21 +1984,21 @@ topology, search scoring determines how queries traverse that graph, and
 reranking optionally rescores the candidates.</p>
 <h2 id="configuration-files">Configuration files<a class="headerlink" href="#configuration-files" title="Permanent link">&para;</a></h2>
 <ul>
-<li><a href="https://github.com/datastax/jvector/tree/4.1.0-rc.1/jvector-examples/yaml-configs/index-parameters">Index parameters</a> describe
+<li><a href="https://github.com/datastax/jvector/tree/4.1.0-rc.2/jvector-examples/yaml-configs/index-parameters">Index parameters</a> describe
   construction and search for a dataset. Running BenchYAML with a dataset name
   loads <code>index-parameters/&lt;dataset&gt;.yml</code>, named exactly like the dataset and
   declaring it, or <code>default.yml</code> when the dataset has no file. Subdirectories
-  hold <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/yaml-configs/index-parameters/README.md">example pipelines</a>,
+  hold <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/yaml-configs/index-parameters/README.md">example pipelines</a>,
   such as in-memory graphs and in-memory builds flushed to fused on-disk graphs,
   and published studies. Run them by passing their paths to BenchYAML.</li>
-<li><a href="https://github.com/datastax/jvector/tree/4.1.0-rc.1/jvector-examples/yaml-configs/dataset-catalogs">Dataset catalogs</a> locate
+<li><a href="https://github.com/datastax/jvector/tree/4.1.0-rc.2/jvector-examples/yaml-configs/dataset-catalogs">Dataset catalogs</a> locate
   the base vectors, query vectors, and ground truth.
-  <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/yaml-configs/dataset-metadata.yml">Dataset metadata</a>
+  <a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/yaml-configs/dataset-metadata.yml">Dataset metadata</a>
   supplies the similarity function. Vector types come from the dataset.
   A dataset marked <code>is_int8: true</code> holds signed int8 vectors (unsigned <code>.bvecs</code> data such as
   SIFT1B must be converted first). Its cases use <code>type: onDisk</code>, compression <code>None</code>,
   <code>reranking.type: None</code> and <code>fusedGraph: [No]</code>, as the int8 files in <code>index-parameters</code> do.</li>
-<li><a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/yaml-configs/run-config.yml">Run configuration</a> selects
+<li><a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/yaml-configs/run-config.yml">Run configuration</a> selects
   which measurements to compute, how to measure them, and which to display or
   log; see <a href="#run-configuration">Run configuration</a>.</li>
 </ul>
@@ -1966,12 +2035,7 @@ Each <code>compression</code> list entry has a <code>type</code> and its own set
 <tr>
 <td><code>coldStartSize</code></td>
 <td>Integers ≥ 0</td>
-<td>Required with <code>streaming: Yes</code>, which it sweeps. <code>0</code> starts the index with the construction compressor's model. A positive count starts it cold; see <a href="#streaming-builds">Streaming builds</a>.</td>
-</tr>
-<tr>
-<td><code>trainWhileStreaming</code></td>
-<td><code>Yes</code>, <code>No</code></td>
-<td>Optional with <code>streaming: Yes</code>, swept. <code>Yes</code> lets a cold index train its first model, with the construction compressor's optimizer, once its sample holds 20 × the dimension vectors. <code>No</code> fixes a random projection after <code>coldStartSize</code> vectors instead. Defaults to <code>No</code>.</td>
+<td>Optional with <code>streaming: Yes</code> and ASH, PQ or AINT8 construction, swept; omitted means <code>[0]</code>. <code>0</code> starts the index with the construction compressor's model. A positive count starts it cold: it trains its own model once that many vectors have arrived (for PQ, at least the PQ <code>k</code>); see <a href="#streaming-builds">Streaming builds</a>. <code>None</code> streaming builds omit it or use <code>[0]</code>.</td>
 </tr>
 <tr>
 <td><code>writerMode</code></td>
@@ -2030,7 +2094,7 @@ Each <code>compression</code> list entry has a <code>type</code> and its own set
 </tr>
 <tr>
 <td><code>compression[].type</code></td>
-<td><code>None</code>, <code>ASH</code>, <code>PQ</code>, <code>BQ</code></td>
+<td><code>None</code>, <code>ASH</code>, <code>PQ</code>, <code>BQ</code>, <code>AINT8</code></td>
 <td>Selects the representation for construction scoring. <code>None</code> uses source vectors.</td>
 </tr>
 <tr>
@@ -2045,38 +2109,48 @@ Each <code>compression</code> list entry has a <code>type</code> and its own set
 </tr>
 <tr>
 <td><code>reranking.type</code></td>
-<td><code>None</code>, <code>FP32</code>, <code>NVQ</code></td>
-<td><code>FP32</code> rescores candidates with source vectors. <code>NVQ</code> rescores them with NVQ codes. <code>None</code> or omission skips reranking where the scorer and layout allow it.</td>
+<td><code>None</code>, <code>FP32</code>, <code>NVQ</code>, <code>AINT8</code></td>
+<td><code>FP32</code> rescores candidates with source vectors. <code>NVQ</code> rescores them with NVQ codes. <code>AINT8</code> (<code>onDisk</code> only) rescores them with Affine INT8 (AINT8) rows stored with each node, centered on the mean of 1,024 base vectors. <code>None</code> or omission skips reranking where the scorer and layout allow it.</td>
 </tr>
 </tbody>
 </table>
 <h3 id="streaming-builds">Streaming builds<a class="headerlink" href="#streaming-builds" title="Permanent link">&para;</a></h3>
 <p>A streaming case adds the base vectors one at a time, in file order, from one
 thread per construction worker, to an index that keeps no copy of the vectors,
-as a database's live index would. The case needs a single ASH <code>compression</code>
-entry. Searches use the codes the index built, whatever <code>search.compression</code>
-says, with the search case's query settings.</p>
+as a database's live index would. The case needs a single <code>compression</code>
+entry of type <code>ASH</code>, <code>PQ</code>, <code>AINT8</code> or <code>None</code>. Each defines how the index starts and what
+an insert does. Searches of an <code>inMemory</code> ASH, PQ or AINT8 index use the codes it
+built, whatever <code>search.compression</code> says, with the search case's query
+settings; a <code>None</code> index is searched with <code>search.compression</code>.</p>
 <ul>
-<li><strong>Warm start.</strong> With <code>coldStartSize: [0]</code> the index starts with the
-  construction compressor's model and encodes each vector as it arrives. Train
-  that model on a window with the ASH <code>trainingStart</code> and <code>trainingCount</code>
-  parameters to stand in for a model inherited from an earlier index.</li>
-<li><strong>Cold start.</strong> With a positive <code>coldStartSize</code> the index first builds and
-  searches its graph with exact scores, as an uncompressed index does. When its
-  first model is ready, trained with <code>trainWhileStreaming: [Yes]</code> or a random
-  projection without it, the index encodes the vectors it holds, rescores the
-  graph's edges with ASH scores and continues with ASH. While the first model
-  trains, inserts run on at most half the logical CPUs, so the training gets
-  the CPU it needs.</li>
-<li><strong>The flush.</strong> At the end, the build readies the index as a flush does: every
-  vector ends on the newest model.</li>
+<li><strong>ASH, PQ or AINT8, warm.</strong> With <code>coldStartSize: [0]</code> (or no <code>coldStartSize</code>) the
+  index starts with the construction compressor's model (for AINT8, its mean) and encodes each
+  vector as it arrives. Train that model on a window with the ASH
+  <code>trainingStart</code> and <code>trainingCount</code> parameters to stand in for a model handed
+  on from an earlier index.</li>
+<li><strong>ASH, PQ or AINT8, cold.</strong> With a positive <code>coldStartSize</code> the index starts as a
+  graph scored exactly from the source vectors. Once that many vectors have
+  arrived it trains its own model in the background on a sample of them,
+  encodes every vector and switches to its codes without rebuilding the graph,
+  while vectors keep arriving. Trainings of different indexes run one at a
+  time.</li>
+<li><strong>None.</strong> Each vector is added to the graph with exact scores.</li>
+<li><strong>The model is fixed</strong> for the life of the index; it is never retrained or
+  refined.</li>
+<li><strong>The flush.</strong> At the end, the build readies the index as a flush does: an
+  ASH, PQ or AINT8 index that never reached its training count trains its model there,
+  as a written index keeps its codes.</li>
 </ul>
 <p><code>inMemory</code> streaming indexes rerank from the source vectors, so <code>reranking</code> is
 <code>FP32</code> or <code>None</code>. <code>onDisk</code> streaming indexes are then written and reopened for
-search, with <code>fusedGraph: [No]</code>: the index's codes are stored beside it, and <code>NVQ</code> reranking is centered with the mean the
-index kept as vectors arrived, so writing reads each vector once. The console
-reports the streaming timeline, the insertion rate, how long fixing the first
-model held inserts and the memory the index holds. Build time covers insertion,
+search, with <code>fusedGraph: [No]</code>. An ASH, PQ or AINT8 index's codes are stored beside
+it and searched after reloading; a <code>None</code> index is searched with
+<code>search.compression</code>, as other <code>onDisk</code> builds are. <code>NVQ</code> reranking is centered
+with the mean the index kept as vectors arrived, so writing reads each vector
+once. The console
+reports the insertion rate and the memory the index holds; for ASH, PQ and AINT8, also
+how long publishing the codes held inserts, and for a cold index when its
+training started and finished. Build time covers insertion,
 the flush preparation and graph cleanup, plus writing for <code>onDisk</code>. With
 <code>useSavedIndexIfExists: Yes</code>, a saved streaming index is reused, with its
 codes, only by a case with the same streaming settings and insert threads, so
@@ -2133,7 +2207,7 @@ reports thread counts per case in the CSV.</p>
 </tr>
 <tr>
 <td><code>compression[].type</code></td>
-<td><code>None</code>, <code>ASH</code>, <code>PQ</code>, <code>BQ</code></td>
+<td><code>None</code>, <code>ASH</code>, <code>PQ</code>, <code>BQ</code>, <code>AINT8</code></td>
 <td>Selects the traversal representation. <code>None</code> scores source vectors.</td>
 </tr>
 <tr>
@@ -2262,9 +2336,9 @@ with <code>-Djvector.bench.runConfig=&lt;path&gt;</code>. Its sections, in order
 </table>
 <p>Named metrics under <code>console.metrics</code> and <code>logging.metrics</code> come in the categories
 <code>system</code>, <code>disk</code>, <code>construction</code> and <code>execution</code>. <a href="#results">Results</a> defines each one.</p>
-<p><a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/yaml-configs/run-config.yml">The default run configuration</a>
+<p><a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/yaml-configs/run-config.yml">The default run configuration</a>
 prints one short table for a first run.
-<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.1/jvector-examples/yaml-configs/run-config-larger-than-memory.yml">The larger-than-memory run configuration</a>
+<a href="https://github.com/datastax/jvector/blob/4.1.0-rc.2/jvector-examples/yaml-configs/run-config-larger-than-memory.yml">The larger-than-memory run configuration</a>
 measures queries that read the index from storage.</p>
 <h2 id="results">Results<a class="headerlink" href="#results" title="Permanent link">&para;</a></h2>
 <p>Each search case prints one console row per overquery and, with <code>logging</code>, appends one row to
@@ -2581,6 +2655,11 @@ D is the dataset dimension.</p>
 <td>Omitted</td>
 <td>Uses sign codes and Hamming scoring to approximate cosine similarity.</td>
 </tr>
+<tr>
+<td>AINT8 <code>meanSample</code></td>
+<td>Positive integer</td>
+<td>Affine INT8 (AINT8) rows are centered on the mean of this many evenly spaced base vectors, then each is quantized with its own offset and scale. Defaults to 1,024. AINT8 rows are never fused into the graph.</td>
+</tr>
 </tbody>
 </table>
 <p>NVQ reranking uses the built-in encoder settings. BenchYAML chooses the
@@ -2621,7 +2700,7 @@ disk search with NVQ reranking on a 768-dimensional dot-product dataset.</p>
 <p>For a source-vector memory case, select <code>inMemory</code>, use <code>None</code> compression in
 both sections, and omit the disk settings. Use <code>reranking.type: None</code> to
 measure search with traversal scores alone. For an index larger than memory,
-see the <a href="https://github.com/datastax/jvector/tree/4.1.0-rc.1/jvector-examples/yaml-configs/index-parameters/larger-than-memory">larger-than-memory example</a>.</p>
+see the <a href="https://github.com/datastax/jvector/tree/4.1.0-rc.2/jvector-examples/yaml-configs/index-parameters/larger-than-memory">larger-than-memory example</a>.</p>
 <h2 id="related-guides">Related guides<a class="headerlink" href="#related-guides" title="Permanent link">&para;</a></h2>
 <ul>
 <li><a href="../benchmarking/">How to run benchmarks</a> covers dataset setup and invocation.</li>
