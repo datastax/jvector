@@ -152,6 +152,7 @@ public class TestRetainedMemoryAccounting {
         verifyRequestedLayout();
         verifyBuffers();
         verifyPQStorage();
+        verifyBQStorage();
         verifyAint8Storage();
         verifyGraphs();
         verifyAshGraphs();
@@ -337,19 +338,37 @@ public class TestRetainedMemoryAccounting {
             }
             var pq = new ProductQuantization(books, 256, subspaces, null, KMeansPlusPlusClusterer.UNWEIGHTED);
             var mutable = new MutablePQVectors(pq);
+            MutableCompressedVectors<VectorFloat<?>> vectors = mutable;
             assertPQStorage(mutable, pq);
-            long emptyBytes = mutable.ramBytesUsed();
-            assertThrows(IllegalArgumentException.class, () -> mutable.setZero(-1));
-            assertThrows(IllegalArgumentException.class, () -> mutable.setZero(Integer.MAX_VALUE));
-            assertEquals(emptyBytes, mutable.ramBytesUsed());
+            long emptyBytes = vectors.ramBytesUsed();
+            assertThrows(IllegalArgumentException.class, () -> vectors.setZero(-1));
+            assertThrows(IllegalArgumentException.class, () -> vectors.setZero(Integer.MAX_VALUE));
+            assertEquals(emptyBytes, vectors.ramBytesUsed());
+            long singleChunkGrowth = 0;
             for (int ordinal : new int[]{0, 1023, 1024, 1023, 10240, 20480}) {
-                mutable.setZero(ordinal);
+                long before = vectors.ramBytesUsed();
+                long growth = (ordinal == 1024 || ordinal == 20480)
+                        ? vectors.encodeAndSet(ordinal, types.createFloatVector(codeSize))
+                        : vectors.setZero(ordinal);
+                assertEquals("PQ growth at ordinal " + ordinal, vectors.ramBytesUsed() - before, growth);
+                if (ordinal == 0) {
+                    assertTrue(growth > 0);
+                    singleChunkGrowth = growth;
+                } else if (ordinal == 1023) {
+                    assertEquals(0, growth);
+                } else if (ordinal == 1024) {
+                    assertEquals(singleChunkGrowth, growth);
+                } else {
+                    // Sparse writes past initial backing array allocate intervening chunks and expand the array.
+                    assertTrue(growth > singleChunkGrowth);
+                }
                 assertPQStorage(mutable, pq);
             }
-            long bytes = mutable.ramBytesUsed();
-            mutable.setZero(0); // Logical deletion/reuse does not free or allocate chunk capacity.
-            mutable.encodeAndSet(7, types.createFloatVector(codeSize));
-            assertEquals(bytes, mutable.ramBytesUsed());
+            long bytes = vectors.ramBytesUsed();
+            assertEquals(0, vectors.setZero(0)); // Logical deletion/reuse does not free or allocate chunk capacity.
+            assertEquals(0, vectors.encodeAndSet(7, types.createFloatVector(codeSize)));
+            assertEquals(0, vectors.encodeAndSet(5 * 1024, types.createFloatVector(codeSize)));
+            assertEquals(bytes, vectors.ramBytesUsed());
             assertPQStorage(mutable, pq);
 
             var full = types.createByteSequence(codeSize * 3);
@@ -381,15 +400,76 @@ public class TestRetainedMemoryAccounting {
         var pq = new ProductQuantization(new VectorFloat<?>[]{types.createFloatVector(256)},
                 256, new int[][]{{1, 0}}, null, KMeansPlusPlusClusterer.UNWEIGHTED);
         var mutable = new MutablePQVectors(pq);
+        MutableCompressedVectors<VectorFloat<?>> concurrentVectors = mutable;
+        long beforeConcurrent = concurrentVectors.ramBytesUsed();
         var workers = java.util.concurrent.Executors.newFixedThreadPool(4);
+        long reportedGrowth = 0;
         try {
-            var futures = new ArrayList<java.util.concurrent.Future<?>>();
-            for (int ordinal : new int[]{0, 15360, 9216, 3072}) futures.add(workers.submit(() -> mutable.setZero(ordinal)));
-            for (var future : futures) future.get();
+            var futures = new ArrayList<java.util.concurrent.Future<Long>>();
+            for (int ordinal : new int[]{0, 15360, 9216, 3072, 15361, 9217, 3073, 1}) {
+                futures.add(workers.submit(() -> ordinal % 2 == 0
+                        ? concurrentVectors.setZero(ordinal)
+                        : concurrentVectors.encodeAndSet(ordinal, types.createFloatVector(1))));
+            }
+            for (var future : futures) reportedGrowth += future.get();
         } finally {
             workers.shutdownNow();
         }
+        assertTrue(reportedGrowth > 0);
+        assertEquals(concurrentVectors.ramBytesUsed() - beforeConcurrent, reportedGrowth);
         assertPQStorage(mutable, pq);
+    }
+
+    /** MutableBQVectors storage: sparse writes independent of slot zero, overwrites and backing-array growth. */
+    private static void verifyBQStorage() throws Exception {
+        var types = VectorizationProvider.getInstance().getVectorTypeSupport();
+        var random = new Random(4127);
+        for (int dimension : new int[]{1, 64, 65, 128, 384}) {
+            var bq = new BinaryQuantization(dimension);
+            var mutable = new MutableBQVectors(bq);
+            MutableCompressedVectors<VectorFloat<?>> vectors = mutable;
+            assertEquals("BQ empty " + dimension, measured(mutable, Collections.emptySet()), vectors.ramBytesUsed());
+            long emptyBytes = vectors.ramBytesUsed();
+            var v = types.createFloatVector(dimension);
+            for (int d = 0; d < dimension; d++) v.set(d, (float) random.nextGaussian());
+            assertThrows(IllegalArgumentException.class, () -> vectors.encodeAndSet(-1, v));
+            assertThrows(IllegalArgumentException.class, () -> vectors.setZero(Integer.MAX_VALUE));
+            assertEquals(emptyBytes, vectors.ramBytesUsed());
+
+            // Nonzero ordinal first (slot zero remains null), then hole, overwrite, slot zero, and array growth.
+            long before = vectors.ramBytesUsed();
+            long firstGrowth = vectors.encodeAndSet(500, v);
+            assertTrue(firstGrowth > 0);
+            assertEquals(vectors.ramBytesUsed() - before, firstGrowth);
+            assertEquals("BQ sparse " + dimension, measured(mutable, Collections.emptySet()), vectors.ramBytesUsed());
+
+            before = vectors.ramBytesUsed();
+            long holeGrowth = vectors.setZero(100);
+            assertEquals(firstGrowth, holeGrowth);
+            assertEquals(vectors.ramBytesUsed() - before, holeGrowth);
+            assertEquals("BQ hole " + dimension, measured(mutable, Collections.emptySet()), vectors.ramBytesUsed());
+
+            before = vectors.ramBytesUsed();
+            assertEquals(0, vectors.setZero(500));
+            assertEquals(0, vectors.encodeAndSet(100, v));
+            assertEquals(before, vectors.ramBytesUsed());
+            assertEquals("BQ overwrite " + dimension, measured(mutable, Collections.emptySet()), vectors.ramBytesUsed());
+
+            before = vectors.ramBytesUsed();
+            long zeroSlotGrowth = vectors.encodeAndSet(0, v);
+            assertEquals(firstGrowth, zeroSlotGrowth);
+            assertEquals(vectors.ramBytesUsed() - before, zeroSlotGrowth);
+            assertEquals("BQ slot zero " + dimension, measured(mutable, Collections.emptySet()), vectors.ramBytesUsed());
+
+            for (int ordinal : new int[]{1024, 3000}) {
+                before = vectors.ramBytesUsed();
+                long growth = ordinal == 1024 ? vectors.encodeAndSet(ordinal, v) : vectors.setZero(ordinal);
+                assertTrue(growth > firstGrowth);
+                assertEquals(vectors.ramBytesUsed() - before, growth);
+                assertEquals("BQ expanded " + dimension + " at " + ordinal,
+                        measured(mutable, Collections.emptySet()), vectors.ramBytesUsed());
+            }
+        }
     }
 
     /** AINT8 quantization and growing rows: empty, then across chunk boundaries with zero rows and gaps. */
@@ -404,15 +484,36 @@ public class TestRetainedMemoryAccounting {
                 assertEquals("AINT8 model " + dimension + " " + vsf, measured(quantization, Collections.emptySet()),
                         quantization.ramBytesUsed());
                 var rows = new AffineInt8Vectors(quantization);
-                assertEquals("AINT8 rows empty " + dimension, measured(rows, Collections.emptySet()), rows.ramBytesUsed());
+                MutableCompressedVectors<VectorFloat<?>> vectors = rows;
+                assertEquals("AINT8 rows empty " + dimension, measured(rows, Collections.emptySet()), vectors.ramBytesUsed());
                 var v = types.createFloatVector(dimension);
                 for (int d = 0; d < dimension; d++) v.set(d, (float) random.nextGaussian());
                 var encoded = quantization.encode(v);
-                for (int ordinal : new int[]{0, 1, 1023, 1024, 1500, 3000}) {
-                    if (ordinal == 1500) rows.setZero(ordinal);
-                    else rows.set(ordinal, encoded);
+                long singleChunkGrowth = 0;
+                for (int ordinal : new int[]{0, 1, 1023, 1024, 1500, 3000, 20000, 10000, 0}) {
+                    long before = vectors.ramBytesUsed();
+                    if (ordinal == 1) {
+                        rows.set(ordinal, encoded);
+                        assertEquals(before, vectors.ramBytesUsed());
+                    } else {
+                        long growth = (ordinal == 1500 || ordinal == 20000)
+                                ? vectors.setZero(ordinal)
+                                : vectors.encodeAndSet(ordinal, v);
+                        assertEquals("AINT8 growth " + dimension + " at " + ordinal,
+                                vectors.ramBytesUsed() - before, growth);
+                        if (ordinal == 0 && singleChunkGrowth == 0) {
+                            assertTrue(growth > 0);
+                            singleChunkGrowth = growth;
+                        } else if (ordinal == 1024 || ordinal == 3000) {
+                            assertEquals(singleChunkGrowth, growth);
+                        } else if (ordinal == 20000) {
+                            assertTrue(growth > 17L * singleChunkGrowth);
+                        } else {
+                            assertEquals(0, growth);
+                        }
+                    }
                     assertEquals("AINT8 rows " + dimension + " up to " + ordinal,
-                            measured(rows, Collections.emptySet()), rows.ramBytesUsed());
+                            measured(rows, Collections.emptySet()), vectors.ramBytesUsed());
                 }
             }
         }

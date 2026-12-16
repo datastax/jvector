@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.quantization;
 
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.util.concurrent.atomic.AtomicInteger;
@@ -33,6 +34,8 @@ public class MutableBQVectors extends BQVectors implements MutableCompressedVect
     private static final float GROWTH_FACTOR = 1.5f;
     
     protected final AtomicInteger vectorCount;
+    // Written under the existing set lock, published to lock-free memory-limit readers.
+    private volatile long retainedBytes;
 
     /**
      * Construct a mutable BQVectors instance with the given BinaryQuantization.
@@ -43,35 +46,53 @@ public class MutableBQVectors extends BQVectors implements MutableCompressedVect
         super(bq);
         this.compressedVectors = new long[INITIAL_CAPACITY][];
         this.vectorCount = new AtomicInteger(0);
+        this.retainedBytes = RamUsageEstimator.shallowSizeOf(this)
+                + RamUsageEstimator.shallowSizeOf(bq)
+                + RamUsageEstimator.shallowSizeOf(vectorCount)
+                + RamUsageEstimator.shallowSizeOf(compressedVectors);
     }
 
     // Growth copies the array, so the store must happen under the same lock or a concurrent copy can drop it.
-    private synchronized void set(int ordinal, long[] encoded) {
+    private synchronized long set(int ordinal, long[] encoded) {
         if (ordinal < 0 || ordinal == Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Ordinal must be between 0 and Integer.MAX_VALUE - 1: " + ordinal);
         }
+        long growth = 0;
         if (ordinal >= compressedVectors.length) {
             int newCapacity = Math.max(ordinal + 1, (int)(compressedVectors.length * GROWTH_FACTOR));
             long[][] newVectors = new long[newCapacity][];
             System.arraycopy(compressedVectors, 0, newVectors, 0, compressedVectors.length);
+            growth += RamUsageEstimator.shallowSizeOf(newVectors)
+                    - RamUsageEstimator.shallowSizeOf(compressedVectors);
             compressedVectors = newVectors;
         }
+        long[] previous = compressedVectors[ordinal];
+        long previousBytes = previous == null ? 0 : RamUsageEstimator.sizeOf(previous);
+        long encodedBytes = encoded == null ? 0 : RamUsageEstimator.sizeOf(encoded);
+        growth += encodedBytes - previousBytes;
         compressedVectors[ordinal] = encoded;
+        retainedBytes += growth;
         vectorCount.accumulateAndGet(ordinal + 1, Math::max);
+        return growth;
     }
 
     @Override
-    public void encodeAndSet(int ordinal, VectorFloat<?> vector) {
-        set(ordinal, bq.encode(vector));
+    public long encodeAndSet(int ordinal, VectorFloat<?> vector) {
+        return set(ordinal, bq.encode(vector));
     }
 
     @Override
-    public void setZero(int ordinal) {
-        set(ordinal, new long[bq.compressedVectorSize() / Long.BYTES]);
+    public long setZero(int ordinal) {
+        return set(ordinal, new long[bq.compressedVectorSize() / Long.BYTES]);
     }
 
     @Override
     public int count() {
         return vectorCount.get();
+    }
+
+    @Override
+    public long ramBytesUsed() {
+        return retainedBytes;
     }
 }

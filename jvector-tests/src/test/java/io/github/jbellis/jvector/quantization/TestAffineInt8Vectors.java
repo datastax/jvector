@@ -358,6 +358,46 @@ public class TestAffineInt8Vectors extends RandomizedTest {
         }
     }
 
+    @Test
+    public void testRetainedByteGrowth() {
+        int dimension = 24;
+        var data = vectors(16, dimension, 1);
+        var quantization = quantization(data, dimension, VectorSimilarityFunction.DOT_PRODUCT);
+        MutableCompressedVectors<VectorFloat<?>> vectors = new AffineInt8Vectors(quantization);
+
+        // Initial write allocates chunk 0.
+        long before = vectors.ramBytesUsed();
+        long singleChunkGrowth = vectors.encodeAndSet(0, data.get(0));
+        assertTrue(singleChunkGrowth > 0);
+        assertEquals(vectors.ramBytesUsed() - before, singleChunkGrowth);
+
+        // Subsequent writes in the same chunk and overwrites reuse storage.
+        before = vectors.ramBytesUsed();
+        assertEquals(0, vectors.setZero(1));
+        assertEquals(0, vectors.encodeAndSet(1023, data.get(1)));
+        assertEquals(0, vectors.encodeAndSet(0, data.get(2)));
+        assertEquals(0, vectors.setZero(1023));
+        assertEquals(before, vectors.ramBytesUsed());
+
+        // Crossing a chunk boundary allocates one new chunk.
+        before = vectors.ramBytesUsed();
+        long nextChunkGrowth = vectors.encodeAndSet(1024, data.get(3));
+        assertEquals(singleChunkGrowth, nextChunkGrowth);
+        assertEquals(vectors.ramBytesUsed() - before, nextChunkGrowth);
+
+        // Sparse write past initial 16-chunk array allocates intervening chunks and expands the array.
+        before = vectors.ramBytesUsed();
+        long sparseGrowth = vectors.setZero(20 * 1024);
+        assertTrue(sparseGrowth > 19L * singleChunkGrowth);
+        assertEquals(vectors.ramBytesUsed() - before, sparseGrowth);
+
+        // Writing into an intervening chunk allocated by the sparse write returns zero.
+        before = vectors.ramBytesUsed();
+        assertEquals(0, vectors.encodeAndSet(10 * 1024, data.get(4)));
+        assertEquals(0, vectors.setZero(1024));
+        assertEquals(before, vectors.ramBytesUsed());
+    }
+
     /** Vectors added from many threads, past several chunk growths, are all stored as a single thread stores them. */
     @Test
     public void testConcurrentInserts() {
@@ -365,8 +405,11 @@ public class TestAffineInt8Vectors extends RandomizedTest {
         var data = vectors(n, dimension, 1);
         var quantization = quantization(data, dimension, VectorSimilarityFunction.DOT_PRODUCT);
         var codes = new AffineInt8Vectors(quantization);
-        IntStream.range(0, n).parallel().forEach(i -> codes.encodeAndSet(i, data.get(i)));
+        long beforeBytes = codes.ramBytesUsed();
+        long reportedGrowth = IntStream.range(0, n).parallel().mapToLong(i -> codes.encodeAndSet(i, data.get(i))).sum();
         assertEquals(n, codes.count());
+        assertTrue(reportedGrowth > 0);
+        assertEquals(codes.ramBytesUsed() - beforeBytes, reportedGrowth);
         byte[] row = new byte[quantization.rowBytes()];
         for (int i = 0; i < n; i += 97) {
             codes.getRow(i, row, 0);
