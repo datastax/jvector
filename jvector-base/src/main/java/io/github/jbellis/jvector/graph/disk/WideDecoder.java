@@ -22,6 +22,7 @@ import io.github.jbellis.jvector.graph.*;
 import io.github.jbellis.jvector.util.*;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
+import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
@@ -47,6 +48,7 @@ final class WideDecoder {
     private final long[] pairs;           // two-dimensional subspaces only: centroid (sub, c) packed at [sub * clusterCount + c]
     private final int[] codebookBase, sizes, offsets;
     private final float[] center;
+    private final VectorFloat<?>[] rowMajor; // without heap arrays: each subspace's codebook, row-major; else null
 
     private final ProductQuantization pqWide;   // null when the store holds raw vectors
     private final int dimension;
@@ -65,22 +67,22 @@ final class WideDecoder {
             codebooks = null;
             pairs = null;
             center = null;
+            rowMajor = null;
             return;
         }
         sizes = new int[m];
         offsets = new int[m];
         codebookBase = new int[m];
-        boolean flat = true, allPairs = true;
+        // getCodebookVector copies each codebook from the model's transposed layout, so it is called once per subspace
+        boolean flat = vectorTypeSupport.createFloatVector(0) instanceof FloatArray, allPairs = true;
         int total = 0, offset = 0;
         for (int sub = 0; sub < m; sub++) {
-            VectorFloat<?> codebook = pqWide.getCodebookVector(sub);
-            flat &= codebook instanceof FloatArray;
             sizes[sub] = pqWide.getSubvectorSize(sub);
             allPairs &= sizes[sub] == 2;
             offsets[sub] = offset;
             offset += sizes[sub];
             codebookBase[sub] = total;
-            total += codebook.length();
+            total += clusterCount * sizes[sub];
         }
         VectorFloat<?> globalCentroid = pqWide.getGlobalCentroid();
         flat &= globalCentroid == null || globalCentroid instanceof FloatArray;
@@ -112,10 +114,16 @@ final class WideDecoder {
                     center[i] = globalCentroid.get(i);
                 }
             }
+            rowMajor = null;
         } else {
             codebooks = null;
             pairs = null;
             center = null;
+            // the model keeps its codebooks transposed, so copy them once here and decode each centroid in one piece
+            rowMajor = new VectorFloat<?>[m];
+            for (int sub = 0; sub < m; sub++) {
+                rowMajor[sub] = pqWide.getCodebookVector(sub);
+            }
         }
     }
 
@@ -194,6 +202,16 @@ final class WideDecoder {
                 for (int i = 0; i < dimension; i++) {
                     out[i] += c[i];
                 }
+            }
+            return;
+        }
+        if (rowMajor != null) {
+            for (int sub = 0; sub < m; sub++) {
+                dst.copyFrom(rowMajor[sub], (codeBytes[sub] & 0xFF) * sizes[sub], offsets[sub], sizes[sub]);
+            }
+            VectorFloat<?> globalCentroid = pqWide.getGlobalCentroid();
+            if (globalCentroid != null) {
+                VectorUtil.addInPlace(dst, globalCentroid);
             }
             return;
         }

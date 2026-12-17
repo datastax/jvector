@@ -21,19 +21,26 @@ import io.github.jbellis.jvector.graph.GraphIndex;
 import io.github.jbellis.jvector.graph.PersistableGraphIndex;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
+import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
+import io.github.jbellis.jvector.graph.disk.feature.IndexSimilarity;
+import io.github.jbellis.jvector.graph.disk.feature.InlineAffineInt8Vectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.disk.feature.PageAlignment;
+import io.github.jbellis.jvector.graph.disk.feature.SeparatedByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedFeature;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedNVQ;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedVectors;
 import io.github.jbellis.jvector.management.CompressionType;
+import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 import org.agrona.collections.Int2IntHashMap;
 
 import java.io.IOException;
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -67,8 +74,6 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
     final GraphIndexFormat graphIndexFormat;
     /** Placement of base-layer records. */
     final L0Layout l0Layout;
-    /** The similarity function the header records, worked out once so that a disagreement is reported once. */
-    final RecordedSimilarity similarity;
     /** Why a requested page alignment was not applied, or null. */
     String alignmentNote;
     /** The compression type the header records; set by the builder. */
@@ -91,9 +96,9 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
         this.dimension = dimension;
 
         this.featureMap = graphIndexFormat.orderFeatures(features);
-        // Page alignment places records but adds no bytes to them, so it is not an inline feature.
+        // Header-only features, such as page alignment, add no bytes to records, so they are not inline features.
         this.inlineFeatures = this.featureMap.values().stream()
-                .filter(f -> !(f instanceof SeparatedFeature) && f.id() != FeatureId.PAGE_ALIGNMENT)
+                .filter(f -> !(f instanceof SeparatedFeature) && !f.id().isHeaderOnly())
                 .collect(Collectors.toList());
 
         long fusedFeaturesCount = this.inlineFeatures.stream().filter(Feature::isFused).count();
@@ -112,7 +117,6 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
         int recordBytes = L0Layout.recordBytes(inlineFeatures.stream().mapToInt(Feature::featureSize).sum(), graph.getDegree(0));
         var alignment = (PageAlignment) featureMap.get(FeatureId.PAGE_ALIGNMENT);
         this.l0Layout = alignment == null ? L0Layout.unaligned(recordBytes) : L0Layout.aligned(recordBytes, alignment.pageBytes());
-        this.similarity = RecordedSimilarity.forGraph(graph, featureMap, version >= 8);
     }
 
     /**
@@ -136,12 +140,16 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
      * @return the feature set
      */
     public Set<FeatureId> getFeatureSet() {
-        return featureMap.keySet();
+        // The similarity is written among the header's features but is a property of the index, not a feature.
+        if (!featureMap.containsKey(FeatureId.SIMILARITY)) return featureMap.keySet();
+        var features = EnumSet.copyOf(featureMap.keySet());
+        features.remove(FeatureId.SIMILARITY);
+        return features;
     }
 
     WriteContext createContext(long startOffset) {
         return new WriteContext(graph, ordinalMapper, featureMap, inlineFeatures, startOffset, headerSize, dimension, l0Layout,
-                similarity, compression);
+                compression);
     }
 
     long featureOffsetForOrdinal(long startOffset, int ordinal) {
@@ -161,7 +169,7 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
             Int2IntHashMap oldToNewMap = new Int2IntHashMap(-1);
             int nextOrdinal = 0;
             for (int i = 0; i < view.getIdUpperBound(); i++) {
-                if (graph.containsNode(i)) {
+                if (view.contains(0, i)) {
                     oldToNewMap.put(i, nextOrdinal++);
                 }
             }
@@ -220,53 +228,36 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
     public abstract static class Builder<K extends AbstractGraphIndexWriter<T>, T extends IndexWriter> implements PersistableGraphIndex.GraphIndexWriterBuilder {
         final GraphIndex graphIndex;
         final EnumMap<FeatureId, Feature> features;
-        /**
-         * The output the writer writes to. Set by the constructor when the caller supplies the output;
-         * otherwise opened by {@link #build()} with {@link #opener}, and null until then.
-         */
+        // null until build() for a builder that opens its own output (see openOutput)
         T out;
-        private final OutputOpener<T> opener;
         OrdinalMapper ordinalMapper;
         int version;
         int pageAlignment;
         CompressionType compressionType;
+        IndexSimilarity similarity;
 
         /**
-         * Opens the output for a builder that owns it, e.g. a file the builder was given by path.
-         *
-         * @param <T> the type of the output
-         */
-        @FunctionalInterface
-        protected interface OutputOpener<T> {
-            T open() throws IOException;
-        }
-
-        /**
-         * Constructs a Builder that writes to an output the caller supplies and owns.
+         * Constructs a Builder.
          * @param graphIndex the graph index
-         * @param out the output writer
+         * @param out the output writer, which the caller owns; or null for a builder that opens its own output
+         *            in {@link #build} (see {@link #openOutput}), so that a builder never built, or whose build is
+         *            refused, leaves nothing open
          */
         public Builder(GraphIndex graphIndex, T out) {
-            this(graphIndex, out, null);
+            this.graphIndex = graphIndex;
+            this.out = out;
+            this.features = new EnumMap<>(FeatureId.class);
+            this.version = OnDiskGraphIndex.CURRENT_VERSION;
         }
 
         /**
-         * Constructs a Builder that opens its own output when {@link #build()} is called, so that a
-         * builder that is never built, or whose {@code build()} fails, leaves nothing open. The writer
-         * that {@code build()} returns owns the output and closes it.
-         * @param graphIndex the graph index
-         * @param opener opens the output
+         * Opens the output of a builder constructed without one. {@link #build} calls it once the settings are
+         * checked, so a refused build opens no file.
+         * @return the output
+         * @throws IOException if the output cannot be opened
          */
-        protected Builder(GraphIndex graphIndex, OutputOpener<T> opener) {
-            this(graphIndex, null, opener);
-        }
-
-        private Builder(GraphIndex graphIndex, T out, OutputOpener<T> opener) {
-            this.graphIndex = graphIndex;
-            this.out = out;
-            this.opener = opener;
-            this.features = new EnumMap<>(FeatureId.class);
-            this.version = OnDiskGraphIndex.CURRENT_VERSION;
+        protected T openOutput() throws IOException {
+            throw new IllegalStateException("No output to write to");
         }
 
         /**
@@ -322,6 +313,31 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
         }
 
         /**
+         * Sets the similarity a version 7 index records, for a graph that does not know its own (one built with a
+         * caller's own {@link io.github.jbellis.jvector.graph.similarity.BuildScoreProvider} that does not say, or
+         * read from a file that does not record it). A graph that knows its similarity records that one, and this
+         * must agree with it. Earlier versions record no similarity.
+         *
+         * @param similarity the similarity of an index over float vectors
+         * @return this builder
+         */
+        public Builder<K, T> withSimilarity(VectorSimilarityFunction similarity) {
+            this.similarity = new IndexSimilarity(similarity);
+            return this;
+        }
+
+        /**
+         * As {@link #withSimilarity(VectorSimilarityFunction)}, for an index over int8 vectors.
+         *
+         * @param similarity the similarity of an index over int8 vectors
+         * @return this builder
+         */
+        public Builder<K, T> withSimilarity(ByteVectorSimilarityFunction similarity) {
+            this.similarity = new IndexSimilarity(similarity);
+            return this;
+        }
+
+        /**
          * Returns where in the file the index starts; page alignment counts pages from the start of the file.
          * @return the start offset, 0 for writers that always start at the beginning of their output
          */
@@ -330,7 +346,8 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
         }
 
         /**
-         * Adds a feature. Page alignment is set with {@link #withPageAlignment} instead.
+         * Adds a feature. Page alignment is set with {@link #withPageAlignment} instead, and the similarity is taken
+         * from the graph or set with {@link #withSimilarity}.
          * @param feature the feature
          * @return this builder
          */
@@ -338,6 +355,9 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
         public Builder<K, T> with(Feature feature) {
             if (feature.id() == FeatureId.PAGE_ALIGNMENT) {
                 throw new IllegalArgumentException("Use withPageAlignment instead of adding PAGE_ALIGNMENT directly");
+            }
+            if (feature.id() == FeatureId.SIMILARITY) {
+                throw new IllegalArgumentException("The similarity is taken from the graph or set with withSimilarity");
             }
             features.put(feature.id(), feature);
             return this;
@@ -379,8 +399,12 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
                 dimension = ((NVQ) features.get(FeatureId.NVQ_VECTORS)).dimension();
             } else if (features.containsKey(FeatureId.SEPARATED_VECTORS)) {
                 dimension = ((SeparatedVectors) features.get(FeatureId.SEPARATED_VECTORS)).dimension();
+            } else if (features.containsKey(FeatureId.SEPARATED_BYTE_VECTORS)) {
+                dimension = ((SeparatedByteVectors) features.get(FeatureId.SEPARATED_BYTE_VECTORS)).dimension();
             } else if (features.containsKey(FeatureId.SEPARATED_NVQ)) {
                 dimension = ((SeparatedNVQ) features.get(FeatureId.SEPARATED_NVQ)).dimension();
+            } else if (features.containsKey(FeatureId.INLINE_AINT8_VECTORS)) {
+                dimension = ((InlineAffineInt8Vectors) features.get(FeatureId.INLINE_AINT8_VECTORS)).dimension();
             } else {
                 throw new IllegalArgumentException("Inline or separated vector feature must be provided");
             }
@@ -388,7 +412,19 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
             if (ordinalMapper == null) {
                 ordinalMapper = new OrdinalMapper.MapMapper(sequentialRenumbering(graphIndex));
             }
+            // Versions before 4 record no id upper bound: a reader takes it to be the node count, so a gap would
+            // hide the nodes numbered past it.
+            if (version < 4 && ordinalMapper.maxOrdinal() + 1 > graphIndex.size(0)) {
+                throw new IllegalArgumentException(String.format(
+                        "Version %d cannot store gaps in the ordinal space: the mapper's ordinals [0..%d] exceed the"
+                        + " graph's %d nodes. Use version 4 or later, or a mapper without gaps",
+                        version, ordinalMapper.maxOrdinal(), graphIndex.size(0)));
+            }
             // Recomputed on every build, so a builder can be built again.
+            features.remove(FeatureId.SIMILARITY);
+            if (format.supportsFeature(FeatureId.SIMILARITY)) {
+                features.put(FeatureId.SIMILARITY, recordedSimilarity());
+            }
             features.remove(FeatureId.PAGE_ALIGNMENT);
             String note = null;
             if (pageAlignment > 0) {
@@ -414,25 +450,64 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
                 }
             }
             var compression = RecordedCompression.forWriter(compressionType, features, version);
-            if (opener != null) {
-                out = opener.open();
-            }
+            boolean opened = out == null;
+            if (opened) out = openOutput();
+            K writer;
             try {
-                K writer = reallyBuild(dimension);
-                writer.alignmentNote = note;
-                writer.compression = compression;
-                return writer;
+                writer = reallyBuild(dimension);
             } catch (IOException | RuntimeException | Error e) {
                 // An output the caller supplied is the caller's to close
-                if (opener != null) {
+                if (opened) {
                     try {
                         out.close();
-                    } catch (IOException closeFailure) {
-                        e.addSuppressed(closeFailure);
+                    } catch (IOException closing) {
+                        e.addSuppressed(closing);
                     }
+                    out = null;
                 }
                 throw e;
             }
+            writer.alignmentNote = note;
+            writer.compression = compression;
+            return writer;
+        }
+
+        /**
+         * The similarity the index records: the graph's own, or the one set with {@link #withSimilarity}, which must
+         * agree with it and with the kind of vectors the index stores.
+         */
+        private IndexSimilarity recordedSimilarity() {
+            var graphSimilarity = graphIndex.similarityFunction() != null
+                    ? new IndexSimilarity(graphIndex.similarityFunction())
+                    : graphIndex.byteSimilarityFunction() != null
+                            ? new IndexSimilarity(graphIndex.byteSimilarityFunction()) : null;
+            if (graphSimilarity != null && similarity != null && !graphSimilarity.equals(similarity)) {
+                throw new IllegalArgumentException("The graph was built for similarity " + graphSimilarity
+                        + ", not " + similarity);
+            }
+            var recorded = graphSimilarity != null ? graphSimilarity : similarity;
+            if (recorded == null) {
+                throw new IllegalArgumentException("A version " + version + " index records its similarity, and this"
+                        + " graph does not know its own: set it with withSimilarity");
+            }
+            boolean byteVectors = features.containsKey(FeatureId.INLINE_BYTE_VECTORS)
+                    || features.containsKey(FeatureId.SEPARATED_BYTE_VECTORS);
+            if (byteVectors != (recorded.byteSimilarityFunction() != null)) {
+                throw new IllegalArgumentException("An index over " + (byteVectors ? "int8" : "float")
+                        + " vectors cannot record similarity " + recorded);
+            }
+            // The index's similarity governs everything in it; a model that records its own must agree.
+            var fusedASH = (FusedASH) features.get(FeatureId.FUSED_ASH);
+            if (fusedASH != null && fusedASH.getASH().similarityFunction() != recorded.similarityFunction()) {
+                throw new IllegalArgumentException("The index's similarity is " + recorded + ", but its fused ASH"
+                        + " model was trained for " + fusedASH.getASH().similarityFunction());
+            }
+            var aint8 = (InlineAffineInt8Vectors) features.get(FeatureId.INLINE_AINT8_VECTORS);
+            if (aint8 != null && aint8.getQuantization().similarityFunction() != recorded.similarityFunction()) {
+                throw new IllegalArgumentException("The index's similarity is " + recorded + ", but its inline AINT8"
+                        + " rows were quantized for " + aint8.getQuantization().similarityFunction());
+            }
+            return recorded;
         }
 
         /**

@@ -22,30 +22,24 @@ If you only read one thing, read this!
   signatures that took or returned `ImmutableGraphIndex` (for example `new GraphSearcher(graph)`,
   `GraphSearcher.getView()`, `OnDiskGraphIndex.write`, and the graph writer builders) now use `GraphIndex`.
   Classes compiled against 4.0.x will fail to link.
-- **`StreamingASHIndex.queryPreparer()` returns `Optional<QueryPreparer>`** instead of a nullable `QueryPreparer`
-  (experimental). `StreamingASHIndex` is now a graph index (see below), and `GraphIndex.queryPreparer()` returns
-  `Optional`. Replace a null check with `queryPreparer().orElse(null)` or `ifPresent`.
 
 ## On-disk format version 8
-- Version 8 records the index's similarity function in the header: the float function (`VectorSimilarityFunction`)
-  for float graphs, or the byte function (`ByteVectorSimilarityFunction`) for int8 graphs, or none when the graph
-  was built with a custom score provider that names none. A fused ASH graph records its model's function.
-- Version 8 also records the compression of the codes the graph is searched with (`CompressionType`): PQ or ASH
+- Version 8 records the compression of the codes the graph is searched with (`CompressionType`): PQ or ASH
   for fused codes, automatically; for codes stored beside the graph, the type declared with the new
   `withCompressionType(type)` on the graph writer builders (`NONE` for a graph searched with its stored vectors
   alone). Undeclared, it is unknown. `OnDiskGraphIndex.compressionType()` reports it, also inferring fused codes in
   older files. A declared type needs version 8 and must agree with any fused codes, or `build()` throws
   `IllegalArgumentException`.
-- The header grows by 12 bytes; otherwise a version 8 file has the version 7 layout.
+- The header grows by 4 bytes; otherwise a version 8 file has the version 7 layout, and records its similarity
+  as version 7 does (`FeatureId.SIMILARITY`, see below).
 - `OnDiskGraphIndex.CURRENT_VERSION`, the default for the graph writer builders, `OnDiskGraphIndexCompactor` and
   `CompressedVectors.write(out)`, is now 8. A version passed with `withVersion` is honored.
-- JVector 4.0.x reads formats up to 6 and 4.1.0-rc.1 up to 7; both reject version 8 files. To keep a rollback
+- JVector 4.0.x reads formats up to 6, and 4.1.0-rc.1 and 4.1.0-rc.2 up to 7; they reject version 8 files. To keep a rollback
   possible, pass `withVersion(7)` (or 6 for 4.0.x) until every reader runs this release.
-- Files written before version 8 load and search exactly as before. They record no function (except fused ASH
-  files, through their model), so `similarityFunction()` is empty for them and they are searched with an explicit
-  function, as before.
-- `OnDiskGraphIndexCompactor` reads sources of versions 2 to 8 and records the function it was constructed with.
-  A source that recorded a different function is compacted anyway, with a warning. New constructors that take no
+- Files written before version 8 load and search exactly as before; their compression type is unknown unless they
+  have fused codes.
+- `OnDiskGraphIndexCompactor` reads sources of versions 2 to 8 and, from version 7, records the function it was
+  constructed with. A source that recorded a different function is compacted anyway, with a warning. New constructors that take no
   function (`(sources, liveNodes, executor)` and `(sources, sourceCompressed, liveNodes, executor)`) compact by the
   function the sources record, and throw `IllegalArgumentException` if one records none or they disagree. Compressed
   vectors given for a source that records another compression type are compacted with a warning by the existing
@@ -54,18 +48,35 @@ If you only read one thing, read this!
   `NONE`.
 
 ## On-disk format version 7
-- Version 7 of the on-disk graph format adds three features: fused ASH (`FeatureId.FUSED_ASH`), ASH codes
+- Version 7 of the on-disk graph format adds five features: fused ASH (`FeatureId.FUSED_ASH`), ASH codes
   stored in the graph alongside each node's neighbors; page alignment (`FeatureId.PAGE_ALIGNMENT`),
-  written only when a graph writer builder is given `withPageAlignment(pageBytes)`; and inline int8
+  written only when a graph writer builder is given `withPageAlignment(pageBytes)`; inline int8
   vectors (`FeatureId.INLINE_BYTE_VECTORS`), each node's byte vector stored inline, one byte per
-  dimension. It also stores the largest vector length that adaptive dot-product stopping needs: one float
+  dimension; separated int8 vectors (`FeatureId.SEPARATED_BYTE_VECTORS`), the byte vectors stored
+  apart from the node records; and inline Affine INT8 rows (`FeatureId.INLINE_AINT8_VECTORS`), for reranking. It also stores the largest vector length that adaptive dot-product stopping needs: one float
   at the end of each serialized PQ model, and of the inline-vector and separated-vector feature headers.
   The inline int8 header stores it too, as the largest length of the stored byte vectors; nothing reads it
   yet, and int8 adaptive stopping, when added, must map it through int8 scores rather than the float rule.
-  Otherwise a version 7 file has the version 6 layout. ASH models (`AsymmetricHashing`, `ASHVectors`) also
+  Every version 7 index also records its similarity in its header (`FeatureId.SIMILARITY`, a float or
+  int8 similarity; node records hold nothing), which the index exposes as `similarityFunction()` (or
+  `byteSimilarityFunction()`), not among its features. Otherwise a version 7 file has the version 6 layout. ASH models (`AsymmetricHashing`, `ASHVectors`) also
   require version 7 or later when they are written or loaded. A model stores its similarity and, for
   `EUCLIDEAN`, a scale unit (8 bytes in all); ASH models written before these fields existed cannot be
   loaded.
+- The similarity is a property of the index. A graph knows the one it was built with (from its build score
+  provider; `bqBuildScoreProvider(similarity, codes)` says it for BQ). A version 7 writer records it, or the
+  one given with `withSimilarity` for a graph that does not know its own (a caller's own
+  `BuildScoreProvider` that does not override `similarityFunction()`), and rejects a version 7 index without
+  one, a different one, or a fused ASH model trained for another. Loading reads it; a version 7 file without
+  it is rejected. An index written before version 7 records none: open it with
+  `OnDiskGraphIndex.load(readers, similarity)` to give it one, or with `load(readers)` to keep choosing it per
+  call as before. Rerankers, approximate score functions and `GraphSearcher.search` have overloads without a
+  similarity that use the index's. Given a similarity other than the index's, they and a `GraphSearcher` whose
+  score provider names another log a warning (once per graph, or once per process for static searches and score
+  providers) and score by the one given, as in 4.0: some mismatches are deliberate, such as COSINE over a
+  DOT_PRODUCT graph of unit vectors. Fused ASH scorers still reject a mismatch. A search that stops adaptively
+  measures distance by the similarity it scores with. The compactor warns about sources that record another
+  similarity than its own, and a version 7 output records its own.
 - Dot-product searches over indexes and PQ models written before version 7 stop by the standard rule,
   since their largest vector length is unknown; rewriting them at version 7 does not change that for codes
   encoded before, so a PQ model loaded from an older format keeps it unknown.
@@ -74,7 +85,7 @@ If you only read one thing, read this!
 - To keep a rollback to 4.0.x possible, pass the version explicitly until every reader runs 4.1:
   `withVersion(6)` on graph writer builders and `write(out, 6)` for compressors and compressed vectors.
   Versions 6 and below still write inline vectors, NVQ, separated vectors and fused PQ exactly as before,
-  and 4.0.x reads them. A version 6 writer rejects fused ASH, page alignment and inline int8 vectors, and
+  and 4.0.x reads them. A version 6 writer rejects fused ASH, page alignment, int8 vectors (inline or separated) and inline AINT8 rows, and
   ASH models reject version 6.
 - `OnDiskGraphIndexCompactor` writes `CURRENT_VERSION` by default; pass `withVersion(6)` to keep a rollback
   to 4.0.x possible (its compressed sidecar is written at the same version). It does not compact page-aligned
@@ -85,6 +96,14 @@ If you only read one thing, read this!
   native FP16, FP32 and INT8 query projection and bounded queued query execution. See
   [ASH configuration and defaults](docs/ash-configuration.md) and
   [Integrating ASH queries into a database](docs/ash-query-integration.md).
+- Streaming indexes for every vector type, built and searched while vectors arrive from any number of
+  threads: `StreamingExactIndex` (full precision and int8), `StreamingPQIndex` and `StreamingASHIndex`, behind
+  the `StreamingIndex` interface. Each holds no copy of the vectors; a source that implements
+  `InPlaceVectorValues` is scored where its vectors are stored. See
+  [Streaming index construction](docs/streaming-indexes.md).
+- Affine INT8 (AINT8) vectors (experimental): `AffineInt8Quantization` and `AffineInt8Vectors` for bulk builds, a streaming
+  `StreamingAffineInt8Index`, rows kept beside an on-disk graph, and inline AINT8 rows (format 7) that rerank
+  PQ or ASH codes. See [Affine INT8 graphs](docs/aint8.md).
 - `AsymmetricHashing.setQueryOptions(ASHQueryProjection, maxBatchSize)` sets a model's query projection
   precision and batch size in code; the `jvector.ash.queryProjection` and `jvector.ash.queryBatchSize`
   properties remain the defaults.
@@ -170,7 +189,7 @@ If you only read one thing, read this!
   stores its vectors (an `OnDiskGraphIndex` with inline or NVQ vectors) by the similarity function it records,
   without building a score provider: with fused PQ or fused ASH it traverses with those codes and reranks the best
   `rerankK` with the stored vectors, otherwise it scores with the stored vectors. It throws `IllegalStateException`
-  on an in-memory graph, on a file that records no function (written before version 8), and on a searcher created
+  on an in-memory graph, on a file that records no function (written before version 7 and opened without one), and on a searcher created
   from a view. `GraphSearcher.search(query, topK, rerankK, similarityFunction, acceptOrds)` does the same with a
   function you pass, and is the way to search older files; for the same function and `rerankK` both return the same
   results as building that score provider by hand. `GraphIndex.ScoringView.hasApproximateScores()` (default
@@ -185,17 +204,14 @@ If you only read one thing, read this!
   ```
 - **Indexes know their similarity function.** `Index.similarityFunction()` (and `byteSimilarityFunction()` for
   int8) report the function an index was built with: for an in-memory graph, its build score provider's; for an
-  on-disk graph, the one its file records (version 8). `IndexSearcher.search` scores by it, so a search can't use a
-  function the index wasn't built for. The default implementations return empty.
+  on-disk graph, the one its file records (version 7 and later) or was opened with. `IndexSearcher.search` scores by
+  it, so a search can't use a function the index wasn't built for. They return null when the index doesn't know
+  one, as do the default implementations.
 - **Query preparation for every on-disk layout.** `GraphIndex.queryPreparer()` returns a `QueryPreparer` for
-  version 8 graphs with fused PQ, NVQ or inline vectors, as it already did for fused ASH: preparing a query once
+  graphs that know their similarity with fused PQ, NVQ or inline vectors, as it already did for fused ASH: preparing a query once
   computes fused PQ's lookup table and NVQ's per-query state, and `ScoringView.scoreProviderFor(prepared, rerank)`
   binds it to a view. Prepared and unprepared searches return the same results. It is empty for files that record
   no function and for int8 graphs.
-- **`StreamingASHIndex` is a graph index** (experimental). It implements the new `ASHGraphIndex`, a
-  `PersistableGraphIndex`: its views score with its ASH codes and rerank from the caller's vectors, its searcher
-  supports `search(query, topK, rerankK, acceptOrds)`, and it is written as its graph is (call `prepareForFlush()`
-  and `builder().cleanup()` first).
 - **Experimental:** recipes and IVF are marked `@Experimental`. `HnswRecipe.DEFAULT` is defined (it restates the
   builder's defaults) and can be applied with `HnswIndexBuilder.applyRecipe`; the other recipes, and
   `IvfIndexBuilder.build()`, throw `UnsupportedOperationException` until their values and implementation exist.
@@ -278,8 +294,8 @@ Differences to be aware of:
 These still work; each `@deprecated` note names the replacement.
 
 - `GraphSearcher.search(query, topK, rerankK, similarityFunction, acceptOrds)`: use `search(query, topK, rerankK,
-  acceptOrds)`, which scores by the function the graph records. Files written before version 8 record none and keep
-  using the deprecated method.
+  acceptOrds)`, which scores by the function the graph records. Files written before version 7 record none; open
+  them with `OnDiskGraphIndex.load(readers, similarity)`, or keep using the deprecated method.
 - `FusedPQ.approximateScoreFunctionFor(query, similarityFunction, view, reranker)`,
   `FusedASH.approximateScoreFunctionFor(query, similarityFunction, view, reranker)` and
   `NVQ.rerankerFor(query, similarityFunction, source)`: search with `search(query, topK, rerankK, acceptOrds)`, or
@@ -305,6 +321,27 @@ These still work; each `@deprecated` note names the replacement.
   count of 0 or less means "use all available processors".
 
 ## Behavior changes
+- `StreamingASHIndex` (experimental, new in the 4.1 release candidates) now trains its model once, at
+  `Options.trainingCount` vectors (10 times the dimension by default), and keeps it for the life of the
+  index; to use a newer model, start the next index with `withModel`, which takes the model's similarity as
+  the index's own. `StreamingPQIndex.model()` returns a `StreamingPQIndex.Model` of the codebooks and the
+  similarity, and `withModel` takes one in place of the codebooks and a similarity. Removed with in-index retraining:
+  `Options.coldStartSize`, `reservoirSize`, `train`, `trainAfter`, `retrainGrowth`, `reencodePerInsert` and
+  `insertsWhileTraining`, and the methods `retrain`, `trainNextModel`, `finishModelChange`,
+  `isChangingModel`, `vectorsAtLastTraining` and `reservoir`; `firstModelPauseNanos` is now
+  `publishPauseNanos`. `prepareForFlush` no longer trains; set `Options.finishModelAtFlush` for an index that
+  should train at flush when it never reached its training count.
+- `MutableASHVectors` (experimental, new in the 4.1 release candidates) holds codes of one model, the one it is
+  created with. Removed with model changes: `addModel`, `useModel`, `currentModel`, `model(int)`, `pageModel`,
+  `isPageComplete`, `reencodePage`, `rebuild`, `rebuildQuiesced`, `PageRebuild`, `reencodedMissing`,
+  `modelsInUse` and `modelOf`. `buildScoreProvider` no longer takes the vectors.
+- BenchYAML streaming builds use the streaming indexes: `StreamingASHIndex`, `StreamingPQIndex` and
+  `StreamingExactIndex`. `coldStartSize` now starts PQ as well as ASH indexes cold, and is optional for both.
+  Removed: `trainWhileStreaming` (a cold index always trains at its count) and `refineAfter` (an index keeps one
+  model for its life).
+- On Java 20, JVector now uses its scalar provider instead of the Panama Vector API: Java 20's compiler
+  miscompiles some vector operations, which crashed the JVM. Java 21 and newer are unchanged. Java 20 reached end
+  of life in 2023.
 - `ramBytesUsed()` now counts caches created after loading, so its value can grow while an index is open;
   see [Retained memory accounting](docs/retained-memory-accounting.md).
 - Saved (immutable) PQ vectors no longer build a scoring table per similarity function for graph-construction
@@ -320,6 +357,20 @@ These still work; each `@deprecated` note names the replacement.
   overflow, more when many nodes are stranded. To turn it off, set `-Djvector.reconnectOrphans=false`, or call
   `GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)` before creating a builder. This setting is
   experimental.
+- `ProductQuantization` keeps its codebooks only in the transposed layout its query tables read, so a model holds one
+  copy instead of two ([#869](https://github.com/datastax/jvector/pull/869)). `getCodebookVector(m)` now returns a
+  new copy of that subspace's codebook on each call.
+- PQ and fused-PQ score functions now borrow their query table (and fused neighbor codes) for one search instead
+  of keeping one per model per thread, so these buffers follow the open searches rather than the indexes each thread
+  has searched ([#870](https://github.com/datastax/jvector/pull/870)). A `SearchScoreProvider` passed to
+  `GraphSearcher.search` or `GraphIndexBuilder.addGraphNode` belongs to that search until it ends:
+  `GraphSearcher.endSearch()`, the searcher's next search with another provider, or `close()`. Its score functions
+  must not be used afterwards: a search or resume started with one throws `IllegalStateException`. The search and its
+  resumes must run on the thread that started it; ending it on another thread is safe but leaves its buffers to the
+  garbage collector.
+  Callers that keep a search open for `resume` should call `endSearch()` when done; code that uses a PQ score function
+  outside a `GraphSearcher` should call `ScoreFunction.release()` when done, or each call allocates a new table. See
+  [Query tables and search lifetime](docs/search-lifetime.md) for before-and-after examples.
 
 # Upgrading from 3.0.x to 4.0.x
 

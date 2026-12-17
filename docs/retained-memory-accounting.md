@@ -17,8 +17,14 @@ a loop over its subspaces).
   includes it and `nativeBytesUsed()` reports that part, for the index, the `FusedASH`
   feature and the model. See [Native ASH](native-ash-preparation.md#retained-memory-accounting).
 
-Not counted: per-thread scratch, the caller's reader supplier, JVM-global objects, and
-memory-mapped file pages or the OS page cache, which are not Java heap.
+- **Graph builders and streaming indexes:** the graph, in-progress inserts, and the scratch
+  each inserting or searching thread keeps for the life of the builder or index (its
+  searcher and neighbor arrays). A streaming index also counts its running means, its model,
+  and codes being encoded before they are published.
+
+Not counted: small fixed per-thread buffers shared by all indexes, the caller's reader
+supplier, JVM-global objects, and memory-mapped file pages or the OS page cache, which are
+not Java heap.
 
 Totals can grow after loading, as caches are created on first use. A caller that adds a
 total when it opens an index and subtracts it at close must subtract the value it added,
@@ -30,6 +36,13 @@ Totals match the JVM's measured sizes exactly, except fixed per-index metadata, 
 estimated within 256 bytes and does not grow with the index, and the Java handles of an
 ASH model's native segments, estimated within 512 bytes per model. Immutable PQ chunks that
 share backing storage are each charged for it, so those totals can err high.
+
+A streaming index's `add()` reports the heap each insert adds, and recounts memory allocated
+outside inserts (a model, codes, per-thread scratch) on a schedule of inserts: ordinals 0 to 7,
+then four per doubling (8, 10, 12, 14, 16, 20, ...) up to 4096, then every 4096th. Per-thread
+scratch and the graph's fixed overhead are charged at twice their size when recounted, since their
+arrays grow by doubling, so the sum of `add()` errs high, never low, by at most one such charge.
+`ramBytesUsed()` is always the exact current figure.
 
 Sizes follow the running JVM's object layout (compressed or wide references and class
 pointers, compact headers, object alignment). No `sun.misc.Unsafe`, Java agent or

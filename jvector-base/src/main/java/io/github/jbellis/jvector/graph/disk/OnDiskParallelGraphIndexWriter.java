@@ -225,13 +225,15 @@ public class OnDiskParallelGraphIndexWriter extends RandomAccessOnDiskGraphIndex
         private ExecutorService parallelExecutor = null;
         private int parallelBatchSize = ParallelGraphWriter.DEFAULT_RECORDS_PER_BATCH;
 
-        /**
-         * Writes to the file at {@code outPath}, which is opened (and created if needed) by
-         * {@link #build()}, not here; the writer that {@code build()} returns closes it.
-         */
+        /** Writes to {@code outPath}, which {@link #build} opens once it has checked the settings. */
         public Builder(GraphIndex graphIndex, Path outPath) throws FileNotFoundException {
-            super(graphIndex, () -> new BufferedRandomAccessWriter(outPath));
+            super(graphIndex, null);
             this.filePath = outPath;
+        }
+
+        @Override
+        protected RandomAccessWriter openOutput() throws IOException {
+            return new BufferedRandomAccessWriter(filePath);
         }
 
         /**

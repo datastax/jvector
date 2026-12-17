@@ -19,6 +19,7 @@ package io.github.jbellis.jvector.util;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 /**
  * The standard {@link ThreadLocal} appears to be designed to be used with relatively
@@ -51,6 +52,13 @@ public abstract class ExplicitThreadLocal<U> implements AutoCloseable {
     }
 
     protected abstract U initialValue();
+
+    /** The sum of {@code size} over every thread's value; a value being created meanwhile may be missed. */
+    public long sum(ToLongFunction<? super U> size) {
+        long total = 0;
+        for (U value : map.values()) total += size.applyAsLong(value);
+        return total;
+    }
 
     /**
      * Invoke the close() method on all AutoCloseable values in the map, and then clear the map.

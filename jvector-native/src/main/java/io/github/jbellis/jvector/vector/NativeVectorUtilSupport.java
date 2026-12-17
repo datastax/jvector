@@ -73,28 +73,110 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
         }
     }
 
-    // The bulk kernels inherited from the Panama provider would not reproduce the native single-pair results, so
-    // score one pair at a time with the native kernels.
+    // Bulk scoring: two targets per downcall, with native kernels that are bit-identical to the single-pair ones
+    // (they share the loads of q, not the arithmetic), so results do not depend on how a caller groups its targets.
+    // An odd last target goes through the single-pair kernel. VectorUtil has checked the lengths.
+    //
+    // Two targets, not four: the kernel takes three pointers and returns both scores packed in a long, which keeps
+    // the JDK's downcall stub under C2's inlining limit (FreqInlineSize, 325 bytes). Once it inlines, the fresh heap
+    // segments below are scalar-replaced, as in the single-pair methods, so keep each MemorySegment.ofArray inside
+    // the call expression. More pointers make a stub that does not inline, and its segments are then allocated on
+    // every call. See the comment above the _x2 kernels in jvector_simd_kernels.cpp. Do not use
+    // MemorySegmentVectorFloat.get() instead: it caches a view on the vector, which for a freshly read target is a
+    // 72-byte allocation that then stays with the vector.
+    //
+    // Short vectors on AVX-512 keep single-pair calls: a 512-bit register covers a 128-float vector in eight loads,
+    // leaving the shared q loads little to save, and there native single-pair scoring already matches Panama.
+
+    /** Longest vector that keeps single-pair calls on AVX-512. */
+    private static final int AVX512_SINGLE_PAIR_MAX_LENGTH = 128;
+
+    /**
+     * Whether the native library selected an AVX-512 tier (avx3 or avx3_*). A holder class, so that the library is
+     * asked only when bulk scoring first runs, not when this class is constructed, and C2 treats the answer as a
+     * constant.
+     */
+    private static final class Avx512 {
+        static final boolean SELECTED = NativeSimdOps.jvector_simd_get_active_isa()
+                .reinterpret(Long.MAX_VALUE).getString(0).startsWith("avx3");
+    }
+
+    /** Whether bulk scoring of vectors of this length goes pair by pair. */
+    private static boolean singlePair(int length) {
+        return length <= AVX512_SINGLE_PAIR_MAX_LENGTH && Avx512.SELECTED;
+    }
 
     @Override
     public void dotProduct(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
-        for (int i = 0; i < count; i++) {
+        float[] qa = array(q);
+        int i = 0;
+        if (singlePair(qa.length)) {
+            for (; i < count; i++) {
+                results[i] = dotProduct(q, targets[i]);
+            }
+            return;
+        }
+        for (; i + 2 <= count; i += 2) {
+            unpack(NativeSimdOps.dot_product_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofArray(array(targets[i])),
+                    MemorySegment.ofArray(array(targets[i + 1])), qa.length), results, i);
+        }
+        if (i < count) {
             results[i] = dotProduct(q, targets[i]);
         }
     }
 
     @Override
     public void cosine(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
-        for (int i = 0; i < count; i++) {
+        float[] qa = array(q);
+        int i = 0;
+        if (singlePair(qa.length)) {
+            for (; i < count; i++) {
+                results[i] = cosine(q, targets[i]);
+            }
+            return;
+        }
+        for (; i + 2 <= count; i += 2) {
+            unpack(NativeSimdOps.cosine_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofArray(array(targets[i])),
+                    MemorySegment.ofArray(array(targets[i + 1])), qa.length), results, i);
+        }
+        if (i < count) {
             results[i] = cosine(q, targets[i]);
         }
     }
 
     @Override
     public void squareDistance(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
-        for (int i = 0; i < count; i++) {
+        float[] qa = array(q);
+        int i = 0;
+        if (singlePair(qa.length)) {
+            for (; i < count; i++) {
+                results[i] = squareDistance(q, targets[i]);
+            }
+            return;
+        }
+        for (; i + 2 <= count; i += 2) {
+            unpack(NativeSimdOps.euclidean_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofArray(array(targets[i])),
+                    MemorySegment.ofArray(array(targets[i + 1])), qa.length), results, i);
+        }
+        if (i < count) {
             results[i] = squareDistance(q, targets[i]);
         }
+    }
+
+    private static float[] array(VectorFloat<?> v) {
+        return ((MemorySegmentVectorFloat) v).array();
+    }
+
+    /**
+     * Writes the two scores an _x2 kernel returns packed in one long: the first target's float bits in the low 32
+     * bits, the second's in the high 32. The kernels return a long rather than writing to an output array because
+     * an array would be a fourth pointer argument, and a four-pointer stub (408 bytes) is too large to inline.
+     * Float.intBitsToFloat reinterprets the bits without conversion, so the results match the single-pair kernels
+     * bit for bit.
+     */
+    private static void unpack(long packed, float[] results, int at) {
+        results[at] = Float.intBitsToFloat((int) packed);
+        results[at + 1] = Float.intBitsToFloat((int) (packed >>> 32));
     }
 
     @Override
@@ -165,6 +247,48 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
                 ((MemorySegmentByteSequence) a).get(), (long) a.offset(),
                 ((MemorySegmentByteSequence) b).get(), (long) b.offset(),
                 (long) a.length());
+    }
+
+    @Override
+    public int int8DotProduct(byte[] a, int aOffset, byte[] b, int bOffset, int length) {
+        java.util.Objects.checkFromIndexSize(aOffset, length, a.length);
+        java.util.Objects.checkFromIndexSize(bOffset, length, b.length);
+        // Two heap segments keep the downcall small enough to inline, so they are not allocated. The kernel's float
+        // result is the exact int up to 2^24, and within float rounding beyond that.
+        return (int) NativeSimdOps.dot_product_i8(MemorySegment.ofArray(a), aOffset, MemorySegment.ofArray(b), bOffset, length);
+    }
+
+    /**
+     * This thread's heap segments over the arrays of its last int8 batch. The downcall takes three segments, which
+     * makes it too large for the JIT to inline, so segments made for each call would be allocated; a search or an
+     * insert passes the same query and scratch arrays for many batches, so they are reused instead.
+     */
+    private static final class Int8RowSegments {
+        byte[] query, rows;
+        int[] out;
+        MemorySegment querySegment, rowsSegment, outSegment;
+    }
+
+    private static final ThreadLocal<Int8RowSegments> INT8_ROW_SEGMENTS = ThreadLocal.withInitial(Int8RowSegments::new);
+
+    @Override
+    public void int8DotProducts(byte[] query, int queryOffset, byte[] rows, int stride, int count, int length, int[] out) {
+        VectorUtilSupport.checkInt8Rows(query, queryOffset, rows, stride, count, length, out);
+        if (count == 0) return;
+        var s = INT8_ROW_SEGMENTS.get();
+        if (s.query != query) {
+            s.query = query;
+            s.querySegment = MemorySegment.ofArray(query);
+        }
+        if (s.rows != rows) {
+            s.rows = rows;
+            s.rowsSegment = MemorySegment.ofArray(rows);
+        }
+        if (s.out != out) {
+            s.out = out;
+            s.outSegment = MemorySegment.ofArray(out);
+        }
+        NativeSimdOps.dot_rows_i8(s.querySegment, queryOffset, s.rowsSegment, stride, count, length, s.outSegment);
     }
 
     @Override
@@ -363,6 +487,23 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
         return NativeSimdOps.assemble_and_sum_f32(((MemorySegmentVectorFloat) data).get(), dataBase, ((MemorySegmentByteSequence) baseOffsets).get(), baseOffsetsOffset, (long) baseOffsetsLength);
     }
 
+    @Override
+    public int[] gatherScratch() {
+        return null; // the native kernels need none
+    }
+
+    @Override
+    public int gatherScratchLength() {
+        return 0;
+    }
+
+    @Override
+    public float assembleAndSum(VectorFloat<?> data, int dataBase, ByteSequence<?> baseOffsets, int baseOffsetsOffset,
+                                int baseOffsetsLength, int[] scratch) {
+        // the native kernel needs no scratch
+        return assembleAndSum(data, dataBase, baseOffsets, baseOffsetsOffset, baseOffsetsLength);
+    }
+
     private static void checkSameLength(VectorFloat<?> v1, VectorFloat<?> v2) {
         if (v1.length() != v2.length()) {
             throw new IllegalArgumentException("Vectors must have the same length");
@@ -499,10 +640,10 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
             IntVector lanesBase = IntVector.fromArray(PAIR_INTS, dimBase, j);
             ((IntVector) ByteVector.fromMemorySegment(PAIR_BYTES, c1, o1 + j, ByteOrder.LITTLE_ENDIAN)
                     .convertShape(VectorOperators.B2I, PAIR_INTS, 0))
-                    .lanewise(VectorOperators.AND, 0xff).lanewise(VectorOperators.ADD, lanesBase).intoArray(indices, 0);
+                    .lanewise(VectorOperators.AND, PAIR_BYTE_MASK).lanewise(VectorOperators.ADD, lanesBase).intoArray(indices, 0);
             ((IntVector) ByteVector.fromMemorySegment(PAIR_BYTES, c2, o2 + j, ByteOrder.LITTLE_ENDIAN)
                     .convertShape(VectorOperators.B2I, PAIR_INTS, 0))
-                    .lanewise(VectorOperators.AND, 0xff).lanewise(VectorOperators.ADD, lanesBase).intoArray(indices, PAIR_LANES);
+                    .lanewise(VectorOperators.AND, PAIR_BYTE_MASK).lanewise(VectorOperators.ADD, lanesBase).intoArray(indices, PAIR_LANES);
             FloatVector x = FloatVector.fromArray(PAIR_FLOATS, cb, 0, indices, 0);
             FloatVector y = FloatVector.fromArray(PAIR_FLOATS, cb, 0, indices, PAIR_LANES);
             if (dot) {
@@ -551,6 +692,13 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
         assert encoded.offset() == 0 : "Bulk shuffle shuffles are expected to have an offset of 0. Found: " + encoded.offset();
         // encoded is a pointer into a PQ chunk - we need to index into it by encodedOffset and provide encodedLength to the native code
         return NativeSimdOps.pq_decoded_cosine_similarity_f32(((MemorySegmentByteSequence) encoded).get(), encodedOffset, (long) encodedLength, clusterCount, ((MemorySegmentVectorFloat) partialSums).get(), ((MemorySegmentVectorFloat) aMagnitude).get(), bMagnitude);
+    }
+
+    @Override
+    public float pqDecodedCosineSimilarity(ByteSequence<?> encoded, int encodedOffset, int encodedLength, int clusterCount,
+                                           VectorFloat<?> partialSums, VectorFloat<?> aMagnitude, float bMagnitude, int[] scratch) {
+        // the native kernel needs no scratch
+        return pqDecodedCosineSimilarity(encoded, encodedOffset, encodedLength, clusterCount, partialSums, aMagnitude, bMagnitude);
     }
 
     @Override
@@ -637,11 +785,6 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
         return true;
     }
 
-    @Override
-    public boolean supportsTransposedPartialSums() {
-        return true;
-    }
-
     /** The whole table in one downcall, with the same transposed-codebook kernel as Panama's, written in C. */
     @Override
     public void calculatePartialSumsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
@@ -670,6 +813,34 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
                 MemorySegment.ofArray(subspaceSizes), MemorySegment.ofArray(subspaceOffsets), subspaces, clusterCount,
                 ((MemorySegmentVectorFloat) query).get(), ((MemorySegmentVectorFloat) center).get(), dot,
                 ((MemorySegmentVectorFloat) partialSums).get());
+    }
+
+    /** One downcall per point, with the same transposed-codebook kernel as Panama's, written in C. */
+    @Override
+    public float closestCentroidsTransposed(VectorFloat<?> transposed, int[] subspaceSizes, int[] subspaceOffsets,
+                                            int clusterCount, VectorFloat<?> point, VectorFloat<?> center,
+                                            ByteSequence<?> codes) {
+        if (!(codes instanceof MemorySegmentByteSequence)) {
+            return super.closestCentroidsTransposed(transposed, subspaceSizes, subspaceOffsets, clusterCount, point,
+                                                    center, codes);
+        }
+        int subspaces = subspaceSizes.length;
+        long dimension = 0; // long, so a huge size plus offset cannot wrap past the checks below
+        if (subspaceOffsets.length != subspaces) throw new IllegalArgumentException("subspace sizes and offsets differ in length");
+        if (clusterCount <= 0 || clusterCount > 256) throw new IllegalArgumentException("clusterCount must be in [1, 256]");
+        for (int m = 0; m < subspaces; m++) {
+            if (subspaceSizes[m] < 0 || subspaceOffsets[m] < 0) throw new IllegalArgumentException("negative subspace size or offset");
+            dimension = Math.max(dimension, (long) subspaceSizes[m] + subspaceOffsets[m]);
+        }
+        Objects.checkFromIndexSize(0, dimension, point.length());
+        Objects.checkFromIndexSize(0, dimension, center.length());
+        Objects.checkFromIndexSize(0, (long) clusterCount * dimension, transposed.length());
+        Objects.checkFromIndexSize(0, subspaces, codes.length());
+        // A critical downcall: clusterCount * dimension multiply-adds per point, far shorter than a GC pause.
+        return NativeSimdOps.closest_centroids_transposed_f32(((MemorySegmentVectorFloat) transposed).get(),
+                MemorySegment.ofArray(subspaceSizes), MemorySegment.ofArray(subspaceOffsets), subspaces, clusterCount,
+                ((MemorySegmentVectorFloat) point).get(), ((MemorySegmentVectorFloat) center).get(),
+                ((MemorySegmentByteSequence) codes).get());
     }
 
     @Override
@@ -780,5 +951,156 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
         float sum  = Float.intBitsToFloat((int)(packed & 0xFFFFFFFFL));
         float bMag = Float.intBitsToFloat((int)(packed >>> 32));
         return new float[]{sum, bMag};
+    }
+
+    // In place: the same kernels and structure as the heap methods above, with the stored vector passed by address.
+    // Single pairs call the native single-pair kernels (today's for little-endian vectors, their _be forms for
+    // big-endian ones). Bulk scoring goes pair by pair for short vectors on AVX-512, otherwise two stored targets per
+    // downcall (_x2 or _x2_be), with an odd last target scored singly. Targets of 0 or less are skipped, so a pair is
+    // the next two stored ones. As above, keep each segment (MemorySegment.ofArray, MemorySegment.ofAddress) inside
+    // the call expression.
+
+    @Override
+    public float squareDistance(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+        return bOrder == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.euclidean_f32_be(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,
+                                                 MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.euclidean_f32(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,
+                                              MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public float cosine(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+        return bOrder == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.cosine_f32_be(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,
+                                              MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.cosine_f32(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,
+                                           MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public float squareDistance(long a, long b, ByteOrder order, int length) {
+        // Two stored vectors: little-endian ones go to the plain kernel at their addresses.
+        return order == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.euclidean_f32_be_be(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.euclidean_f32(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public float cosine(long a, long b, ByteOrder order, int length) {
+        // Two stored vectors: little-endian ones go to the plain kernel at their addresses.
+        return order == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.cosine_f32_be_be(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.cosine_f32(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public float dotProduct(long a, long b, ByteOrder order, int length) {
+        // Two stored vectors: little-endian ones go to the plain kernel at their addresses.
+        return order == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.dot_product_f32_be_be(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.dot_product_f32(MemorySegment.ofAddress(a), 0, MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public float dotProduct(VectorFloat<?> a, int aoffset, long b, ByteOrder bOrder, int length) {
+        return bOrder == ByteOrder.BIG_ENDIAN
+                ? NativeSimdOps.dot_product_f32_be(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,
+                                                   MemorySegment.ofAddress(b), 0, length)
+                : NativeSimdOps.dot_product_f32(MemorySegment.ofArray(((MemorySegmentVectorFloat) a).array()), aoffset,
+                                                MemorySegment.ofAddress(b), 0, length);
+    }
+
+    @Override
+    public void dotProduct(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+        float[] qa = array(q);
+        if (singlePair(qa.length)) {
+            for (int i = 0; i < count; i++) {
+                if (targets[i] > 0) results[i] = dotProduct(q, targets[i], targetOrder);
+            }
+            return;
+        }
+        boolean bigEndian = targetOrder == ByteOrder.BIG_ENDIAN;
+        int first = -1;
+        for (int i = 0; i < count; i++) {
+            if (targets[i] <= 0) continue;
+            if (first < 0) {
+                first = i;
+                continue;
+            }
+            unpack(bigEndian
+                    ? NativeSimdOps.dot_product_f32_x2_be(MemorySegment.ofArray(qa), MemorySegment.ofAddress(targets[first]),
+                            MemorySegment.ofAddress(targets[i]), qa.length)
+                    : NativeSimdOps.dot_product_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofAddress(targets[first]),
+                            MemorySegment.ofAddress(targets[i]), qa.length), results, first, i);
+            first = -1;
+        }
+        if (first >= 0) {
+            results[first] = dotProduct(q, targets[first], targetOrder);
+        }
+    }
+
+    @Override
+    public void cosine(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+        float[] qa = array(q);
+        if (singlePair(qa.length)) {
+            for (int i = 0; i < count; i++) {
+                if (targets[i] > 0) results[i] = cosine(q, targets[i], targetOrder);
+            }
+            return;
+        }
+        boolean bigEndian = targetOrder == ByteOrder.BIG_ENDIAN;
+        int first = -1;
+        for (int i = 0; i < count; i++) {
+            if (targets[i] <= 0) continue;
+            if (first < 0) {
+                first = i;
+                continue;
+            }
+            unpack(bigEndian
+                    ? NativeSimdOps.cosine_f32_x2_be(MemorySegment.ofArray(qa), MemorySegment.ofAddress(targets[first]),
+                            MemorySegment.ofAddress(targets[i]), qa.length)
+                    : NativeSimdOps.cosine_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofAddress(targets[first]),
+                            MemorySegment.ofAddress(targets[i]), qa.length), results, first, i);
+            first = -1;
+        }
+        if (first >= 0) {
+            results[first] = cosine(q, targets[first], targetOrder);
+        }
+    }
+
+    @Override
+    public void squareDistance(VectorFloat<?> q, long[] targets, ByteOrder targetOrder, int count, float[] results) {
+        float[] qa = array(q);
+        if (singlePair(qa.length)) {
+            for (int i = 0; i < count; i++) {
+                if (targets[i] > 0) results[i] = squareDistance(q, targets[i], targetOrder);
+            }
+            return;
+        }
+        boolean bigEndian = targetOrder == ByteOrder.BIG_ENDIAN;
+        int first = -1;
+        for (int i = 0; i < count; i++) {
+            if (targets[i] <= 0) continue;
+            if (first < 0) {
+                first = i;
+                continue;
+            }
+            unpack(bigEndian
+                    ? NativeSimdOps.euclidean_f32_x2_be(MemorySegment.ofArray(qa), MemorySegment.ofAddress(targets[first]),
+                            MemorySegment.ofAddress(targets[i]), qa.length)
+                    : NativeSimdOps.euclidean_f32_x2(MemorySegment.ofArray(qa), MemorySegment.ofAddress(targets[first]),
+                            MemorySegment.ofAddress(targets[i]), qa.length), results, first, i);
+            first = -1;
+        }
+        if (first >= 0) {
+            results[first] = squareDistance(q, targets[first], targetOrder);
+        }
+    }
+
+    /** As {@link #unpack(long, float[], int)}, for two targets that need not be adjacent. */
+    private static void unpack(long packed, float[] results, int first, int second) {
+        results[first] = Float.intBitsToFloat((int) packed);
+        results[second] = Float.intBitsToFloat((int) (packed >>> 32));
     }
 }

@@ -304,7 +304,8 @@ public class TestASHMemoryAccounting {
     @Test
     public void fusedAshSourcesChargeTheirOwnedVectorStorage() throws Exception {
         var ash = model(2, 1); var encoded = new ASHVectors(ash, codes(ash, 97));
-        var graph = new TestUtil.RandomlyConnectedGraphIndex(97, 8, new Random(9182));
+        var graph = new TestUtil.RandomlyConnectedGraphIndex(97, 8, new Random(9182))
+                .withSimilarity(VectorSimilarityFunction.DOT_PRODUCT);
         var path = Files.createTempFile("ash-retained-source-", ".index");
         try {
             var suppliers = new EnumMap<FeatureId, IntFunction<Feature.State>>(FeatureId.class);

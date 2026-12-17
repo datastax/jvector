@@ -51,7 +51,8 @@ see [Compaction](compaction.md).
 - **Fused PQ:** write the graph with `new FusedPQ(maxDegree, pq)` so each record carries its
   neighbors' codes; see [Fused and separated layouts](fused-and-separated.md).
 - **Saving codes:** `codes.write(out)` and `PQVectors.load(reader)` store and reload separate
-  codes. Formats before 3 cannot store an anisotropic threshold, so an anisotropic model needs
+  codes; `codes.write(out, version, newToOld)` writes them in a renumbered graph's order; see
+  [Fused and separated layouts](fused-and-separated.md#traversal-codes-fused-or-separate). Formats before 3 cannot store an anisotropic threshold, so an anisotropic model needs
   version 3 or above.
 
 ## Sizes

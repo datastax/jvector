@@ -44,9 +44,7 @@ Each `compression` list entry has a `type` and its own settings.
 | --- | --- | --- |
 | `type` | `inMemory`, `onDisk` | `inMemory` keeps the graph in memory for search. `onDisk` serializes the completed graph and reopens it for search. |
 | `streaming` | `Yes`, `No` | Optional scalar. `Yes` builds the index as a live index is built, inserting vectors as they arrive; see [Streaming builds](#streaming-builds). Defaults to `No`. |
-| `coldStartSize` | Integers ≥ 0 | Required with `streaming: Yes` and ASH construction, which it sweeps. `0` starts the index with the construction compressor's model. A positive count starts it cold; see [Streaming builds](#streaming-builds). PQ and `None` streaming builds omit it or use `[0]`. |
-| `trainWhileStreaming` | `Yes`, `No` | Optional with `streaming: Yes` and ASH construction, swept. `Yes` lets a cold index train its first model, with the construction compressor's optimizer, once its sample holds 20 × the dimension vectors. `No` fixes a random projection after `coldStartSize` vectors instead. Defaults to `No`. |
-| `refineAfter` | Integers ≥ 0 | Optional with `streaming: Yes` and PQ construction, swept. After this many vectors the index refines its PQ model once; see [Streaming builds](#streaming-builds). `0` never refines; otherwise at least the PQ `k`. |
+| `coldStartSize` | Integers ≥ 0 | Optional with `streaming: Yes` and ASH, PQ or AINT8 construction, swept; omitted means `[0]`. `0` starts the index with the construction compressor's model. A positive count starts it cold: it trains its own model once that many vectors have arrived (for PQ, at least the PQ `k`); see [Streaming builds](#streaming-builds). `None` streaming builds omit it or use `[0]`. |
 | `writerMode` | `sequential`, `parallel` | Selects the writer after graph cleanup for `onDisk`. Defaults to `parallel`. |
 | `pageAlignment` | Power of two from 512 to 1048576 | Optional, `onDisk` only. Places base-layer node records so none crosses a page boundary of this size, typically `4096`; see [Page-aligned records](larger-than-memory-indexes.md#page-aligned-records). Omitted, records are packed back to back. Part of the saved-index identity. |
 | `useSavedIndexIfExists` | `Yes`, `No` | Controls reuse of a compatible index, `inMemory` or `onDisk`, batch or streaming. `Yes` saves each built index, with the traversal codes it stores, in the working directory's `index_cache` and reuses it on later runs; an `inMemory` index is reloaded into memory. A cache hit skips fresh construction and serialization measurements. Saved indexes are never deleted automatically, so starting-point configurations use `No`; recipes that query an index from a later JVM, such as the ASH/PQ comparison, use `Yes`. |
@@ -58,54 +56,49 @@ Each `compression` list entry has a `type` and its own settings.
 | `addHierarchy` | `Yes`, `No` | Builds upper graph layers. |
 | `refineFinalGraph` | `Yes`, `No` | Refines the graph during final cleanup. |
 | `fusedGraph` | `Yes`, `No` | Applies to `onDisk`. `Yes` stores ASH or PQ neighbor codes alongside the graph records. `search.compression` selects the codec. |
-| `compression[].type` | `None`, `ASH`, `PQ`, `BQ` | Selects the representation for construction scoring. `None` uses source vectors. |
+| `compression[].type` | `None`, `ASH`, `PQ`, `BQ`, `AINT8` | Selects the representation for construction scoring. `None` uses source vectors. |
 | `compression[].parameters` | [Quantizer parameters](#quantizer-parameters) | Supplies training and encoding settings for this entry. |
 | `compression[].scoring` | `symmetric`, `asymmetric`, `mixed` | Optional for ASH construction. `symmetric` scores encoded vectors during insertion and pruning. `asymmetric` scores source queries against codes for both operations. `mixed` uses asymmetric insertion and symmetric pruning. |
-| `reranking.type` | `None`, `FP32`, `NVQ` | `FP32` rescores candidates with source vectors. `NVQ` rescores them with NVQ codes. `None` or omission skips reranking where the scorer and layout allow it. |
+| `reranking.type` | `None`, `FP32`, `NVQ`, `AINT8` | `FP32` rescores candidates with source vectors. `NVQ` rescores them with NVQ codes. `AINT8` (`onDisk` only) rescores them with Affine INT8 (AINT8) rows stored with each node, centered on the mean of 1,024 base vectors. `None` or omission skips reranking where the scorer and layout allow it. |
 
 ### Streaming builds
 
 A streaming case adds the base vectors one at a time, in file order, from one
 thread per construction worker, to an index that keeps no copy of the vectors,
 as a database's live index would. The case needs a single `compression`
-entry of type `ASH`, `PQ` or `None`. Each defines how the index starts and what
-an insert does. Searches of an `inMemory` ASH or PQ index use the codes it
+entry of type `ASH`, `PQ`, `AINT8` or `None`. Each defines how the index starts and what
+an insert does. Searches of an `inMemory` ASH, PQ or AINT8 index use the codes it
 built, whatever `search.compression` says, with the search case's query
 settings; a `None` index is searched with `search.compression`.
 
-- **ASH warm start.** With `coldStartSize: [0]` the index starts with the
-  construction compressor's model and encodes each vector as it arrives. Train
-  that model on a window with the ASH `trainingStart` and `trainingCount`
-  parameters to stand in for a model inherited from an earlier index.
-- **ASH cold start.** With a positive `coldStartSize` the index has no graph at
-  first: it records the vectors that arrive and searches them with exact
-  scores. When its first model is ready, trained with
-  `trainWhileStreaming: [Yes]` or a random projection without it, the index
-  encodes the recorded vectors and inserts them into a new graph with ASH
-  scores while vectors keep arriving, then continues with ASH. While the first
-  model trains, inserts run on at most half the logical CPUs, so the training
-  gets the CPU it needs.
-- **PQ.** The construction compressor's PQ model is trained before the first
-  vector arrives. Each vector is then encoded into mutable PQ codes and added
-  to the graph, which scores with those codes, as an index under construction
-  in a database does. PQ has no cold start. With `refineAfter: [N]`, once N
-  vectors have arrived, inserts wait while the index fine-tunes the model on
-  those vectors, re-encodes the codes so far and rescores the graph's edges
-  with the new model, as a compaction that inherits a codebook does.
+- **ASH, PQ or AINT8, warm.** With `coldStartSize: [0]` (or no `coldStartSize`) the
+  index starts with the construction compressor's model (for AINT8, its mean) and encodes each
+  vector as it arrives. Train that model on a window with the ASH
+  `trainingStart` and `trainingCount` parameters to stand in for a model handed
+  on from an earlier index.
+- **ASH, PQ or AINT8, cold.** With a positive `coldStartSize` the index starts as a
+  graph scored exactly from the source vectors. Once that many vectors have
+  arrived it trains its own model in the background on a sample of them,
+  encodes every vector and switches to its codes without rebuilding the graph,
+  while vectors keep arriving. Trainings of different indexes run one at a
+  time.
 - **None.** Each vector is added to the graph with exact scores.
+- **The model is fixed** for the life of the index; it is never retrained or
+  refined.
 - **The flush.** At the end, the build readies the index as a flush does: an
-  ASH index ends every vector on its newest model.
+  ASH, PQ or AINT8 index that never reached its training count trains its model there,
+  as a written index keeps its codes.
 
 `inMemory` streaming indexes rerank from the source vectors, so `reranking` is
 `FP32` or `None`. `onDisk` streaming indexes are then written and reopened for
-search, with `fusedGraph: [No]`. An ASH or PQ index's codes are stored beside
+search, with `fusedGraph: [No]`. An ASH, PQ or AINT8 index's codes are stored beside
 it and searched after reloading; a `None` index is searched with
 `search.compression`, as other `onDisk` builds are. `NVQ` reranking is centered
 with the mean the index kept as vectors arrived, so writing reads each vector
 once. The console
-reports the insertion rate and the memory the index holds; for ASH, also the
-streaming timeline and how long fixing the first model held inserts; for PQ,
-how long a refinement held inserts. Build time covers insertion,
+reports the insertion rate and the memory the index holds; for ASH, PQ and AINT8, also
+how long publishing the codes held inserts, and for a cold index when its
+training started and finished. Build time covers insertion,
 the flush preparation and graph cleanup, plus writing for `onDisk`. With
 `useSavedIndexIfExists: Yes`, a saved streaming index is reused, with its
 codes, only by a case with the same streaming settings and insert threads, so
@@ -138,7 +131,7 @@ reports thread counts per case in the CSV.
 | `workers` | List of positive integers or `max` | Optional sweep. Direct search uses this many calling threads; queued search uses this many workers to prepare and execute queries. Each value queries the same index, so `[1, 8]` reports 1 and 8 workers from one build. Later search cases repeat queries that earlier cases already ran, so for cold-query measurements use one search case per JVM. Omitted, the JVM-wide settings apply. |
 | `queryExecution` | `direct`, `queued` | `direct` runs each search on a calling thread. `queued` sends searches to a fixed pool of workers through a bounded queue and, for ASH, prepares waiting queries together, with fused codes or with codes stored beside the index or held in memory. Applies to every compression entry. Defaults to `direct`. |
 | `requestsPerWorker` | Positive integer | Optional, `queued` only. Queries admitted per worker, counting the one it is searching; the queue holds this many times the worker count. Defaults to the larger of 8 and the ASH `maxBatchSize`. Use `1` when search waits on storage, so queries do not queue behind busy workers. |
-| `compression[].type` | `None`, `ASH`, `PQ`, `BQ` | Selects the traversal representation. `None` scores source vectors. |
+| `compression[].type` | `None`, `ASH`, `PQ`, `BQ`, `AINT8` | Selects the traversal representation. `None` scores source vectors. |
 | `compression[].parameters` | [Quantizer parameters](#quantizer-parameters) | Supplies encoding settings for traversal. Reuse matching construction models and codes where possible. |
 
 For a fused disk case, Grid writes the selected search codes over the completed
@@ -293,6 +286,7 @@ D is the dataset dimension.
 | PQ `centerData` | `"Yes"`, `"No"` | Centers data before encoding. Omission enables centering for Euclidean similarity only. Quote these values in the YAML parameter map. |
 | PQ `anisotropicThreshold` | −1.0 ≤ value < 1.0 | Controls anisotropic training on unit-normalized input. The default −1 disables anisotropic weighting. |
 | BQ parameters | Omitted | Uses sign codes and Hamming scoring to approximate cosine similarity. |
+| AINT8 `meanSample` | Positive integer | Affine INT8 (AINT8) rows are centered on the mean of this many evenly spaced base vectors, then each is quantized with its own offset and scale. Defaults to 1,024. AINT8 rows are never fused into the graph. |
 
 NVQ reranking uses the built-in encoder settings. BenchYAML chooses the
 subvector count and uses eight bits per dimension.

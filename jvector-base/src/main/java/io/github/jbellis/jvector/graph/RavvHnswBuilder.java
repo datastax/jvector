@@ -242,8 +242,8 @@ public class RavvHnswBuilder extends HnswIndexBuilder {
     }
 
     @Override
-    Optional<VectorSimilarityFunction> similarityFunction() {
-        return Optional.of(similarityFunction);
+    VectorSimilarityFunction similarityFunction() {
+        return similarityFunction;
     }
 
     @Override

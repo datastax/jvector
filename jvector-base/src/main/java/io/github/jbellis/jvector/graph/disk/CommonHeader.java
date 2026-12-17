@@ -60,8 +60,8 @@ import java.util.stream.IntStream;
  * - ID upper bound
  * - Number of layers
  * - Layer info (size and degree for each layer)
- * - From v8: the similarity function, as {@link RecordedSimilarity} writes it, then the compression type, as
- *   {@link RecordedCompression} writes it
+ * - From v8: the compression type, as {@link RecordedCompression} writes it (the similarity is the
+ *   {@link io.github.jbellis.jvector.graph.disk.feature.FeatureId#SIMILARITY} feature, from v7)
  */
 public class CommonHeader {
     private static final Logger logger = LoggerFactory.getLogger(CommonHeader.class);
@@ -73,36 +73,23 @@ public class CommonHeader {
     public final int entryNode;
     public final List<LayerInfo> layerInfo;
     public final int idUpperBound;
-    /** The recorded similarity function; always {@link RecordedSimilarity#NONE} before version 8. */
-    final RecordedSimilarity similarity;
     /** The recorded compression type; always {@link RecordedCompression#UNKNOWN} before version 8. */
     final RecordedCompression compression;
     private final GraphIndexFormat graphIndexFormat;
 
     CommonHeader(int version, int dimension, int entryNode, List<LayerInfo> layerInfo, int idUpperBound) {
-        this(version, dimension, entryNode, layerInfo, idUpperBound, RecordedSimilarity.NONE, RecordedCompression.UNKNOWN);
+        this(version, dimension, entryNode, layerInfo, idUpperBound, RecordedCompression.UNKNOWN);
     }
 
     CommonHeader(int version, int dimension, int entryNode, List<LayerInfo> layerInfo, int idUpperBound,
-                 RecordedSimilarity similarity, RecordedCompression compression) {
+                 RecordedCompression compression) {
         this.version = version;
         this.dimension = dimension;
         this.entryNode = entryNode;
         this.layerInfo = layerInfo;
         this.idUpperBound = idUpperBound;
-        this.similarity = similarity;
         this.compression = compression;
         this.graphIndexFormat = GraphIndexFormatFactory.forVersion(version);
-    }
-
-    /** The float32 similarity function this header records; empty before version 8, or if it records none. */
-    public Optional<VectorSimilarityFunction> similarityFunction() {
-        return similarity.floatFunction();
-    }
-
-    /** The int8 similarity function this header records; empty before version 8, or if it records none. */
-    public Optional<ByteVectorSimilarityFunction> byteSimilarityFunction() {
-        return similarity.byteFunction();
     }
 
     /** The compression type this header records; empty before version 8, or if it is unknown. */

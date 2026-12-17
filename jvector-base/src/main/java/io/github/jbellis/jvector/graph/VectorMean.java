@@ -17,6 +17,7 @@
 package io.github.jbellis.jvector.graph;
 
 import io.github.jbellis.jvector.annotations.Experimental;
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
@@ -193,6 +194,34 @@ public final class VectorMean {
                 partial.count++;
             }
         }
+
+        /** Adds {@code vector} times {@code scale}, as {@link #accept(VectorFloat)} adds a vector. */
+        public void accept(VectorFloat<?> vector, float scale) {
+            if (vector.length() != dimension) throw new IllegalArgumentException("Vector dimension mismatch");
+            for (int d = 0; d < dimension; d++) {
+                if (!Float.isFinite(vector.get(d))) throw new IllegalArgumentException("Non-finite vector component");
+            }
+            var partial = local.get();
+            synchronized (partial) {
+                double[] sum = partial.sum;
+                for (int d = 0; d < dimension; d++) sum[d] += (double) vector.get(d) * scale;
+                partial.count++;
+            }
+        }
+
+        /** The heap the sums take: one per thread that has added a vector, each kept for the life of the mean. */
+        public long ramBytesUsed() {
+            long perPartial = PARTIAL_BYTES + RamUsageEstimator.sizeOfArray(dimension, Double.BYTES) + QUEUE_NODE_BYTES;
+            return RUNNING_BYTES + perPartial * partials.size();
+        }
+
+        private static final long RUNNING_BYTES = RamUsageEstimator.shallowSizeOfInstance(Running.class)
+                + RamUsageEstimator.shallowSizeOfInstance(ConcurrentLinkedQueue.class)
+                + RamUsageEstimator.shallowSizeOfInstance(ThreadLocal.class);
+        private static final long PARTIAL_BYTES = RamUsageEstimator.shallowSizeOfInstance(Partial.class);
+        // A queue node: an object header and two references (item, next).
+        private static final long QUEUE_NODE_BYTES = RamUsageEstimator.alignObjectSize(
+                RamUsageEstimator.NUM_BYTES_OBJECT_HEADER + 2L * RamUsageEstimator.NUM_BYTES_OBJECT_REF);
 
         /** Vectors added so far. */
         public long count() {

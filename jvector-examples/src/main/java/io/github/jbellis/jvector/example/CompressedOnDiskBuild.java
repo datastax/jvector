@@ -29,6 +29,8 @@ import io.github.jbellis.jvector.graph.disk.OnDiskParallelGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.RandomAccessOnDiskGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
+import io.github.jbellis.jvector.quantization.AffineInt8Quantization;
+import io.github.jbellis.jvector.quantization.AffineInt8Vectors;
 import io.github.jbellis.jvector.quantization.BQVectors;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
 import io.github.jbellis.jvector.quantization.ASHVectors;
@@ -218,14 +220,16 @@ final class CompressedOnDiskBuild implements IndexBuildStrategy {
         var floatVectors = ds.getBaseRavv();
 
         String quantType = buildCompressor instanceof ProductQuantization ? "PQ"
-                : buildCompressor instanceof AsymmetricHashing ? "ASH" : "BQ";
+                : buildCompressor instanceof AsymmetricHashing ? "ASH"
+                : buildCompressor instanceof AffineInt8Quantization ? "AINT8" : "BQ";
         VectorMean mean = featureSets.stream().anyMatch(f -> f.contains(FeatureId.NVQ_VECTORS))
                 ? new VectorMean(floatVectors.size(), floatVectors.dimension()) : null;
         var encodingVectors = mean == null ? floatVectors : mean.duringScan(floatVectors);
         var encoded = constructionMetrics == null ? buildCompressor.encodeAll(encodingVectors)
                 : constructionMetrics.index(quantType).timeEncode(() -> buildCompressor.encodeAll(encodingVectors));
-        if (!(encoded instanceof PQVectors) && !(encoded instanceof BQVectors) && !(encoded instanceof ASHVectors))
-            throw new IllegalArgumentException("Disk construction supports PQ, BQ or ASH build compression");
+        if (!(encoded instanceof PQVectors) && !(encoded instanceof BQVectors) && !(encoded instanceof ASHVectors)
+                && !(encoded instanceof AffineInt8Vectors))
+            throw new IllegalArgumentException("Disk construction supports PQ, BQ, ASH or AINT8 build compression");
         var inputMean = mean != null && mean.isComplete() ? mean.mean() : null;
         PQVectors pq = encoded instanceof PQVectors ? (PQVectors) encoded : null;
         ASHVectors ash = encoded instanceof ASHVectors ? (ASHVectors) encoded : null;
@@ -234,7 +238,7 @@ final class CompressedOnDiskBuild implements IndexBuildStrategy {
                 System.getProperty("jvector.bench.ashConstruction", "symmetric-all"));
         // Compressed scores only guide construction; searches rerank with a feature's stored vectors.
         if (featureSets.stream().noneMatch(fs -> FeatureProviders.anyMatch(fs, FeatureProvider::providesRerankVectors))) {
-            throw new IllegalStateException("Bench looks for either NVQ_VECTORS or INLINE_VECTORS feature set for scoring compressed builds.");
+            throw new IllegalStateException("Bench looks for an NVQ_VECTORS, INLINE_AINT8_VECTORS or INLINE_VECTORS feature set for scoring compressed builds.");
         }
         long providerStart = System.nanoTime();
         var bsp = GraphBuilderFactory.compressedScores(encoded, ds.getSimilarityFunction(), floatVectors);
@@ -255,7 +259,8 @@ final class CompressedOnDiskBuild implements IndexBuildStrategy {
                     graphPath = outputDir.resolve("graph" + n++);
                 }
                 var ctx = FeatureProviders.configureWriter(features, builder.getGraph(), graphPath, floatVectors, pq, ash,
-                        inputMean, constructionMetrics, null, GraphBuilderFactory.constructionThreads(build), build.pageAlignment);
+                        inputMean, constructionMetrics, null, GraphBuilderFactory.constructionThreads(build), build.pageAlignment,
+                        ds.getSimilarityFunction());
                 writers.put(features, ctx.buildWriter());
                 contexts.put(features, ctx);
                 graphPaths.put(features, graphPath);
@@ -369,7 +374,7 @@ final class CompressedOnDiskBuild implements IndexBuildStrategy {
                         searchCodes instanceof PQVectors ? (PQVectors) searchCodes : null,
                         searchCodes instanceof ASHVectors ? (ASHVectors) searchCodes : null,
                         inputMean, constructionMetrics, build.writerMode, GraphBuilderFactory.constructionThreads(build),
-                        build.pageAlignment);
+                        build.pageAlignment, ds.getSimilarityFunction());
                 start = System.nanoTime();
                 try (var progress = PhaseProgress.timed("Index write " + features);
                      var input = new FinalWriteVectors(vectors);

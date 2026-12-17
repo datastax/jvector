@@ -49,6 +49,7 @@ public final class ASHConstructionScoring {
                     io.github.jbellis.jvector.quantization.ASHSymmetricScorer.Kernel.SCALAR);
             return new BuildScoreProvider() {
                 public boolean isExact() { return false; }
+                public VectorSimilarityFunction similarityFunction() { return vsf; }
                 public VectorFloat<?> approximateCentroid() { return encoded.getCompressor().landmarks[0].copy(); }
                 public SearchScoreProvider searchProviderFor(VectorFloat<?> x) {
                     return new DefaultSearchScoreProvider(encoded.precomputedScoreFunctionFor(x,vsf),null,vsf);
@@ -79,6 +80,7 @@ public final class ASHConstructionScoring {
         }
         return new BuildScoreProvider() {
             public boolean isExact() { return false; }
+            public VectorSimilarityFunction similarityFunction() { return vsf; }
             public VectorFloat<?> approximateCentroid() { return encoded.getCompressor().landmarks[0].copy(); }
             public SearchScoreProvider searchProviderFor(VectorFloat<?> x) {
                 return new DefaultSearchScoreProvider(encoded.precomputedScoreFunctionFor(x,vsf),null,vsf);

@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.disk;
 
+import io.github.jbellis.jvector.TestUtil;
 import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.VectorAccess;
 import io.github.jbellis.jvector.quantization.NVQuantization;
@@ -227,7 +228,12 @@ public class TestFvecFileVectorValues {
                 assertTrue(cursor.next()); equal(42, cursor.vector());
             }
             var pq = ProductQuantization.compute(resident, 2, 16, false);
-            assertEquals(pq.encodeAll(resident, pool), pq.encodeAll(source, pool));
+            // In-memory vectors encode in blocks and file vectors one at a time; a near-tie may settle either way.
+            var fromResident = pq.encodeAll(resident, pool);
+            var fromFile = pq.encodeAll(source, pool);
+            assertEquals(fromResident.count(), fromFile.count());
+            for (int i = 0; i < values.size(); i++)
+                TestUtil.assertSameOrTiedPQCodes("row " + i, pq, values.get(i), fromResident.get(i), fromFile.get(i));
             var nvq = NVQuantization.compute(resident, 1);
             var nvqFile = NVQuantization.compute(source, 1);
             assertEquals(nvq, nvqFile);

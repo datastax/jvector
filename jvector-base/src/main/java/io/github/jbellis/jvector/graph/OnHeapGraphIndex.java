@@ -103,6 +103,11 @@ public class OnHeapGraphIndex implements MutableGraphIndex {
 
     private final boolean isHierarchical;
 
+    /** The index's similarity, or null when unknown; see {@link #similarityFunction}. */
+    private final VectorSimilarityFunction similarity;
+    /** The similarity of an index over int8 vectors, or null. */
+    private final ByteVectorSimilarityFunction byteSimilarity;
+
     /**
      * Dense node maps use {@link PagedIntMap}: slots never move, so updates are a single CAS with no
      * lock. A read-write-locked map ({@link io.github.jbellis.jvector.util.DenseIntMap}) made every
@@ -112,7 +117,11 @@ public class OnHeapGraphIndex implements MutableGraphIndex {
         return new PagedIntMap<>(initialCapacity);
     }
 
-    OnHeapGraphIndex(List<Integer> maxDegrees, int dimension, double overflowRatio, DiversityProvider diversityProvider, boolean isHierarchical) {
+    OnHeapGraphIndex(List<Integer> maxDegrees, int dimension, double overflowRatio, DiversityProvider diversityProvider,
+                     boolean isHierarchical, VectorSimilarityFunction similarity,
+                     ByteVectorSimilarityFunction byteSimilarity) {
+        this.similarity = similarity;
+        this.byteSimilarity = byteSimilarity;
         this.overflowRatio = overflowRatio;
         this.maxDegrees = new IntArrayList();
         this.dimension = dimension;
@@ -190,29 +199,6 @@ public class OnHeapGraphIndex implements MutableGraphIndex {
     /** The diversity provider that prunes this graph's neighbor lists, which scores the way the graph was built. */
     DiversityProvider diversityProvider() {
         return layers[0].diversityProvider;
-    }
-
-    /**
-     * Returns the similarity function of the score provider this graph is built with, which is empty for a
-     * custom provider that doesn't name one, and for a graph of int8 vectors.
-     */
-    @Override
-    public Optional<VectorSimilarityFunction> similarityFunction() {
-        BuildScoreProvider provider = buildScoreProvider();
-        return provider == null ? Optional.empty() : provider.searchSimilarityFunction();
-    }
-
-    /** As {@link #similarityFunction()}, for a graph of int8 vectors. */
-    @Override
-    public Optional<ByteVectorSimilarityFunction> byteSimilarityFunction() {
-        BuildScoreProvider provider = buildScoreProvider();
-        return provider == null ? Optional.empty() : provider.searchByteSimilarityFunction();
-    }
-
-    /** The score provider this graph is built with, or null if its diversity provider doesn't expose one. */
-    private BuildScoreProvider buildScoreProvider() {
-        DiversityProvider diversity = diversityProvider();
-        return diversity instanceof VamanaDiversityProvider ? ((VamanaDiversityProvider) diversity).scoreProvider : null;
     }
 
     public void addNode(NodeAtLevel nodeLevel) {
@@ -464,6 +450,16 @@ public class OnHeapGraphIndex implements MutableGraphIndex {
     }
 
     @Override
+    public VectorSimilarityFunction similarityFunction() {
+        return similarity;
+    }
+
+    @Override
+    public ByteVectorSimilarityFunction byteSimilarityFunction() {
+        return byteSimilarity;
+    }
+
+    @Override
     public void setAllMutationsCompleted() {
         allMutationsCompleted = true;
     }
@@ -701,6 +697,18 @@ public class OnHeapGraphIndex implements MutableGraphIndex {
     @Experimental
     @Deprecated
     public static OnHeapGraphIndex load(RandomAccessReader in, int dimension, double overflowRatio, DiversityProvider diversityProvider) throws IOException {
+        return load(in, dimension, overflowRatio, diversityProvider, null);
+    }
+
+    /**
+     * As {@link #load(RandomAccessReader, int, double, DiversityProvider)}, for a graph searched with
+     * {@code similarity}, which the saved graph does not record; null when unknown.
+     */
+    @Experimental
+    @Deprecated
+    public static OnHeapGraphIndex load(RandomAccessReader in, int dimension, double overflowRatio,
+                                        DiversityProvider diversityProvider, VectorSimilarityFunction similarity)
+            throws IOException {
         int magic = in.readInt(); // the magic number
         if (magic != OnHeapGraphIndex.MAGIC) {
             throw new IOException("Unsupported magic number: " + magic);
@@ -722,7 +730,8 @@ public class OnHeapGraphIndex implements MutableGraphIndex {
         int entryNode = in.readInt();
 
         boolean isHierarchical = layerCount > 1;
-        var graph = new OnHeapGraphIndex(layerDegrees, dimension, overflowRatio, diversityProvider, isHierarchical);
+        var graph = new OnHeapGraphIndex(layerDegrees, dimension, overflowRatio, diversityProvider, isHierarchical,
+                similarity, null);
 
         Map<Integer, Integer> nodeLevelMap = new HashMap<>();
 

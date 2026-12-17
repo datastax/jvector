@@ -64,7 +64,9 @@ from the query as the k-th best result found (default gamma about 0.005; pass an
 `useAdaptiveTermination(true, gamma)`). Scores are read back as true distances, so gamma means
 the same for `DOT_PRODUCT`, `EUCLIDEAN` and `COSINE` and for vectors of any length. For dot
 products the distance is measured from the query's length times the largest stored vector length,
-which format version 7 stores; without it the standard rule decides.
+which format version 7 stores; without it the standard rule decides. A search stops adaptively when
+its score provider names a similarity (or its score function requires it), and the distance is the
+index's similarity when the index knows it (see [UPGRADING](../UPGRADING.md)).
 
 A search that stops adaptively expands at least the nodes the standard rule would and at most the
 nodes a standard search with twice the beam would. It is off by default for search: with

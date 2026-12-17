@@ -27,6 +27,7 @@ import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.util.Accountable;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import org.junit.Test;
@@ -112,7 +113,8 @@ public class TestMemoryAccountingCost {
             var ashPath = Files.createTempFile("memory-cost-ash-", ".index");
             try {
                 var graph = new TestUtil.RandomlyConnectedGraphIndex(List.of(
-                        new CommonHeader.LayerInfo(97, 8), new CommonHeader.LayerInfo(24, 4)), new Random(739));
+                        new CommonHeader.LayerInfo(97, 8), new CommonHeader.LayerInfo(24, 4)), new Random(739))
+                        .withSimilarity(VectorSimilarityFunction.DOT_PRODUCT);
                 var states = new EnumMap<FeatureId, IntFunction<Feature.State>>(FeatureId.class);
                 try (var view = graph.getView(); var writer = new OnDiskGraphIndexWriter.Builder(graph, ashPath)
                         .with(new io.github.jbellis.jvector.graph.disk.feature.FusedASH(8, ash)).with(new InlineVectors(64)).build()) {

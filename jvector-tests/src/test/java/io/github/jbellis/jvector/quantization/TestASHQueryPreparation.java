@@ -172,7 +172,8 @@ public class TestASHQueryPreparation {
         for (int bits : new int[]{1, 2, 3, 4, 9}) {
             var ash = model(vectors, bits);
             var encoded = ash.encodeAll(MockVectorValues.fromValues(vectors), ForkJoinPool.commonPool());
-            var graph = new TestUtil.RandomlyConnectedGraphIndex(vectors.length, 8, new Random(9182));
+            var graph = new TestUtil.RandomlyConnectedGraphIndex(vectors.length, 8, new Random(9182))
+                    .withSimilarity(VectorSimilarityFunction.DOT_PRODUCT);
             var path = Files.createTempFile("ash-query-scratch-", ".index");
             try {
                 var suppliers = new EnumMap<FeatureId, IntFunction<Feature.State>>(FeatureId.class);

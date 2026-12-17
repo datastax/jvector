@@ -114,11 +114,20 @@ public class TestOnDiskQueryPreparer extends RandomizedTest {
         return OnDiskGraphIndex.load(new SimpleMappedReader.Supplier(path));
     }
 
+    // Prepared and unprepared scores may differ in the last bit: the JIT can compile the two paths' sums differently.
+    private static final float SCORE_TOLERANCE = 1e-6f;
+
+    /** The same scores within {@link #SCORE_TOLERANCE}, and the same nodes but where a near-tie may swap two ranks. */
     private static void assertSameResults(String message, SearchResult expected, SearchResult actual) {
-        assertEquals(message, expected.getNodes().length, actual.getNodes().length);
-        for (int i = 0; i < expected.getNodes().length; i++) {
-            assertEquals(message + " node " + i, expected.getNodes()[i].node, actual.getNodes()[i].node);
-            assertEquals(message + " score " + i, expected.getNodes()[i].score, actual.getNodes()[i].score, 0f);
+        var want = expected.getNodes();
+        var got = actual.getNodes();
+        assertEquals(message, want.length, got.length);
+        for (int i = 0; i < want.length; i++) {
+            assertEquals(message + " score " + i, want[i].score, got[i].score, SCORE_TOLERANCE);
+            if (want[i].node == got[i].node) continue;
+            boolean tiedWithNeighbor = (i > 0 && Math.abs(want[i].score - want[i - 1].score) <= 2 * SCORE_TOLERANCE)
+                    || (i + 1 < want.length && Math.abs(want[i].score - want[i + 1].score) <= 2 * SCORE_TOLERANCE);
+            assertTrue(message + " node " + i + ": " + want[i].node + " vs " + got[i].node, tiedWithNeighbor);
         }
     }
 
@@ -202,9 +211,12 @@ public class TestOnDiskQueryPreparer extends RandomizedTest {
     public void graphsThatRecordNoFloatFunctionHaveNoPreparer() throws Exception {
         var ravv = new ListRandomAccessVectorValues(createRandomVectors(100, DIMENSION), DIMENSION);
         var graph = Indexes.hnswBuilder(ravv, VectorSimilarityFunction.COSINE).buildAndPopulate();
-        // version 7 records no function
+        // version 6 records no function; version 7 does
+        try (var v6 = write(graph, ravv, Layout.INLINE, 6, "v6")) {
+            assertTrue(v6.queryPreparer().isEmpty());
+        }
         try (var v7 = write(graph, ravv, Layout.INLINE, 7, "v7")) {
-            assertTrue(v7.queryPreparer().isEmpty());
+            assertTrue(v7.queryPreparer().isPresent());
         }
         // int8 records a byte function, and a preparer takes float queries
         var vts = VectorizationProvider.getInstance().getVectorTypeSupport();

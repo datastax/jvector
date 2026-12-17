@@ -20,7 +20,6 @@ import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 import java.io.IOException;
-import java.util.Optional;
 
 /**
  * The backing-agnostic handle for a vector index. Every concrete index type (graph/HNSW, IVF, and
@@ -46,24 +45,25 @@ public interface Index extends AutoCloseable {
     IndexSearcher searcher();
 
     /**
-     * Returns the similarity function this index was built with, or empty if it doesn't know one: for
-     * example, an index built from a custom score provider that names no single function, or one loaded
-     * from an on-disk format that doesn't record it.
+     * Returns the similarity function this index was built with and is searched with, or null when it holds int8
+     * vectors (see {@link #byteSimilarityFunction()}) or doesn't know one: for example, an index built from a custom
+     * score provider that names no single function, or one loaded from a file written before format version 7 and
+     * opened without one.
      * <p>
-     * The default implementation returns empty.
+     * The default implementation returns null.
      */
-    default Optional<VectorSimilarityFunction> similarityFunction() {
-        return Optional.empty();
+    default VectorSimilarityFunction similarityFunction() {
+        return null;
     }
 
     /**
-     * Returns the int8 similarity function this index was built with, for an index of int8 vectors, or empty
+     * Returns the int8 similarity function this index was built with, for an index of int8 vectors, or null
      * if it doesn't know one. An index reports at most one of this and {@link #similarityFunction()}.
      * <p>
-     * The default implementation returns empty.
+     * The default implementation returns null.
      */
-    default Optional<ByteVectorSimilarityFunction> byteSimilarityFunction() {
-        return Optional.empty();
+    default ByteVectorSimilarityFunction byteSimilarityFunction() {
+        return null;
     }
 
     /**

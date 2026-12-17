@@ -21,11 +21,13 @@ built concurrently and incrementally, and can be searched from disk with compres
 | Learn the API step by step | [Tutorial 1: Introduction](tutorials/1-intro-tutorial.md) |
 | Pick a quantizer and index layout | [Choosing an index](choosing-an-index.md) |
 | Understand how graphs are built, hierarchical or flat | [Graph construction](graph-construction.md) |
-| Learn one quantizer in depth | [PQ](pq.md), [ASH](ash-configuration.md), [NVQ](nvq.md), [BQ](bq.md) |
+| Build and search an index while vectors arrive | [Streaming index construction](streaming-indexes.md) |
+| Learn one quantizer in depth | [PQ](pq.md), [ASH](ash-configuration.md), [NVQ](nvq.md), [BQ](bq.md), [Affine INT8](aint8.md) |
 | Decide between fused and separated codes and vectors | [Fused and separated layouts](fused-and-separated.md) |
 | Trade recall against speed | [Tuning construction and search](tuning.md) |
 | Plan memory and disk | [Memory and disk sizing](sizing.md) |
 | Serve an index bigger than memory | [Larger-than-memory indexes](larger-than-memory-indexes.md) |
+| Number nodes by your own ids, with gaps | [Numbering nodes your own way](ordinal-mapping.md) |
 | Measure an index on your data | [Running benchmarks](benchmarking.md) |
 | Look up a class or method | [API reference (Javadoc)](https://javadoc.io/doc/io.github.jbellis/jvector) |
 

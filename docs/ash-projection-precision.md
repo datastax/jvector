@@ -20,7 +20,7 @@ instructions the processor supports:
 | x86-64 without VNNI | FP32 | |
 | AArch64 | FP32 | |
 | Panama provider (JDK 21+) | FP32 | `int8` and `fp16` run in Java there, more slowly than FP32; the native provider is recommended for ASH. |
-| Scalar provider, or Panama on JDK 20 | FP32 | `int8` and `fp16` are not supported; use `auto` or `fp32`. |
+| Scalar provider (including Java 20) | FP32 | `int8` and `fp16` are not supported; use `auto` or `fp32`. |
 
 To require INT8 and fail if it is unavailable, rather than fall back:
 

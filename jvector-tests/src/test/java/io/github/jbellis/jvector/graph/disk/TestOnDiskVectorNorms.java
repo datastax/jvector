@@ -23,6 +23,7 @@ import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedVectors;
+import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
@@ -59,7 +60,8 @@ public class TestOnDiskVectorNorms {
             maxNorm = Math.max(maxNorm, (float) Math.sqrt(VectorUtil.dotProduct(v, v)));
         }
         var ravv = new ListRandomAccessVectorValues(vectors, DIM);
-        var graph = new TestUtil.RandomlyConnectedGraphIndex(N, 8, random);
+        var graph = new TestUtil.RandomlyConnectedGraphIndex(N, 8, random)
+                .withSimilarity(VectorSimilarityFunction.DOT_PRODUCT);
         var query = TestUtil.randomVector(random, DIM);
         float queryNorm = (float) Math.sqrt(VectorUtil.dotProduct(query, query));
         Path directory = Files.createTempDirectory("ondisk-norms");
@@ -113,7 +115,8 @@ public class TestOnDiskVectorNorms {
             vectors.add(vts.createByteSequence(raw));
         }
         float maxNorm = (float) Math.sqrt(maxSquared);
-        var graph = new TestUtil.RandomlyConnectedGraphIndex(N, 8, random);
+        var graph = new TestUtil.RandomlyConnectedGraphIndex(N, 8, random)
+                .withByteSimilarity(ByteVectorSimilarityFunction.EUCLIDEAN);
         Path directory = Files.createTempDirectory("ondisk-int8-norms");
 
         // Unaligned and page-aligned records both keep the vectors and the stored length.

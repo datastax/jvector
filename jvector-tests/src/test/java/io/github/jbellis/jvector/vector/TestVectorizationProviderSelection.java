@@ -65,8 +65,10 @@ public class TestVectorizationProviderSelection {
         } catch (ClassNotFoundException e) { return false; }
     }
 
+    /** The provider JVector picks without native code: Panama from Java 21 with the vector module, else the scalar one. */
     private static String javaProvider() {
-        return HAS_VECTOR_MODULE ? "PanamaVectorizationProvider" : "DefaultVectorizationProvider";
+        return HAS_VECTOR_MODULE && Runtime.version().feature() >= 21
+                ? "PanamaVectorizationProvider" : "DefaultVectorizationProvider";
     }
 
     private static String probe(String cp, boolean vectorModule, boolean success, String... properties) throws Exception {

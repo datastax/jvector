@@ -30,10 +30,13 @@ import io.github.jbellis.jvector.graph.disk.feature.FeatureSource;
 import io.github.jbellis.jvector.graph.disk.feature.FusedASH;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.disk.feature.FusedFeature;
+import io.github.jbellis.jvector.graph.disk.feature.IndexSimilarity;
+import io.github.jbellis.jvector.graph.disk.feature.InlineAffineInt8Vectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.disk.feature.PageAlignment;
+import io.github.jbellis.jvector.graph.disk.feature.SeparatedByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedFeature;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import org.agrona.collections.Int2ObjectHashMap;
@@ -87,8 +90,6 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
     final int dimension;
     final NodeAtLevel entryNode;
     final int idUpperBound;
-    /** The similarity function the header records; none before version 8. */
-    private final RecordedSimilarity recordedSimilarity;
     private final RecordedCompression recordedCompression;
     /** Whether {@link #warnIfNotRecorded} has logged for this graph. */
     private final java.util.concurrent.atomic.AtomicBoolean similarityMismatchLogged =
@@ -110,6 +111,9 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
     private final List<Int2ObjectHashMap<int[]>> inMemoryNeighbors;
     // When using fused features, store the features fully in memory for layers > 0
     private final Int2ObjectHashMap<FusedFeature.InlineSource> inMemoryFeatures;
+    // The index's similarity: recorded in a version 7 file, or given when an older one is opened.
+    private VectorSimilarityFunction similarity;
+    private ByteVectorSimilarityFunction byteSimilarity;
 
     private OnDiskGraphIndex(ReaderSupplier readerSupplier, Header header, long neighborsOffset, RandomAccessReader reader) throws IOException
     {
@@ -124,8 +128,27 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
             this.entryNode = new NodeAtLevel(header.common.layerInfo.size() - 1, header.common.entryNode);
         }
         this.idUpperBound = header.common.idUpperBound;
-        this.recordedSimilarity = header.common.similarity;
         this.recordedCompression = header.common.compression;
+        // The similarity is recorded among the header's features but is a property of the index, not one of its
+        // features; the header was just read for this index, so it is taken out here.
+        var recorded = (IndexSimilarity) header.features.remove(FeatureId.SIMILARITY);
+        if (recorded != null) {
+            this.similarity = recorded.similarityFunction();
+            this.byteSimilarity = recorded.byteSimilarityFunction();
+            // The index's similarity governs everything in it; a model that records its own must agree.
+            var fusedASH = (FusedASH) header.features.get(FeatureId.FUSED_ASH);
+            if (fusedASH != null && fusedASH.getASH().similarityFunction() != similarity) {
+                throw new IOException("The index records similarity " + recorded + ", but its fused ASH model was"
+                        + " trained for " + fusedASH.getASH().similarityFunction());
+            }
+            var aint8 = (InlineAffineInt8Vectors) header.features.get(FeatureId.INLINE_AINT8_VECTORS);
+            if (aint8 != null && aint8.getQuantization().similarityFunction() != similarity) {
+                throw new IOException("The index records similarity " + recorded + ", but its inline AINT8 rows were"
+                        + " quantized for " + aint8.getQuantization().similarityFunction());
+            }
+        } else if (format.supportsFeature(FeatureId.SIMILARITY)) {
+            throw new IOException("A version " + version + " index records its similarity, and this one does not");
+        }
         this.features = Collections.unmodifiableMap(header.features);
         this.featureList = header.features.values().toArray(new Feature[0]);
         this.neighborsOffset = neighborsOffset;
@@ -133,8 +156,8 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
         inlineOffsets = new EnumMap<>(FeatureId.class);
         for (var entry : features.entrySet()) {
             var feature = entry.getValue();
-            // Page alignment places records but adds no bytes to them.
-            if (!(feature instanceof SeparatedFeature) && entry.getKey() != FeatureId.PAGE_ALIGNMENT) {
+            // Header-only features, such as page alignment, add no bytes to records.
+            if (!(feature instanceof SeparatedFeature) && !entry.getKey().isHeaderOnly()) {
                 inlineOffsets.put(entry.getKey(), inlineBlockSize);
                 inlineBlockSize += feature.featureSize();
             }
@@ -377,6 +400,30 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
     }
 
     /**
+     * As {@link #load(ReaderSupplier, long)}, for an index over float vectors searched with {@code similarity}. An
+     * index written before version 7, which does not record its similarity, takes this one as its own; a version 7
+     * index records its own, which must be this one.
+     *
+     * @throws IllegalArgumentException when the index records another similarity
+     */
+    public static OnDiskGraphIndex load(ReaderSupplier readerSupplier, long offset, VectorSimilarityFunction similarity) {
+        Objects.requireNonNull(similarity, "similarity");
+        var index = load(readerSupplier, offset);
+        if (index.similarity == null && index.byteSimilarity == null) {
+            index.similarity = similarity;
+        } else if (index.similarity != similarity) {
+            throw new IllegalArgumentException("The index records similarity "
+                    + (index.similarity != null ? index.similarity : index.byteSimilarity) + ", not " + similarity);
+        }
+        return index;
+    }
+
+    /** As {@link #load(ReaderSupplier, long, VectorSimilarityFunction)}, for an index at offset 0. */
+    public static OnDiskGraphIndex load(ReaderSupplier readerSupplier, VectorSimilarityFunction similarity) {
+        return load(readerSupplier, 0, similarity);
+    }
+
+    /**
      * Load an index from the given reader supplier where we will use the footer of the file to find the header.
      * In this implementation we will assume that the {@link ReaderSupplier} must vend slices of IndexOutput that contain the graph index and nothing else.
      * @param readerSupplier the reader supplier to use to read the graph index.
@@ -432,8 +479,33 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
     }
 
     @Override
+    public VectorSimilarityFunction similarityFunction() {
+        return similarity;
+    }
+
+    @Override
+    public ByteVectorSimilarityFunction byteSimilarityFunction() {
+        return byteSimilarity;
+    }
+
+    @Override
     public int size(int level) {
         return layerInfo.get(level).size;
+    }
+
+    /**
+     * False for a gap: an ordinal below {@link #getIdUpperBound} written with no node. On an index with gaps each
+     * call opens a view; to check many ordinals, hold a view and use {@link View#contains}.
+     */
+    @Override
+    public boolean containsNode(int nodeId) {
+        if (nodeId < 0 || nodeId >= idUpperBound) return false;
+        if (idUpperBound == size(0)) return true;
+        try (var view = getView()) {
+            return view.contains(0, nodeId);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     @Override
@@ -604,20 +676,6 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
     }
 
     /**
-     * Returns the similarity function this graph records: from version 8, the one in its header; before that,
-     * the one its fused ASH model was trained with, if it has one. Empty if it records none.
-     */
-    @Override
-    public java.util.Optional<VectorSimilarityFunction> similarityFunction() {
-        var recorded = recordedSimilarity.floatFunction();
-        if (recorded.isPresent()) {
-            return recorded;
-        }
-        var feature = (FusedASH) features.get(FeatureId.FUSED_ASH);
-        return feature == null ? java.util.Optional.empty() : java.util.Optional.of(feature.getASH().similarityFunction());
-    }
-
-    /**
      * The compression of the codes this graph is searched with: PQ or ASH for fused codes, or the type its writer
      * declared for codes stored beside it ({@code withCompressionType}, format version 8). {@code NONE} means it is
      * searched with its stored vectors alone. Empty when unknown: nothing was declared, or the file was written
@@ -636,27 +694,30 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
      * @return whether this call logged
      */
     boolean warnIfNotRecorded(VectorSimilarityFunction vsf) {
-        var recorded = recordedSimilarity.floatFunction();
-        if (!recorded.isPresent() || recorded.get() == vsf || similarityMismatchLogged.getAndSet(true)) {
+        if (similarity == null || similarity == vsf || similarityMismatchLogged.getAndSet(true)) {
             return false;
         }
         logger.warn("The graph records {} similarity but is being searched by {}; its scores use {}. Search with "
                 + "GraphSearcher.search(query, topK, rerankK, acceptOrds) to score by the recorded function. "
-                + "Logged once per graph.", recorded.get(), vsf, vsf);
+                + "Logged once per graph.", similarity, vsf, vsf);
         return true;
     }
 
-    /** Returns the int8 similarity function this graph's header records (version 8 and later), if any. */
-    @Override
-    public java.util.Optional<ByteVectorSimilarityFunction> byteSimilarityFunction() {
-        return recordedSimilarity.byteFunction();
+    /** As {@link #warnIfNotRecorded(VectorSimilarityFunction)}, for a graph of int8 vectors. */
+    boolean warnIfNotRecorded(ByteVectorSimilarityFunction bvsf) {
+        if (byteSimilarity == null || byteSimilarity == bvsf || similarityMismatchLogged.getAndSet(true)) {
+            return false;
+        }
+        logger.warn("The graph records {} similarity but is being searched by {}; its scores use {}. "
+                + "Logged once per graph.", byteSimilarity, bvsf, bvsf);
+        return true;
     }
 
     /**
-     * Returns a preparer for queries scored by the similarity function this graph records: one for its fused ASH
-     * model, or, from format version 8, one for its fused PQ codes, NVQ vectors or inline float vectors. Empty
-     * for a graph that records no float similarity function or stores no float scorer, such as an int8 graph;
-     * search those through the explicit-function path.
+     * Returns a preparer for queries scored by this graph's similarity function: one for its fused ASH model, or
+     * one for its fused PQ codes, NVQ vectors or inline float vectors. Empty for a graph that doesn't know its float
+     * similarity function (written before format version 7 and opened without one) or stores no float scorer, such
+     * as an int8 graph; search those through the explicit-function path.
      * <p>
      * Reranking a prepared query ({@code scoreProviderFor(prepared, true)}) needs vectors the view can read: inline
      * vectors or NVQ. A fused-PQ graph whose vectors are stored only as separated features is still offered a
@@ -669,13 +730,12 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
         if (feature != null) {
             return java.util.Optional.of(new io.github.jbellis.jvector.quantization.ASHQueryPreparer(((FusedASH) feature).getASH()));
         }
-        var similarity = recordedSimilarity.floatFunction();
         boolean scores = features.containsKey(FeatureId.FUSED_PQ) || features.containsKey(FeatureId.NVQ_VECTORS)
                 || features.containsKey(FeatureId.INLINE_VECTORS);
-        if (similarity.isEmpty() || !scores) {
+        if (similarity == null || !scores) {
             return java.util.Optional.empty();
         }
-        return java.util.Optional.of(new OnDiskQueryPreparer(this, similarity.get()));
+        return java.util.Optional.of(new OnDiskQueryPreparer(this, similarity));
     }
 
     public class View implements FeatureSource, ScoringView, RandomAccessVectorValues {
@@ -819,10 +879,10 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
 
         /**
          * Returns the signed int8 vector stored for {@code node} via the
-         * {@link FeatureId#INLINE_BYTE_VECTORS} feature.
+         * {@link FeatureId#INLINE_BYTE_VECTORS} or {@link FeatureId#SEPARATED_BYTE_VECTORS} feature.
          *
          * @throws UnsupportedOperationException if the graph was not written with
-         *         {@link InlineByteVectors}
+         *         {@link InlineByteVectors} or {@link SeparatedByteVectors}
          */
         public ByteSequence<?> getByteVector(int node) {
             ByteSequence<?> vec = vectorTypeSupport.createByteSequence(dimension);
@@ -836,14 +896,18 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
          * to avoid allocating a new vector per read.
          *
          * @throws UnsupportedOperationException if the graph was not written with
-         *         {@link InlineByteVectors}
+         *         {@link InlineByteVectors} or {@link SeparatedByteVectors}
          */
         public void getByteVectorInto(int node, ByteSequence<?> destination) {
-            if (!features.containsKey(FeatureId.INLINE_BYTE_VECTORS)) {
-                throw new UnsupportedOperationException("No inline byte vectors in this graph");
+            var feature = features.get(FeatureId.INLINE_BYTE_VECTORS);
+            if (feature == null) {
+                feature = features.get(FeatureId.SEPARATED_BYTE_VECTORS);
+            }
+            if (feature == null) {
+                throw new UnsupportedOperationException("No byte vectors in this graph");
             }
             try {
-                long diskOffset = offsetFor(node, FeatureId.INLINE_BYTE_VECTORS);
+                long diskOffset = offsetFor(node, feature.id());
                 reader.seek(diskOffset);
                 vectorTypeSupport.readByteSequence(reader, destination);
             } catch (IOException e) {
@@ -865,6 +929,7 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
             if (!features.containsKey(FeatureId.INLINE_BYTE_VECTORS)) {
                 throw new UnsupportedOperationException("No inline byte vectors in this graph");
             }
+            warnIfNotRecorded(bvsf);
             var query = bvsf.similarityInput(queryBytes);
             return new ScoreFunction.ExactScoreFunction() {
                 private final ByteSequence<?> scratch = vectorTypeSupport.createByteSequence(dimension);
@@ -875,6 +940,19 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
                     return bvsf.compare(query, scratch);
                 }
             };
+        }
+
+        /**
+         * Exact scores of {@code queryBytes} by the index's int8 similarity; see
+         * {@link #byteVectorRerankerFor(ByteSequence, ByteVectorSimilarityFunction)}.
+         *
+         * @throws IllegalStateException when the index does not record an int8 similarity
+         */
+        public ScoreFunction.ExactScoreFunction byteVectorRerankerFor(ByteSequence<?> queryBytes) {
+            if (byteSimilarity == null) {
+                throw new IllegalStateException("The index does not record an int8 similarity");
+            }
+            return byteVectorRerankerFor(queryBytes, byteSimilarity);
         }
 
         public NodesIterator getNeighborsIterator(int level, int node) {
@@ -994,8 +1072,21 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
 
         @Override
         public boolean contains(int level, int node) {
-            if (level == 0) return node < idUpperBound;
+            if (level == 0) {
+                if (node < 0 || node >= idUpperBound) return false;
+                // a gap's record holds id -1; an index without gaps has none to read for
+                return idUpperBound == layerInfo.get(0).size || isNodeRecord(node);
+            }
             return inMemoryNeighbors.get(level).containsKey(node);
+        }
+
+        private boolean isNodeRecord(int node) {
+            try {
+                reader.seek(baseNodeOffsetFor(node));
+                return reader.readInt() != -1;
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
 
         @Override
@@ -1003,10 +1094,24 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
             return Bits.ALL;
         }
 
+        /**
+         * True for this class, whose neighbor lists come from the file. A subclass may change the neighbors it
+         * reports, so it reports false unless it overrides this.
+         */
+        @Override
+        public boolean neighborsAreFixed() {
+            return getClass() == View.class;
+        }
+
         @Override
         public void close() throws IOException {
             featureScratch = null;
             reader.close();
+        }
+
+        @Override
+        public VectorSimilarityFunction similarityFunction() {
+            return similarity;
         }
 
         @Override
@@ -1018,6 +1123,7 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
                 throw new IllegalArgumentException("The index's ASH model was trained for "
                         + ashFeature.getASH().similarityFunction() + "; requested reranking by " + vsf);
             }
+            // Otherwise scored by vsf; a different similarity than the index's is logged, not refused.
             warnIfNotRecorded(vsf);
             if (features.containsKey(FeatureId.INLINE_VECTORS)) {
                 // Exact scores of the inline vectors, reporting the dot-product bound adaptive stopping needs: the
@@ -1040,6 +1146,12 @@ public class OnDiskGraphIndex implements PersistableGraphIndex
                 };
             } else if (features.containsKey(FeatureId.NVQ_VECTORS)) {
                 return ((NVQ) features.get(FeatureId.NVQ_VECTORS)).rerankerFor(queryVector, vsf, this);
+            } else if (features.containsKey(FeatureId.INLINE_AINT8_VECTORS)) {
+                return ((InlineAffineInt8Vectors) features.get(FeatureId.INLINE_AINT8_VECTORS))
+                        .rerankerFor(queryVector, vsf, this);
+            } else if (features.containsKey(FeatureId.INLINE_BYTE_VECTORS)) {
+                // A float query cannot score int8 vectors; they are reranked by an int8 query.
+                throw new UnsupportedOperationException("This graph stores int8 vectors; rerank with byteVectorRerankerFor");
             } else {
                 throw new UnsupportedOperationException("No reranker available for this graph");
             }

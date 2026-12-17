@@ -110,8 +110,8 @@ public class ScoreProviderHnswBuilder extends HnswIndexBuilder {
     }
 
     @Override
-    Optional<VectorSimilarityFunction> similarityFunction() {
-        return scoreProvider.searchSimilarityFunction();
+    VectorSimilarityFunction similarityFunction() {
+        return scoreProvider.similarityFunction();
     }
 
     @Override

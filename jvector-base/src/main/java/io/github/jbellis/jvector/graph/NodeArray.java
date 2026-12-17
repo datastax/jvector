@@ -239,6 +239,11 @@ public class NodeArray {
         return start;
     }
 
+    /** The heap this array takes, by its capacity. */
+    public long ramBytesUsed() {
+        return ramBytesUsed(nodes.length);
+    }
+
     public static long ramBytesUsed(int size) {
         int REF_BYTES = RamUsageEstimator.NUM_BYTES_OBJECT_REF;
         int AH_BYTES = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER;

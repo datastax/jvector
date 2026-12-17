@@ -41,4 +41,11 @@ public interface SearchScoreProvider {
      * {@link ScoreFunction#dotProductBound}.
      */
     default float dotProductBound() { return scoreFunction().dotProductBound(); }
+
+    /** Gives back the scratch its score functions borrowed (see {@link ScoreFunction#release}). */
+    default void release() {
+        scoreFunction().release();
+        ScoreFunction.ExactScoreFunction reranker = reranker();
+        if (reranker != null) reranker.release();
+    }
 }

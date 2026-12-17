@@ -112,7 +112,7 @@ public class OnDiskGraphIndexWriter extends RandomAccessOnDiskGraphIndexWriter {
                 continue;
             }
 
-            if (!graph.containsNode(originalOrdinal)) {
+            if (!view.contains(0, originalOrdinal)) {
                 var msg = String.format("Ordinal mapper mapped new ordinal %s to non-existing node %s", newOrdinal, originalOrdinal);
                 throw new IllegalStateException(msg);
             }
@@ -159,17 +159,22 @@ public class OnDiskGraphIndexWriter extends RandomAccessOnDiskGraphIndexWriter {
      */
     public static class Builder extends AbstractGraphIndexWriter.Builder<OnDiskGraphIndexWriter, RandomAccessWriter> {
         private long startOffset = 0L;
+        private final Path outPath;
 
-        /**
-         * Writes to the file at {@code outPath}, which is opened (and created if needed) by
-         * {@link #build()}, not here; the writer that {@code build()} returns closes it.
-         */
+        /** Writes to {@code outPath}, which {@link #build} opens once it has checked the settings. */
         public Builder(GraphIndex graphIndex, Path outPath) throws FileNotFoundException {
-            super(graphIndex, () -> new BufferedRandomAccessWriter(outPath));
+            super(graphIndex, null);
+            this.outPath = outPath;
         }
 
         public Builder(GraphIndex graphIndex, RandomAccessWriter out) {
             super(graphIndex, out);
+            this.outPath = null;
+        }
+
+        @Override
+        protected RandomAccessWriter openOutput() throws IOException {
+            return new BufferedRandomAccessWriter(outPath);
         }
 
         /**

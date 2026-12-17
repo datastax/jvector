@@ -31,6 +31,13 @@ indexes (`StreamingASHIndex`) already hold one code per vector, so they are usua
 way; BenchYAML's streaming cases write those codes beside the flushed index and load them when the
 index is opened.
 
+Separate codes are stored by ordinal, so they must follow the ordinals the graph is written with.
+After `cleanup()` removes deleted nodes, the writer numbers the remaining nodes 0..n−1. A streaming
+index's codes (`MutablePQVectors`, `MutableASHVectors`, `AffineInt8Vectors`) are written in that
+order, without encoding again, by `write(out, version, newToOld)`; codes for a newly trained model
+are encoded in it, `compressor.encodeAll(new RemappedRandomAccessVectorValues(vectors, newToOld))`.
+[Affine INT8 graphs](aint8.md#write-it-to-disk) shows the whole flush.
+
 As a rough guide, fused codes add degree × code bytes to every record. At degree 32 with 128-byte
 codes that is 4 KB per node, more than the rest of a typical record; see
 [Memory and disk sizing](sizing.md).

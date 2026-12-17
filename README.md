@@ -77,7 +77,7 @@ and one index can hold far more vectors than would fit uncompressed:
   `-Dnative.onednn=true` option below also needs CMake 3.13 or newer. On Ubuntu,
   `bash build_native_lib.sh --auto-install-deps` (in `jvector-native/src/main/native/src`) installs them.
 - **macOS and other platforms** build without the native library and use the Panama Vector API on
-  Java 20 and newer. Everything below runs there except HelloASHWorldInt8 and HelloASHWorldFp16.
+  Java 21 and newer. Everything below runs there except HelloASHWorldInt8 and HelloASHWorldFp16.
 
 ### Using JVector in your project
 
@@ -242,12 +242,12 @@ ASH also brings:
 
 ### On-disk format version 8
 
-JVector now writes on-disk format version 8 by default, for every index. Version 8 records the index's
-similarity function in the header, so a loaded index knows how it was built:
-`searcher.search(query, topK, rerankK, Bits.ALL)` searches by that function, and the older
-`search(..., similarityFunction, ...)` logs a warning when it is given a different one. Version 7 added
-fused ASH, separate ASH codes and page-aligned records, which require version 7 or later. JVector 4.0.x
-reads up to version 6 and 4.1.0-rc.1 up to version 7; to keep a rollback possible, write the older
+JVector now writes on-disk format version 8 by default, for every index. Version 8 records the compression
+of the codes an index is searched with. Version 7 records the index's similarity function, so a loaded
+index knows how it was built: `searcher.search(query, topK, rerankK, Bits.ALL)` searches by that function,
+and the older `search(..., similarityFunction, ...)` logs a warning when it is given a different one.
+Version 7 also added fused ASH, separate ASH codes and page-aligned records, which require version 7 or
+later. JVector 4.0.x reads up to version 6, and 4.1.0-rc.1 and 4.1.0-rc.2 up to version 7; to keep a rollback possible, write the older
 version with `withVersion` until every reader is upgraded. Page-aligned
 records (`withPageAlignment`, for any index) keep each node's record from crossing a device page, so
 a larger-than-memory index reads one page per node it expands instead of sometimes two; see [Building and serving larger-than-memory indexes](./docs/larger-than-memory-indexes.md).
@@ -279,7 +279,7 @@ datasets use fused ASH by default.
 
 On Java 22 and later, JVector prefers its native provider, built on
 [Google Highway](https://github.com/google/highway), when the native library is available. Native
-libraries are bundled for Linux x86-64 (SSE4.2 or newer) and Linux AArch64. Java 20 and 21 use the
+libraries are bundled for Linux x86-64 (SSE4.2 or newer) and Linux AArch64. Java 21 uses the
 Panama Vector API, and older runtimes use a scalar Java implementation.
 
 Highway lets each kernel be written once and compiled for every instruction-set tier; at startup
@@ -354,7 +354,7 @@ installs the toolchain and builds the library.
 Run the tests with:
 
 ```bash
-mvn test                                       # all modules, with the SIMD providers on JDK 20+
+mvn test                                       # all modules, with the SIMD providers on JDK 21+
 mvn -DskipScalar=false test                    # also run the scalar provider tests
 mvn -pl jvector-tests -am -Pjdk11 -DskipSIMD=true \
   -Djvm=/path/to/jdk-11/bin/java test           # scalar tests on a Java 11 runtime

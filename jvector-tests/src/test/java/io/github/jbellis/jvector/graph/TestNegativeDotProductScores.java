@@ -115,7 +115,7 @@ public class TestNegativeDotProductScores extends LuceneTestCase {
     @Test
     public void testStaticSearchReturnsNegativeScores() {
         var vectors = alongXAxis(-2, -3, -4, -5, -6, -7, -8, -9, -10);
-        var graph = new TestUtil.FullyConnectedGraphIndex(0, vectors.size());
+        var graph = new TestUtil.FullyConnectedGraphIndex(0, vectors.size()).withSimilarity(DOT);
         var result = GraphSearcher.search(query(), 5, 5, vectors, DOT, graph, Bits.ALL);
         assertEquals(5, result.getNodes().length);
         for (int i = 0; i < 5; i++) {

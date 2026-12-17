@@ -33,14 +33,12 @@ import java.io.UncheckedIOException;
 public class SeparatedNVQ extends AbstractSeparatedFeature {
     private final NVQuantization nvq;
     private final NVQScorer scorer;
-    private final ThreadLocal<NVQuantization.QuantizedVector> reusableQuantizedVector;
     private long offset;
 
     public SeparatedNVQ(NVQuantization nvq, long offset) {
         this.nvq = nvq;
         this.offset = offset;
         scorer = new NVQScorer(this.nvq);
-        reusableQuantizedVector = ThreadLocal.withInitial(() -> NVQuantization.QuantizedVector.createEmpty(nvq.subvectorSizesAndOffsets, nvq.bitsPerDimension));
     }
 
     @Override
@@ -118,13 +116,14 @@ public class SeparatedNVQ extends AbstractSeparatedFeature {
         var function = scorer.scoreFunctionFor(queryVector, vsf);
 
         return node2 -> {
+            NVQuantization.QuantizedVector quantized = NVQScratch.forShape(nvq);
             try {
                 var reader = source.featureReaderForNode(node2, FeatureId.SEPARATED_NVQ);
-                NVQuantization.QuantizedVector.loadInto(reader, reusableQuantizedVector.get());
+                NVQuantization.QuantizedVector.loadInto(reader, quantized);
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
-            return function.similarityTo(reusableQuantizedVector.get());
+            return function.similarityTo(quantized);
         };
     }
 }

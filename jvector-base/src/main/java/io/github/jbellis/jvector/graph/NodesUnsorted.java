@@ -26,6 +26,7 @@ package io.github.jbellis.jvector.graph;
 
 import io.github.jbellis.jvector.graph.NodeQueue.NodeConsumer;
 import io.github.jbellis.jvector.util.ArrayUtil;
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 
 /**
  * NodesUnsorted contains scored node ids in insertion order.
@@ -34,6 +35,13 @@ public class NodesUnsorted {
     protected int size;
     float[] score;
     int[] node;
+
+    /** The heap these nodes take: the object and its arrays, which grow to the most nodes held. */
+    public long ramBytesUsed() {
+        return SHALLOW_BYTES + RamUsageEstimator.sizeOf(score) + RamUsageEstimator.sizeOf(node);
+    }
+
+    private static final long SHALLOW_BYTES = RamUsageEstimator.shallowSizeOfInstance(NodesUnsorted.class);
 
     public NodesUnsorted(int initialSize) {
         node = new int[initialSize];

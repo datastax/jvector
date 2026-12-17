@@ -22,6 +22,7 @@ import io.github.jbellis.jvector.graph.disk.CommonHeader;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 import java.io.IOException;
@@ -100,6 +101,14 @@ public class SeparatedVectors extends AbstractSeparatedFeature {
     public void writeHeader(IndexWriter out, int version) throws IOException {
         out.writeLong(offset);
         written.write(out, version);
+    }
+
+    /**
+     * Counts {@code vector} in the largest length this feature's header stores, for writers that serialize separated
+     * vectors themselves instead of through {@link #writeSeparately}.
+     */
+    public void recordWritten(VectorFloat<?> vector) {
+        written.record(vector);
     }
 
     @Override

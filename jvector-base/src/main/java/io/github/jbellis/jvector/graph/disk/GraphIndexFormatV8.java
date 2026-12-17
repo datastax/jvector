@@ -25,9 +25,9 @@ import java.io.IOException;
  * Format for version 8 of the on-disk graph format.
  * Version 8 characteristics:
  * - Everything in version 7: the same graph records, features and footer
- * - Records the similarity function the graph was built with in the common header, after the layer info
- *   (see {@link RecordedSimilarity}), so that searches can be checked against it
- * - Then the compression of the codes the graph is searched with (see {@link RecordedCompression})
+ * - Records the compression of the codes the graph is searched with in the common header, after the layer
+ *   info (see {@link RecordedCompression}). The similarity is recorded as in version 7, by the
+ *   {@link io.github.jbellis.jvector.graph.disk.feature.FeatureId#SIMILARITY} feature.
  */
 final class GraphIndexFormatV8 extends GraphIndexFormatV7 {
 
@@ -39,21 +39,19 @@ final class GraphIndexFormatV8 extends GraphIndexFormatV7 {
     @Override
     public void writeCommonHeader(IndexWriter out, CommonHeader header) throws IOException {
         super.writeCommonHeader(out, header);
-        header.similarity.write(out);
         header.compression.write(out);
     }
 
     @Override
     public CommonHeader readCommonHeader(RandomAccessReader in, int size) throws IOException {
         CommonHeader common = super.readCommonHeader(in, size);
-        RecordedSimilarity similarity = RecordedSimilarity.read(in);
         RecordedCompression compression = RecordedCompression.read(in);
         return new CommonHeader(common.version, common.dimension, common.entryNode, common.layerInfo,
-                common.idUpperBound, similarity, compression);
+                common.idUpperBound, compression);
     }
 
     @Override
     public int commonHeaderSize() {
-        return super.commonHeaderSize() + RecordedSimilarity.SIZE + RecordedCompression.SIZE;
+        return super.commonHeaderSize() + RecordedCompression.SIZE;
     }
 }

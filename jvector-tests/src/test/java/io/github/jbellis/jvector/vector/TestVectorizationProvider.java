@@ -171,6 +171,38 @@ public class TestVectorizationProvider extends RandomizedTest {
         }
     }
 
+    /** The int8 kernels of the int8 graphs: the SIMD provider must give the scalar results exactly. */
+    @Test
+    public void testInt8DotProductsMatchScalar() {
+        Assume.assumeTrue(hasSimd);
+        VectorUtilSupport scalar = new DefaultVectorizationProvider().getVectorUtilSupport();
+        VectorUtilSupport simd = VectorizationProvider.getInstance().getVectorUtilSupport();
+        for (int dim : new int[]{1, 7, 16, 63, 64, 65, 255, 256, 384, 768, 1024, 1031, 1536, 3072}) {
+            int stride = dim + 5, count = 7;
+            byte[] query = new byte[dim + 3];
+            byte[] rows = new byte[count * stride];
+            getRandom().nextBytes(query);
+            getRandom().nextBytes(rows);
+            query[3] = -128;
+            rows[1] = -128;
+            if (dim > 1024) {
+                // keep the pair products small enough that the native pair kernel's float result is exact
+                for (int i = 0; i < query.length; i++) query[i] = (byte) (query[i] / 4);
+                for (int i = 0; i < rows.length; i++) rows[i] = (byte) (rows[i] / 4);
+            }
+            int[] want = new int[count], got = new int[count + 1];
+            got[count] = 42;
+            scalar.int8DotProducts(query, 3, rows, stride, count, dim, want);
+            simd.int8DotProducts(query, 3, rows, stride, count, dim, got);
+            for (int r = 0; r < count; r++) {
+                Assert.assertEquals("rows dim=" + dim + " row=" + r, want[r], got[r]);
+                Assert.assertEquals("pair dim=" + dim + " row=" + r, want[r],
+                                    simd.int8DotProduct(query, 3, rows, r * stride, dim));
+            }
+            Assert.assertEquals("wrote past count", 42, got[count]);
+        }
+    }
+
     /**
      * SIMD kernels must treat bytes as signed. This test uses vectors whose
      * correct result depends on negative byte values to catch sign-extension bugs.

@@ -18,6 +18,7 @@ package io.github.jbellis.jvector.example.yaml;
 
 import io.github.jbellis.jvector.example.util.CompressorParameters;
 import io.github.jbellis.jvector.example.benchmarks.datasets.DataSet;
+import io.github.jbellis.jvector.graph.StreamingAffineInt8Index;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
@@ -33,8 +34,8 @@ public class Compression {
 
     void validateSchema3(String section, boolean search) {
         String path = section + ".compression";
-        if (type == null || !List.of("None", "ASH", "PQ", "BQ").contains(type)) {
-            throw new IllegalArgumentException(path + ".type must be None, ASH, PQ, or BQ");
+        if (type == null || !List.of("None", "ASH", "PQ", "BQ", "AINT8").contains(type)) {
+            throw new IllegalArgumentException(path + ".type must be None, ASH, PQ, BQ, or AINT8");
         }
         if (scoring != null && (search || !"ASH".equals(type)
                 || !List.of("symmetric", "asymmetric", "mixed").contains(scoring))) {
@@ -52,6 +53,9 @@ public class Compression {
                 break;
             case "PQ":
                 allowed = Set.of("m", "mFactor", "k", "centerData", "anisotropicThreshold");
+                break;
+            case "AINT8":
+                allowed = Set.of("meanSample");
                 break;
             default:
                 allowed = Set.of();
@@ -146,6 +150,11 @@ public class Compression {
                 };
             case "BQ":
                 return ds -> new CompressorParameters.BQParameters();
+            case "AINT8":
+                String defaultSample = String.valueOf(StreamingAffineInt8Index.DEFAULT_TRAINING_COUNT);
+                int meanSample = Integer.parseInt(parameters == null ? defaultSample
+                        : parameters.getOrDefault("meanSample", defaultSample));
+                return ds -> new CompressorParameters.AINT8Parameters(meanSample);
             case "ASH":
                 return ds -> {
                     if (parameters == null) {

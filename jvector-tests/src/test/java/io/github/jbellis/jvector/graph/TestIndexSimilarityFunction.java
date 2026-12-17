@@ -28,14 +28,14 @@ import io.github.jbellis.jvector.vector.types.VectorFloat;
 import org.junit.Test;
 
 import java.util.List;
-import java.util.Optional;
 
 import static io.github.jbellis.jvector.TestUtil.createRandomVectors;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 
 /**
  * Tests that an in-memory index reports the similarity function it was built with, through every way of
- * building one, and reports none when it can't know. {@code TestRecordedSimilarity} covers on-disk graphs.
+ * building one, and reports none when it can't know. {@code TestIndexSimilarity} covers on-disk graphs.
  */
 @ThreadLeakScope(ThreadLeakScope.Scope.NONE)
 public class TestIndexSimilarityFunction extends RandomizedTest {
@@ -54,7 +54,7 @@ public class TestIndexSimilarityFunction extends RandomizedTest {
             for (CompressionType compression : CompressionType.values()) {
                 try (HnswIndexBuilder builder = Indexes.hnswBuilder(ravv, vsf).withCompressionType(compression)) {
                     PersistableGraphIndex graph = builder.buildAndPopulate();
-                    assertEquals(vsf + " " + compression, Optional.of(vsf), graph.similarityFunction());
+                    assertEquals(vsf + " " + compression, vsf, graph.similarityFunction());
                 }
             }
         }
@@ -65,13 +65,13 @@ public class TestIndexSimilarityFunction extends RandomizedTest {
         var ravv = unitRavv(100, DIMENSION);
         for (VectorSimilarityFunction vsf : VectorSimilarityFunction.values()) {
             var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, vsf);
-            assertEquals(Optional.of(vsf), bsp.searchSimilarityFunction());
+            assertEquals(vsf, bsp.similarityFunction());
             try (HnswIndexBuilder builder = Indexes.hnswBuilder(bsp, DIMENSION)) {
-                assertEquals(Optional.of(vsf), builder.populateGraph(ravv).similarityFunction());
+                assertEquals(vsf, builder.populateGraph(ravv).similarityFunction());
             }
             // the legacy builder, unchanged for existing callers, reports it too
             try (var legacy = new GraphIndexBuilder(bsp, DIMENSION, 16, 50, 1.2f, 1.2f, true)) {
-                assertEquals(Optional.of(vsf), legacy.build(ravv).similarityFunction());
+                assertEquals(vsf, legacy.build(ravv).similarityFunction());
             }
         }
     }
@@ -80,7 +80,7 @@ public class TestIndexSimilarityFunction extends RandomizedTest {
     public void aCustomScoreProviderNamesNoFunction() throws Exception {
         var ravv = unitRavv(100, DIMENSION);
         var inner = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.COSINE);
-        // a caller's own provider, written before searchSimilarityFunction existed
+        // a caller's own provider, written before similarityFunction existed
         var custom = new BuildScoreProvider() {
             @Override public boolean isExact() { return inner.isExact(); }
             @Override public VectorFloat<?> approximateCentroid() { return inner.approximateCentroid(); }
@@ -88,9 +88,9 @@ public class TestIndexSimilarityFunction extends RandomizedTest {
             @Override public SearchScoreProvider searchProviderFor(int node1) { return inner.searchProviderFor(node1); }
             @Override public SearchScoreProvider diversityProviderFor(int node1) { return inner.diversityProviderFor(node1); }
         };
-        assertEquals(Optional.empty(), custom.searchSimilarityFunction());
+        assertNull(custom.similarityFunction());
         try (var builder = new GraphIndexBuilder(custom, DIMENSION, 16, 50, 1.2f, 1.2f, true)) {
-            assertEquals(Optional.empty(), builder.build(ravv).similarityFunction());
+            assertNull(builder.build(ravv).similarityFunction());
         }
     }
 }

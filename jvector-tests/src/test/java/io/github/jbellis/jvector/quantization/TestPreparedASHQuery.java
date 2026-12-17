@@ -209,6 +209,7 @@ public class TestPreparedASHQuery {
             @Override public List<Integer> maxDegrees() { return List.of(16, 0); }
             @Override public int getDimension() { return 64; }
         };
+        graph.withSimilarity(VectorSimilarityFunction.DOT_PRODUCT);
         for (int bits : new int[]{1, 2, 3, 4, 9}) {
             var ash = model(values, bits);
             var encoded = ash.encodeAll(ravv, ForkJoinPool.commonPool());

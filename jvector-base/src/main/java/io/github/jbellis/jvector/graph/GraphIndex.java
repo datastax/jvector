@@ -28,6 +28,7 @@ import io.github.jbellis.jvector.api.Index;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.Accountable;
 import io.github.jbellis.jvector.util.Bits;
+import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
@@ -113,6 +114,20 @@ public interface GraphIndex extends Index, Accountable {
      * @return the dimension of the vectors in the graph
      */
     int getDimension();
+
+    /**
+     * The similarity the index was built for and is searched with, a property of the index. Null when the index
+     * holds int8 vectors (see {@link #byteSimilarityFunction}), or when it is unknown: the graph's score provider did
+     * not say, or the index was read from a file that does not record it and opened without it.
+     */
+    default VectorSimilarityFunction similarityFunction() {
+        return null;
+    }
+
+    /** The similarity of an index over int8 vectors; null for float vectors, or when it is unknown. */
+    default ByteVectorSimilarityFunction byteSimilarityFunction() {
+        return null;
+    }
 
     /**
      * @return the first ordinal greater than all node ids in the graph.  Equal to size() in simple cases;
@@ -208,6 +223,14 @@ public interface GraphIndex extends Index, Accountable {
         void processNeighbors(int level, int node, ScoreFunction scoreFunction, IntMarker visited, NeighborProcessor neighborProcessor);
 
         /**
+         * True when no node's neighbor list can change while this view is open, as for an on-disk graph. A view that
+         * wraps another must forward this. GraphSearcher.resume() then skips expanding nodes it has already expanded.
+         */
+        default boolean neighborsAreFixed() {
+            return false;
+        }
+
+        /**
          * This method is deprecated as most View usages should not need size.
          * Where they do, they could access the graph.
          * @return the number of nodes in the graph
@@ -254,7 +277,13 @@ public interface GraphIndex extends Index, Accountable {
             throw new UnsupportedOperationException("Prepared query scoring is unavailable");
         }
 
+        /**
+         * Exact scores of {@code queryVector} by {@code vsf}, which must be the index's similarity when it records
+         * one; an index that does not (one written before version 7 and opened without it) is scored by {@code vsf}.
+         */
         ScoreFunction.ExactScoreFunction rerankerFor(VectorFloat<?> queryVector, VectorSimilarityFunction vsf);
+
+        /** Approximate scores of {@code queryVector} by {@code vsf}, under the same rule as {@link #rerankerFor}. */
         ScoreFunction.ApproximateScoreFunction approximateScoreFunctionFor(VectorFloat<?> queryVector, VectorSimilarityFunction vsf);
 
         /**
@@ -264,6 +293,38 @@ public interface GraphIndex extends Index, Accountable {
         default boolean hasApproximateScores() {
             return false;
         }
+
+        /** The index's similarity, or null when it is unknown; see {@link GraphIndex#similarityFunction}. */
+        default VectorSimilarityFunction similarityFunction() {
+            return null;
+        }
+
+        /**
+         * Exact scores of {@code queryVector} by the index's similarity.
+         *
+         * @throws IllegalStateException when the index's similarity is unknown
+         */
+        default ScoreFunction.ExactScoreFunction rerankerFor(VectorFloat<?> queryVector) {
+            return rerankerFor(queryVector, knownSimilarity(similarityFunction()));
+        }
+
+        /**
+         * Approximate scores of {@code queryVector} by the index's similarity.
+         *
+         * @throws IllegalStateException when the index's similarity is unknown
+         */
+        default ScoreFunction.ApproximateScoreFunction approximateScoreFunctionFor(VectorFloat<?> queryVector) {
+            return approximateScoreFunctionFor(queryVector, knownSimilarity(similarityFunction()));
+        }
+    }
+
+    /** {@code similarity}, the index's similarity; throws IllegalStateException when it is unknown. */
+    private static VectorSimilarityFunction knownSimilarity(VectorSimilarityFunction similarity) {
+        if (similarity == null) {
+            throw new IllegalStateException("The index's similarity is unknown: an index written before version 7"
+                    + " takes it when it is opened");
+        }
+        return similarity;
     }
 
     static String prettyPrint(GraphIndex graph) {

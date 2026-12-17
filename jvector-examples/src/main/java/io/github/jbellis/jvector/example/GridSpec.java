@@ -77,11 +77,6 @@ public final class GridSpec {
             if (Boolean.TRUE.equals(construction.streaming)) {
                 if (construction.coldStartSize != null)
                     sweeps.sweep("construction.coldStartSize", construction.coldStartSize, BuildConfig.Builder::coldStartSize);
-                if (construction.trainWhileStreaming != null)
-                    sweeps.sweep("construction.trainWhileStreaming", construction.trainWhileStreaming,
-                            BuildConfig.Builder::trainWhileStreaming);
-                if (construction.refineAfter != null)
-                    sweeps.sweep("construction.refineAfter", construction.refineAfter, BuildConfig.Builder::refineAfter);
             }
             return sweeps
                     .featureSets(List.of())
@@ -148,6 +143,7 @@ public final class GridSpec {
         // traversal scores for uncompressed search, independently of the reranking policy.
         var base = EnumSet.noneOf(FeatureId.class);
         if ("NVQ".equals(build.rerankingType)) base.add(FeatureId.NVQ_VECTORS);
+        if ("AINT8".equals(build.rerankingType)) base.add(FeatureId.INLINE_AINT8_VECTORS);
         if (base.isEmpty() || "None".equals(searchCase.compression.type)) base.add(FeatureId.INLINE_VECTORS);
         var sets = new ArrayList<Set<FeatureId>>();
         for (boolean fused : fusedGraph) {

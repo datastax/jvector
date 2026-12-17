@@ -19,12 +19,11 @@ package io.github.jbellis.jvector.quantization;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.disk.feature.FusedFeature;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.util.ScratchBuffers;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
-import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
-import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.agrona.collections.Int2ObjectHashMap;
 
 /**
@@ -32,32 +31,39 @@ import org.agrona.collections.Int2ObjectHashMap;
  * These decoders use vectors fused into a graph.
  */
 public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFunction {
-    private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
     protected final ProductQuantization pq;
     Int2ObjectHashMap<FusedFeature.InlineSource> hierarchyCachedFeatures;
     protected final VectorFloat<?> query;
     protected final ExactScoreFunction esf;
     // connected to the Graph View by caller
     protected final FusedPQ.PackedNeighbors packedNeighbors;
-    // caller passes this to us for re-use across calls
-    protected final ByteSequence<?> neighborCodes;
-    // decoder state
-    protected final VectorFloat<?> partialSums;
+    // the caller's buffer, or one borrowed for this search when the caller passes none; null once released
+    protected ByteSequence<?> neighborCodes;
+    private final boolean borrowedNeighborCodes;
+    // decoder state: the caller's table, or one borrowed for this search when the caller passes none; null once released
+    protected VectorFloat<?> partialSums;
+    private final boolean borrowedPartialSums;
+    // gather scratch for the decode kernels, borrowed with the table: a search may resume on another thread
+    protected int[] gatherScratch = ScratchBuffers.borrowInts(VectorUtil.gatherScratchLength());
+    private final Thread owner = Thread.currentThread(); // the thread that borrowed them
     protected final VectorSimilarityFunction vsf;
     protected int origin;
 
     protected FusedPQDecoder(ProductQuantization pq,
                              Int2ObjectHashMap<FusedFeature.InlineSource> hierarchyCachedFeatures,
                              VectorFloat<?> query, FusedPQ.PackedNeighbors packedNeighbors,
-                             ByteSequence<?> neighborCodes, VectorFloat<?> partialSums, ExactScoreFunction esf,
-                             VectorSimilarityFunction vsf) {
+                             ByteSequence<?> neighborCodes, VectorFloat<?> partialSums, boolean borrowedPartialSums,
+                             ExactScoreFunction esf, VectorSimilarityFunction vsf) {
         this.pq = pq;
         this.hierarchyCachedFeatures = hierarchyCachedFeatures;
         this.query = query;
         this.esf = esf;
         this.packedNeighbors = packedNeighbors;
-        this.neighborCodes = neighborCodes;
+        this.borrowedNeighborCodes = neighborCodes == null;
+        this.neighborCodes = neighborCodes != null ? neighborCodes
+                             : ScratchBuffers.borrowBytes(pq.compressedVectorSize() * packedNeighbors.maxDegree());
         this.partialSums = partialSums;
+        this.borrowedPartialSums = borrowedPartialSums;
         this.vsf = vsf;
         this.origin = -1;
     }
@@ -83,6 +89,28 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
     }
 
     @Override
+    public void release() {
+        VectorFloat<?> table = partialSums;
+        if (table == null) return;
+        partialSums = null;
+        ByteSequence<?> codes = neighborCodes;
+        neighborCodes = null;
+        int[] scratch = gatherScratch;
+        gatherScratch = null;
+        origin = -1;
+        // only to the borrower's free buffers: a thread that closes others' searches would keep their buffers for good
+        if (Thread.currentThread() != owner) return;
+        if (borrowedPartialSums) ScratchBuffers.giveBack(table);
+        ScratchBuffers.giveBack(scratch);
+        if (borrowedNeighborCodes) ScratchBuffers.giveBack(codes);
+    }
+
+    @Override
+    public boolean isReleased() {
+        return partialSums == null;
+    }
+
+    @Override
     public boolean supportsSimilarityToNeighbors() {
         return true;
     }
@@ -102,7 +130,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
         }
 
         var code2 = (FusedPQ.FusedPQInlineSource) hierarchyCachedFeatures.get(node2);
-        float sim = VectorUtil.assembleAndSum(partialSums, pq.getClusterCount(), code2.getCode());
+        float sim = VectorUtil.assembleAndSum(partialSums, pq.getClusterCount(), code2.getCode(), 0, code2.getCode().length(), gatherScratch);
         return distanceToScore(sim);
     }
 
@@ -112,7 +140,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
             throw new IllegalArgumentException("origin must be the same as the origin used to enable similarityToNeighbor");
         }
         int position = neighborIndex * pq.getSubspaceCount();
-        float sim = VectorUtil.assembleAndSum(partialSums, pq.getClusterCount(), neighborCodes, position, pq.getSubspaceCount());
+        float sim = VectorUtil.assembleAndSum(partialSums, pq.getClusterCount(), neighborCodes, position, pq.getSubspaceCount(), gatherScratch);
         return distanceToScore(sim);
     }
 
@@ -122,8 +150,9 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
         public DotProductDecoder(FusedPQ.PackedNeighbors neighbors, ProductQuantization pq,
                                  Int2ObjectHashMap<FusedFeature.InlineSource> hierarchyCachedFeatures,
                                  VectorFloat<?> query, ByteSequence<?> neighborCodes, VectorFloat<?> partialSums,
-                                 ExactScoreFunction esf) {
-            super(pq, hierarchyCachedFeatures, query, neighbors, neighborCodes, partialSums, esf, VectorSimilarityFunction.DOT_PRODUCT);
+                                 boolean borrowedPartialSums, ExactScoreFunction esf) {
+            super(pq, hierarchyCachedFeatures, query, neighbors, neighborCodes, partialSums, borrowedPartialSums, esf,
+                    VectorSimilarityFunction.DOT_PRODUCT);
         }
 
         @Override
@@ -147,8 +176,9 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
         public EuclideanDecoder(FusedPQ.PackedNeighbors neighbors, ProductQuantization pq,
                                 Int2ObjectHashMap<FusedFeature.InlineSource> hierarchyCachedFeatures,
                                 VectorFloat<?> query, ByteSequence<?> neighborCodes, VectorFloat<?> partialSums,
-                                ExactScoreFunction esf) {
-            super(pq, hierarchyCachedFeatures, query, neighbors, neighborCodes, partialSums, esf, VectorSimilarityFunction.EUCLIDEAN);
+                                boolean borrowedPartialSums, ExactScoreFunction esf) {
+            super(pq, hierarchyCachedFeatures, query, neighbors, neighborCodes, partialSums, borrowedPartialSums, esf,
+                    VectorSimilarityFunction.EUCLIDEAN);
         }
 
         @Override
@@ -167,30 +197,12 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
         protected CosineDecoder(FusedPQ.PackedNeighbors neighbors, ProductQuantization pq,
                                 Int2ObjectHashMap<FusedFeature.InlineSource> hierarchyCachedFeatures,
                                 VectorFloat<?> query, ByteSequence<?> neighborCodes, VectorFloat<?> partialSums,
-                                float queryMagnitudeSquared, ExactScoreFunction esf) {
-            super(pq, hierarchyCachedFeatures, query, neighbors, neighborCodes, partialSums, esf, VectorSimilarityFunction.COSINE);
+                                boolean borrowedPartialSums, float queryMagnitudeSquared, ExactScoreFunction esf) {
+            super(pq, hierarchyCachedFeatures, query, neighbors, neighborCodes, partialSums, borrowedPartialSums, esf,
+                    VectorSimilarityFunction.COSINE);
 
-            // this part is not query-dependent, so we can cache it
-            partialSquaredMagnitudes = pq.partialSquaredMagnitudes().updateAndGet(current -> {
-                if (current != null) {
-                    return current;
-                }
-
-                var partialSquaredMagnitudes = vts.createFloatVector(pq.getSubspaceCount() * pq.getClusterCount());
-                for (int m = 0; m < pq.getSubspaceCount(); ++m) {
-                    int size = pq.subvectorSizesAndOffsets[m][0];
-                    var codebook = pq.codebooks[m];
-                    float minPartialMagnitude = Float.POSITIVE_INFINITY;
-                    float maxPartialMagnitude = 0;
-                    for (int j = 0; j < pq.getClusterCount(); ++j) {
-                        var partialMagnitude = VectorUtil.dotProduct(codebook, j * size, codebook, j * size, size);
-                        minPartialMagnitude = Math.min(minPartialMagnitude, partialMagnitude);
-                        maxPartialMagnitude = Math.max(maxPartialMagnitude, partialMagnitude);
-                        partialSquaredMagnitudes.set((m * pq.getClusterCount()) + j, partialMagnitude);
-                    }
-                }
-                return partialSquaredMagnitudes;
-            });
+            // this part is not query-dependent: the model keeps it
+            partialSquaredMagnitudes = pq.partialSquaredMagnitudes();
 
             this.queryMagnitudeSquared = queryMagnitudeSquared;
         }
@@ -202,7 +214,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
             }
 
             var code2 = (FusedPQ.FusedPQInlineSource) hierarchyCachedFeatures.get(node2);
-            float cos = VectorUtil.pqDecodedCosineSimilarity(code2.getCode(), 0, pq.getSubspaceCount(), pq.getClusterCount(), partialSums, partialSquaredMagnitudes, queryMagnitudeSquared);
+            float cos = VectorUtil.pqDecodedCosineSimilarity(code2.getCode(), 0, pq.getSubspaceCount(), pq.getClusterCount(), partialSums, partialSquaredMagnitudes, queryMagnitudeSquared, gatherScratch);
             return distanceToScore(cos);
         }
 
@@ -212,7 +224,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
                 throw new IllegalArgumentException("origin must be the same as the origin used to enable similarityToNeighbor");
             }
             int position = neighborIndex * pq.getSubspaceCount();
-            float cos = VectorUtil.pqDecodedCosineSimilarity(neighborCodes, position, pq.getSubspaceCount(), pq.getClusterCount(), partialSums, partialSquaredMagnitudes, queryMagnitudeSquared);
+            float cos = VectorUtil.pqDecodedCosineSimilarity(neighborCodes, position, pq.getSubspaceCount(), pq.getClusterCount(), partialSums, partialSquaredMagnitudes, queryMagnitudeSquared, gatherScratch);
             return distanceToScore(cos);
         }
 
@@ -223,8 +235,7 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
     }
 
     /**
-     * A decoder for {@code query}, filling the PQ's per-thread table. The decoder is valid until the next one this
-     * thread creates for the same PQ.
+     * A decoder for {@code query}, filling a table borrowed for this search; {@link #release()} gives it back.
      *
      * @param results unused
      */
@@ -232,29 +243,41 @@ public abstract class FusedPQDecoder implements ScoreFunction.ApproximateScoreFu
                                             Int2ObjectHashMap<FusedFeature.InlineSource> hierarchyCachedFeatures, VectorFloat<?> query,
                                             ByteSequence<?> reusableNeighborCodes, VectorFloat<?> results,
                                             VectorSimilarityFunction similarityFunction, ExactScoreFunction esf) {
-        var partialSums = pq.reusablePartialSums();
+        var partialSums = pq.borrowPartialSums();
         float queryMagnitudeSquared = fillPartialSums(pq, query, similarityFunction, partialSums);
-        return newDecoder(neighbors, pq, hierarchyCachedFeatures, query, partialSums, queryMagnitudeSquared,
+        return create(neighbors, pq, hierarchyCachedFeatures, query, partialSums, true, queryMagnitudeSquared,
                 reusableNeighborCodes, similarityFunction, esf);
     }
 
     /**
      * A decoder over a table {@link #fillPartialSums} filled for {@code query} and {@code similarityFunction}. The
-     * decoder reads the table and the query as they are, so they must stay unchanged while it is in use.
+     * decoder reads the table and the query as they are, so they must stay unchanged while it is in use; the table
+     * stays the caller's.
      */
     public static FusedPQDecoder newDecoder(FusedPQ.PackedNeighbors neighbors, ProductQuantization pq,
                                             Int2ObjectHashMap<FusedFeature.InlineSource> hierarchyCachedFeatures, VectorFloat<?> query,
                                             VectorFloat<?> partialSums, float queryMagnitudeSquared,
                                             ByteSequence<?> reusableNeighborCodes,
                                             VectorSimilarityFunction similarityFunction, ExactScoreFunction esf) {
+        return create(neighbors, pq, hierarchyCachedFeatures, query, partialSums, false, queryMagnitudeSquared,
+                reusableNeighborCodes, similarityFunction, esf);
+    }
+
+    private static FusedPQDecoder create(FusedPQ.PackedNeighbors neighbors, ProductQuantization pq,
+                                         Int2ObjectHashMap<FusedFeature.InlineSource> hierarchyCachedFeatures,
+                                         VectorFloat<?> query, VectorFloat<?> partialSums, boolean borrowedPartialSums,
+                                         float queryMagnitudeSquared, ByteSequence<?> reusableNeighborCodes,
+                                         VectorSimilarityFunction similarityFunction, ExactScoreFunction esf) {
         switch (similarityFunction) {
             case DOT_PRODUCT:
-                return new DotProductDecoder(neighbors, pq, hierarchyCachedFeatures, query, reusableNeighborCodes, partialSums, esf);
+                return new DotProductDecoder(neighbors, pq, hierarchyCachedFeatures, query, reusableNeighborCodes,
+                        partialSums, borrowedPartialSums, esf);
             case EUCLIDEAN:
-                return new EuclideanDecoder(neighbors, pq, hierarchyCachedFeatures, query, reusableNeighborCodes, partialSums, esf);
+                return new EuclideanDecoder(neighbors, pq, hierarchyCachedFeatures, query, reusableNeighborCodes,
+                        partialSums, borrowedPartialSums, esf);
             case COSINE:
                 return new CosineDecoder(neighbors, pq, hierarchyCachedFeatures, query, reusableNeighborCodes, partialSums,
-                        queryMagnitudeSquared, esf);
+                        borrowedPartialSums, queryMagnitudeSquared, esf);
             default:
                 throw new IllegalArgumentException("Unsupported similarity function: " + similarityFunction);
         }

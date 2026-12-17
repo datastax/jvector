@@ -81,6 +81,10 @@ import static java.lang.Math.*;
  * and the mapping is published through {@link #ordinalMappers()} once {@link #compact} has run.
  * The upper layers are merged first, with a greedy descent to the layer followed by a beam search
  * in every other source; their merged level 1 is the cell hierarchy the rest of the merge uses.
+ * <p>
+ * Sources store float vectors, inline ({@link FeatureId#INLINE_VECTORS}) or separated
+ * ({@link FeatureId#SEPARATED_VECTORS}), and the output stores them the same way. Sources with int8 vectors
+ * ({@link FeatureId#INLINE_BYTE_VECTORS}, {@link FeatureId#SEPARATED_BYTE_VECTORS}) are not supported.
  */
 public final class OnDiskGraphIndexCompactor implements Accountable {
     private static final VectorTypeSupport vectorTypeSupport = VectorizationProvider.getInstance().getVectorTypeSupport();
@@ -122,6 +126,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     // quantization inline (FUSED_PQ) or have none. When non-null, compact(Path, Path) retrains the
     // compressor on merged vectors and writes a single merged CompressedVectors to compressedPath.
     private final List<CompressedVectors> sourceCompressed;
+    // whether a source's compressed vectors must be of the type it records; passed on to each shard
+    private final boolean strict;
     private List<FixedBitSet> liveNodes;
     private final List<Integer> numLiveNodesPerSource;
     /**
@@ -288,7 +294,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      * function they weren't built for: it throws rather than warns.
      *
      * @throws IllegalArgumentException if a source records no similarity function (it was written before format
-     *         version 8), or the sources record different ones; compact those with a constructor that takes the
+     *         version 7 and opened without one), or the sources record different ones; compact those with a constructor that takes the
      *         function. Also if a source's compressed vectors are of another type than the source records (see
      *         {@link OnDiskGraphIndex#compressionType()})
      */
@@ -314,7 +320,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             List<CompressedVectors> sourceCompressed,
             List<FixedBitSet> liveNodes,
             ForkJoinPool executor) {
-        this(sources, sourceCompressed, liveNodes, recordedFunction(sources), executor, true);
+        this(sources, sourceCompressed, liveNodes, recordedFunction(sources), executor, true, false);
     }
 
     /**
@@ -327,14 +333,14 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         VectorSimilarityFunction function = null;
         for (int s = 0; s < sources.size(); s++) {
             var recorded = sources.get(s).similarityFunction();
-            if (!recorded.isPresent()) {
+            if (recorded == null) {
                 throw new IllegalArgumentException("Source " + s + " records no similarity function (it was written "
-                        + "before format version 8); pass the function to compact it with");
+                        + "before format version 7); pass the function to compact it with");
             }
             if (function == null) {
-                function = recorded.get();
-            } else if (recorded.get() != function) {
-                throw new IllegalArgumentException("Source " + s + " records " + recorded.get()
+                function = recorded;
+            } else if (recorded != function) {
+                throw new IllegalArgumentException("Source " + s + " records " + recorded
                         + " similarity, but source 0 records " + function + "; pass the function to compact them with");
             }
         }
@@ -373,12 +379,14 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             List<FixedBitSet> liveNodes,
             VectorSimilarityFunction similarityFunction,
             ForkJoinPool executor) {
-        this(sources, sourceCompressed, liveNodes, similarityFunction, executor, false);
+        this(sources, sourceCompressed, liveNodes, similarityFunction, executor, false, false);
     }
 
     /**
      * @param strict whether a source whose compressed vectors disagree with the compression type it records is
      *               rejected (the constructors that take no function) or compacted with a warning
+     * @param liveNodesHaveNoGaps true for a shard, which passes live nodes it has already cleared of gaps, so its
+     *                            sources are not read again
      */
     private OnDiskGraphIndexCompactor(
             List<OnDiskGraphIndex> sources,
@@ -386,9 +394,11 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             List<FixedBitSet> liveNodes,
             VectorSimilarityFunction similarityFunction,
             ForkJoinPool executor,
-            boolean strict) {
+            boolean strict,
+            boolean liveNodesHaveNoGaps) {
         checkBeforeCompact(sources, sourceCompressed, liveNodes);
         checkCompressionTypes(sources, sourceCompressed, strict);
+        this.strict = strict;
 
         if (executor != null) {
             this.executor = executor;
@@ -406,7 +416,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
         this.sources = sources;
         this.sourceCompressed = (sourceCompressed == null || sourceCompressed.isEmpty()) ? null : sourceCompressed;
-        this.liveNodes = liveNodes;
+        this.liveNodes = liveNodesHaveNoGaps ? liveNodes : withoutGaps(liveNodes, nodesOfSourcesWithGaps(sources));
         this.numLiveNodesPerSource = new ArrayList<>(this.sources.size());
         for (int s = 0; s < this.sources.size(); s++) {
             int numLiveNodes = this.liveNodes.get(s).cardinality();
@@ -470,9 +480,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     private static void warnOnSimilarityMismatch(List<OnDiskGraphIndex> sources, VectorSimilarityFunction similarityFunction) {
         for (int s = 0; s < sources.size(); s++) {
             var recorded = sources.get(s).similarityFunction();
-            if (recorded.isPresent() && recorded.get() != similarityFunction) {
+            if (recorded != null && recorded != similarityFunction) {
                 log.warn("Source {} was built with {} similarity, but the compactor uses {}; the output records {}",
-                        s, recorded.get(), similarityFunction, similarityFunction);
+                        s, recorded, similarityFunction, similarityFunction);
             }
         }
     }
@@ -481,7 +491,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      * Sets the on-disk format version of the output; the default is {@link OnDiskGraphIndex#CURRENT_VERSION}.
      * The sources may be of any version the reader supports, and the output is written at this one.
      * An output that carries fused PQ needs version 6 or above; one with upper layers needs version 4 or above.
-     * From version 8 the output records this compactor's similarity function.
+     * From version 7 the output records this compactor's similarity function.
      * A compressed sidecar written beside the graph ({@link #compact(Path, Path)}) serializes its merged
      * compressor at the same version; a PQ with an anisotropic threshold needs version 3 or above there.
      *
@@ -647,6 +657,42 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     }
 
     /**
+     * The ordinals each source with gaps holds a node at; gaps are ordinals the source was written with no node
+     * for, which a caller's bitset may still mark live. Null for a source without gaps (its ordinal range is its
+     * node count), and null in place of the list when no source has any, so such sources cost nothing here.
+     */
+    static List<FixedBitSet> nodesOfSourcesWithGaps(List<OnDiskGraphIndex> sources) {
+        List<FixedBitSet> result = null;
+        for (int s = 0; s < sources.size(); s++) {
+            OnDiskGraphIndex source = sources.get(s);
+            if (source.getIdUpperBound() == source.size(0)) continue;
+            var nodes = new FixedBitSet(source.getIdUpperBound());
+            for (var it = source.getNodes(0); it.hasNext(); ) nodes.set(it.nextInt());
+            if (result == null) result = new ArrayList<>(Collections.nCopies(sources.size(), null));
+            result.set(s, nodes);
+        }
+        return result;
+    }
+
+    /**
+     * The live nodes of each source without its gaps: a source with gaps gets a copy, cleared at its gaps; a
+     * source without any keeps the caller's bitset.
+     *
+     * @param nodes from {@link #nodesOfSourcesWithGaps}
+     */
+    static List<FixedBitSet> withoutGaps(List<FixedBitSet> liveNodes, List<FixedBitSet> nodes) {
+        if (nodes == null) return liveNodes;
+        List<FixedBitSet> result = new ArrayList<>(liveNodes);
+        for (int s = 0; s < nodes.size(); s++) {
+            if (nodes.get(s) == null) continue;
+            FixedBitSet live = liveNodes.get(s).clone();
+            live.and(nodes.get(s));
+            result.set(s, live);
+        }
+        return result;
+    }
+
+    /**
      * Validates that liveNodes bitsets match the size of their corresponding sources.
      */
     private void validateLiveNodesBounds(List<OnDiskGraphIndex> sources, List<FixedBitSet> liveNodes) {
@@ -698,8 +744,13 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         if (!sameFeatures) {
             throw new IllegalArgumentException("Each source must have the same features");
         }
-        if (!refKeys.contains(FeatureId.INLINE_VECTORS)) {
-            throw new IllegalArgumentException("Each source must have the INLINE_VECTORS feature");
+        if (refKeys.contains(FeatureId.INLINE_BYTE_VECTORS) || refKeys.contains(FeatureId.SEPARATED_BYTE_VECTORS)) {
+            // The merge scores and selects neighbors with float similarities; int8 graphs are built with
+            // ByteVectorSimilarityFunction, whose scores differ, so merging them needs its own scoring path.
+            throw new IllegalArgumentException("Compacting int8 vectors is not supported");
+        }
+        if (!refKeys.contains(FeatureId.INLINE_VECTORS) && !refKeys.contains(FeatureId.SEPARATED_VECTORS)) {
+            throw new IllegalArgumentException("Each source must have the INLINE_VECTORS or SEPARATED_VECTORS feature");
         }
         if (refKeys.contains(FeatureId.PAGE_ALIGNMENT)) {
             throw new IllegalArgumentException("Compacting page-aligned indexes is not supported");
@@ -798,6 +849,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     public final class ShardedCompaction {
         private final SharedTraining training = new SharedTraining();
         private int shardsCompacted;
+        // the nodes of the sources with gaps, read at the first shard and reused by every shard
+        private List<FixedBitSet> sourceNodes;
+        private boolean sourceNodesRead;
 
         private ShardedCompaction() {
         }
@@ -834,6 +888,11 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             if (shardLiveNodes.size() != sources.size()) {
                 throw new IllegalArgumentException("shardLiveNodes must have one bitset per source");
             }
+            if (!sourceNodesRead) {
+                sourceNodes = nodesOfSourcesWithGaps(sources);
+                sourceNodesRead = true;
+            }
+            shardLiveNodes = withoutGaps(shardLiveNodes, sourceNodes);
             for (int s = 0; s < sources.size(); s++) {
                 FixedBitSet all = liveNodes.get(s), mine = shardLiveNodes.get(s);
                 if (mine.length() != all.length()) {
@@ -845,7 +904,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     }
                 }
             }
-            OnDiskGraphIndexCompactor shard = new OnDiskGraphIndexCompactor(sources, sourceCompressed, shardLiveNodes, similarityFunction, executor);
+            OnDiskGraphIndexCompactor shard = new OnDiskGraphIndexCompactor(sources, sourceCompressed, shardLiveNodes, similarityFunction, executor, strict, true);
             shard.shared = training;
             shard.version = version;
             shard.walkPairBytes = walkPairBytes;
@@ -1086,8 +1145,10 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
         log.info("Writing compacted graph : {} total nodes, maxOrdinal={}, dimension={}, degree={}",
                 numTotalNodes, maxOrdinal, dimension, maxDegrees.get(0));
+        // The output stores the vectors as the sources do; inline when they have both, as the view reads them.
+        boolean separatedVectors = !sources.get(0).getFeatures().containsKey(FeatureId.INLINE_VECTORS);
         try (CompactWriter writer = new CompactWriter(outputPath, version, maxOrdinal, numTotalNodes, 0, layerInfo, entryNode, dimension, maxDegrees, outputFusedFeature,
-                RecordedSimilarity.of(similarityFunction), outputCompression(outputFusedFeature))) {
+                separatedVectors, similarityFunction, outputCompression(outputFusedFeature))) {
             // Header has to be written first so the writer's position is past the header
             // before any strategy that mmaps past the projected end of the output runs.
             writer.writeHeader();
@@ -1421,6 +1482,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                                               CompactionParams params) throws IOException {
 
         List<WriteResult> out = new ArrayList<>(bs.end - bs.start);
+        List<WriteResult> separated = null;
         // Each node's own record read (adjacency + vector) is fully predictable, while search reads
         // into other sources are data-dependent and stay demand-faulted. A batch whose ordinals form
         // a dense range is streamed into the page cache whole; a region-ordered batch is scattered
@@ -1454,8 +1516,15 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 int ahead = bs.nodes[i + recordAnnounceAhead];
                 if (liveNodes.get(bs.sourceIdx).get(ahead)) sources.get(bs.sourceIdx).announceL0Record(ahead);
             }
-            out.add(processBaseNode(node, bs.sourceIdx, scratch, writer, params));
+            WriteResult r = processBaseNode(node, bs.sourceIdx, scratch, writer, params);
+            out.add(r);
+            if (r.separated != null) {
+                if (separated == null) separated = new ArrayList<>(bs.end - bs.start);
+                separated.add(r.separated);
+            }
         }
+        // Separated vectors follow the records, so each stays one contiguous run for the writer.
+        if (separated != null) out.addAll(separated);
 
         return out;
     }
@@ -2460,6 +2529,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         pq.calculatePartialSums(q, f, partialSums);
         final ByteSequence<?> code = vectorTypeSupport.createByteSequence(cache.codeSize());
         final byte[] codeBytes = code.get() instanceof byte[] ? (byte[]) code.get() : new byte[cache.codeSize()];
+        final int[] gatherScratch = VectorUtil.gatherScratch(); // this thread's, as the search using it
         final float constant = dotConstant;
         return node -> {
             // Dead nodes have no merged ordinal (and no cached code); the search may still
@@ -2472,7 +2542,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             if (codeBytes != code.get()) {
                 for (int m = 0; m < msub; m++) code.set(m, codeBytes[m]);
             }
-            float sum = VectorUtil.assembleAndSum(partialSums, clusters, code, 0, msub);
+            float sum = VectorUtil.assembleAndSum(partialSums, clusters, code, 0, msub, gatherScratch);
             return dot ? (1 + sum + constant) / 2 : 1 / (1 + sum);
         };
     }
@@ -2646,11 +2716,14 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         final int newOrdinal;
         final long fileOffset;
         final ByteBuffer data;
+        // The node's vector, written to the separated block, or null when the record holds it
+        final WriteResult separated;
 
-        WriteResult(int newOrdinal, long fileOffset, ByteBuffer data) {
+        WriteResult(int newOrdinal, long fileOffset, ByteBuffer data, WriteResult separated) {
             this.newOrdinal = newOrdinal;
             this.fileOffset = fileOffset;
             this.data = data;
+            this.separated = separated;
         }
     };
 

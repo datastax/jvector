@@ -18,6 +18,7 @@ package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
+import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
@@ -53,6 +54,32 @@ public abstract class BQVectors implements CompressedVectors {
             var v = vectors[i];
             for (long l : v) {
                 out.writeLong(l);
+            }
+        }
+    }
+
+    /**
+     * Writes as {@link #write(IndexWriter, int)} does, with the vector at ordinal {@code newToOld[i]} at position
+     * {@code i}, for an index whose ordinals were renumbered as it was written. An entry of
+     * {@link OrdinalMapper#OMITTED} marks a gap and gets the all-zero code, as {@code setZero} stores.
+     */
+    @Override
+    public void write(IndexWriter out, int version, int[] newToOld) throws IOException {
+        int n = count();
+        RenumberedOrder.check(newToOld, n);
+        bq.write(out, version);
+        out.writeInt(newToOld.length);
+        if (newToOld.length == 0) {
+            return;
+        }
+        int words = bq.compressedVectorSize() / Long.BYTES;
+        out.writeInt(words);
+        var vectors = compressedVectors;
+        for (int old : newToOld) {
+            if (old == OrdinalMapper.OMITTED) {
+                for (int w = 0; w < words; w++) out.writeLong(0);
+            } else {
+                for (long l : vectors[old]) out.writeLong(l);
             }
         }
     }

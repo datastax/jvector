@@ -193,16 +193,10 @@ To build a graph while its vectors stream in with a fixed model,
 distinct ordinals. Its `live()` view scores codes while they fill in, so a graph
 can be built over them at the same time; score a code only after its batch is
 encoded. `build(size)` returns the finished, immutable `ASHVectors`. Ordinals
-never encoded keep the all-zero code. For an index whose model changes while it
-grows, `StreamingASHIndex` uses `MutableASHVectors`, which re-encodes its pages
-for a new model one at a time.
+never encoded keep the all-zero code. `StreamingASHIndex` fills a
+`MutableASHVectors` as vectors arrive, all encoded with the one model the index
+keeps for its life.
 
-`StreamingASHIndex` is a graph index (`ASHGraphIndex`, a
-`PersistableGraphIndex`). Its views score with its ASH codes and rerank from
-the caller's vectors. `queryPreparer()` returns an `Optional` preparer for its
-current model, empty until a cold index has one, and a view's
-`scoreProviderFor` binds the prepared query. It is written as its graph is;
-call `prepareForFlush()` and `builder().cleanup()` first.
 
 ### In-memory code layout
 

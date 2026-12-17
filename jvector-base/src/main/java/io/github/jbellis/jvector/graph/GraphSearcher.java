@@ -33,6 +33,7 @@ import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.BoundedLongHeap;
 import io.github.jbellis.jvector.util.GrowableLongHeap;
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import org.agrona.collections.Int2ObjectHashMap;
@@ -52,10 +53,15 @@ public class GraphSearcher implements IndexSearcher {
     /** Whether the one-off {@code search(..., vectors, similarityFunction, graph, ...)} has warned of a mismatch. */
     private static final java.util.concurrent.atomic.AtomicBoolean oneOffMismatchLogged =
             new java.util.concurrent.atomic.AtomicBoolean();
+    /** Whether a search has warned that its score provider names another similarity than the index's. */
+    private static final java.util.concurrent.atomic.AtomicBoolean providerMismatchLogged =
+            new java.util.concurrent.atomic.AtomicBoolean();
 
     /** The graph this searcher was created for, whose recorded similarity function it searches by; null when created from a view. */
     private final GraphIndex graph;
     private GraphIndex.View view;
+    // The searched index's similarity, or null when it is unknown; every score of the index uses it.
+    private final VectorSimilarityFunction similarity;
 
     // Scratch data structures that are used in each {@link #searchInternal} call. These can be expensive
     // to allocate, so they're cleared and reused across calls.
@@ -67,6 +73,12 @@ public class GraphSearcher implements IndexSearcher {
     // nothing but the final visited set
     private final GraphIndex.IntMarker visitedMarker;
     private final NodesUnsorted evictedResults;
+    // Nodes that a call of this search expanded at layer 0 and then evicted, on a view whose neighbor lists cannot
+    // change. All their neighbors are visited, so expanding them again would score nothing (see searchLayer0).
+    private final IntHashSet expandedEvicted = new IntHashSet();
+    // Set when a layer-0 call completes; cleared by setView, a new search and each call's start. While it is set,
+    // the nodes in evictedResults were expanded on the current view.
+    private boolean evictedExpandedOnView;
     // Scored nodes that the current layer search can no longer expand (see searchOneLayer); they return to the
     // candidates at the next layer search, so a later layer or resume() sees the same candidates as before.
     private final NodesUnsorted deferredCandidates;
@@ -106,18 +118,20 @@ public class GraphSearcher implements IndexSearcher {
      * Creates a new graph searcher from the given GraphIndex
      */
     public GraphSearcher(GraphIndex graph) {
-        this(graph, graph.getView());
+        this(graph, graph.getView(), graph.similarityFunction());
     }
 
     /**
      * Creates a new graph searcher from the given GraphIndex.View
      */
     protected GraphSearcher(GraphIndex.View view) {
-        this(null, view);
+        this(null, view, view instanceof GraphIndex.ScoringView
+                ? ((GraphIndex.ScoringView) view).similarityFunction() : null);
     }
 
-    private GraphSearcher(GraphIndex graph, GraphIndex.View view) {
+    private GraphSearcher(GraphIndex graph, GraphIndex.View view, VectorSimilarityFunction similarity) {
         this.graph = graph;
+        this.similarity = similarity;
         this.view = view;
         this.candidates = new NodeQueue(new GrowableLongHeap(100), NodeQueue.Order.MAX_HEAP);
         this.evictedResults = new NodesUnsorted(100);
@@ -144,6 +158,10 @@ public class GraphSearcher implements IndexSearcher {
     }
 
     private void initializeScoreProvider(SearchScoreProvider scoreProvider) {
+        if (this.scoreProvider != null && this.scoreProvider != scoreProvider) {
+            this.scoreProvider.release(); // the previous search can no longer be resumed
+        }
+        checkNotReleased(scoreProvider);
         this.scoreProvider = scoreProvider;
         if (scoreProvider.reranker() == null) {
             cachingReranker = null;
@@ -151,6 +169,16 @@ public class GraphSearcher implements IndexSearcher {
         }
 
         cachingReranker = new CachingReranker(scoreProvider);
+    }
+
+    // Once per search or resume: a function whose search ended has given back its scratch, so fail here with the cause
+    // rather than mid-search with a NullPointerException.
+    private static void checkNotReleased(SearchScoreProvider scoreProvider) {
+        ScoreFunction.ExactScoreFunction reranker = scoreProvider.reranker();
+        if (scoreProvider.scoreFunction().isReleased() || (reranker != null && reranker.isReleased())) {
+            throw new IllegalStateException("A score function was used after its search ended; "
+                                            + "create new score functions for each search");
+        }
     }
 
     public GraphIndex.View getView() {
@@ -186,10 +214,11 @@ public class GraphSearcher implements IndexSearcher {
 
     /**
      * Experimental: enable or disable adaptive stopping for top-K searches whose score providers name their similarity
-     * function ({@link SearchScoreProvider#adaptiveSimilarity}) or whose score functions require it. Disabled by
-     * default. A search that stops adaptively expands at least what the standard rule would and at most what a
-     * standard search with twice the beam would. With compressed scores and reranking, raising the overquery has so
-     * far given more recall at the same throughput.
+     * function ({@link SearchScoreProvider#adaptiveSimilarity}) or whose score functions require it; the distance is
+     * the index's similarity when the index knows it. Disabled by default. A
+     * search that stops adaptively expands at least what the standard rule would and at most what a standard search
+     * with twice the beam would. With compressed scores and reranking, raising the overquery has so far given more
+     * recall at the same throughput.
      */
     @Experimental
     public void useAdaptiveTermination(boolean enabled) {
@@ -227,10 +256,10 @@ public class GraphSearcher implements IndexSearcher {
      * @throws UnsupportedOperationException if the graph stores its vectors only as separated features
      *         ({@code SEPARATED_VECTORS} or {@code SEPARATED_NVQ}), which its view can't rerank with; search
      *         those with a {@link SearchScoreProvider}
-     * @deprecated For a graph that records its similarity function (on-disk format version 8 and later), use
+     * @deprecated For a graph that records its similarity function (on-disk format version 7 and later, or opened with one), use
      * {@link #search(VectorFloat, int, int, Bits)}, which scores by that function, so a search can't use one the
      * graph wasn't built for. This method still works on every graph, and is the way to search a file written before
-     * version 8; when {@code similarityFunction} differs from the recorded one it logs a warning, once per graph,
+     * version 7; when {@code similarityFunction} differs from the recorded one it logs a warning, once per graph,
      * and searches by {@code similarityFunction}.
      */
     @Deprecated
@@ -258,7 +287,7 @@ public class GraphSearcher implements IndexSearcher {
      * @param rerankK    how many candidates to collect before keeping the best {@code topK}; at least {@code topK}
      * @param acceptOrds which nodes are acceptable results; {@link Bits#ALL} for all
      * @throws IllegalStateException if this searcher was created from a view rather than a graph, if the graph
-     *         records no similarity function (an on-disk graph written before format version 8, or an in-memory graph
+     *         records no similarity function (an on-disk graph written before format version 7 and opened without one, or an in-memory graph
      *         built with a custom score provider), or if it doesn't store its vectors; search those with
      *         {@link #search(VectorFloat, int, int, VectorSimilarityFunction, Bits)} or a {@link SearchScoreProvider}
      * @throws UnsupportedOperationException if the graph stores its vectors only as separated features, as for
@@ -270,8 +299,11 @@ public class GraphSearcher implements IndexSearcher {
             throw new IllegalStateException("This searcher was created from a view, so it has no graph to read a "
                     + "similarity function from; create it from the graph, or pass the function");
         }
-        var similarityFunction = graph.similarityFunction().orElseThrow(() -> new IllegalStateException(
-                "The graph records no similarity function; search it with an explicit function or a SearchScoreProvider"));
+        var similarityFunction = graph.similarityFunction();
+        if (similarityFunction == null) {
+            throw new IllegalStateException("The graph records no similarity function; search it with an explicit "
+                    + "function or a SearchScoreProvider");
+        }
         return searchStoredVectors(queryVector, topK, rerankK, similarityFunction, Float.NEGATIVE_INFINITY, acceptOrds);
     }
 
@@ -328,10 +360,38 @@ public class GraphSearcher implements IndexSearcher {
     /** Logs, once per process, a one-off search by a function other than the one {@code graph} records. */
     private static void warnIfNotRecorded(GraphIndex graph, VectorSimilarityFunction similarityFunction) {
         var recorded = graph.similarityFunction();
-        if (recorded.isPresent() && recorded.get() != similarityFunction && !oneOffMismatchLogged.getAndSet(true)) {
+        if (recorded != null && recorded != similarityFunction && !oneOffMismatchLogged.getAndSet(true)) {
             logger.warn("The graph records {} similarity but is being searched by {}; its scores use {}. "
-                    + "Logged once per process.", recorded.get(), similarityFunction, similarityFunction);
+                    + "Logged once per process.", recorded, similarityFunction, similarityFunction);
         }
+    }
+
+    /**
+     * As {@link #search(VectorFloat, int, RandomAccessVectorValues, VectorSimilarityFunction, GraphIndex,
+     * Bits)}, scoring by the index's own similarity.
+     *
+     * @throws IllegalStateException when the index's similarity is unknown
+     */
+    public static SearchResult search(VectorFloat<?> queryVector, int topK, RandomAccessVectorValues vectors, GraphIndex graph, Bits acceptOrds) {
+        return search(queryVector, topK, vectors, knownSimilarity(graph), graph, acceptOrds);
+    }
+
+    /**
+     * As {@link #search(VectorFloat, int, int, RandomAccessVectorValues, VectorSimilarityFunction,
+     * GraphIndex, Bits)}, scoring by the index's own similarity.
+     *
+     * @throws IllegalStateException when the index's similarity is unknown
+     */
+    public static SearchResult search(VectorFloat<?> queryVector, int topK, int rerankK, RandomAccessVectorValues vectors, GraphIndex graph, Bits acceptOrds) {
+        return search(queryVector, topK, rerankK, vectors, knownSimilarity(graph), graph, acceptOrds);
+    }
+
+    private static VectorSimilarityFunction knownSimilarity(GraphIndex graph) {
+        if (graph.similarityFunction() == null) {
+            throw new IllegalStateException("The index's similarity is unknown: an index written before version 7"
+                    + " takes it when it is opened");
+        }
+        return graph.similarityFunction();
     }
 
     /**
@@ -345,6 +405,8 @@ public class GraphSearcher implements IndexSearcher {
      */
     public void setView(GraphIndex.View view) {
         this.view = view;
+        expandedEvicted.clear();
+        evictedExpandedOnView = false;
     }
 
     /**
@@ -391,6 +453,9 @@ public class GraphSearcher implements IndexSearcher {
      *                        It is caller's responsibility to ensure that there are enough acceptable nodes
      *                        that we don't search the entire graph trying to satisfy topK.
      * @return a SearchResult containing the topK results and the number of nodes visited during the search.
+     * The search owns {@code scoreProvider} until it ends ({@link #endSearch}, the next search with another provider,
+     * or {@link #close}); its score functions must not be used after that, and a search or resume started with one
+     * throws {@link IllegalStateException}. A search and its resumes must run on the thread that started it.
      */
     @Experimental
     public SearchResult search(SearchScoreProvider scoreProvider,
@@ -412,6 +477,7 @@ public class GraphSearcher implements IndexSearcher {
             return new SearchResult(new SearchResult.NodeScore[0], 0, 0, 0, 0, Float.POSITIVE_INFINITY);
         }
 
+        checkScoreProvider(scoreProvider);
         internalSearch(scoreProvider, entry, topK, rerankK, threshold, acceptOrds);
         return reranking(topK, rerankK, rerankFloor);
     }
@@ -529,6 +595,8 @@ public class GraphSearcher implements IndexSearcher {
         // reset the scratch data structures
         approximateResults.clear();
         evictedResults.clear();
+        expandedEvicted.clear();
+        evictedExpandedOnView = false;
         deferredCandidates.clear();
         candidates.clear();
         visited.clear();
@@ -638,6 +706,8 @@ public class GraphSearcher implements IndexSearcher {
 
             var scoreFunction = scoreProvider.scoreFunction();
             int visits = 0;
+            // the skip set does not change during a layer search
+            boolean skipExpanded = !expandedEvicted.isEmpty();
             // the main search loop
             while (candidates.size() > 0) {
                 if (stopSearch(candidates, scoreTracker, rerankK, threshold, adaptive)) {
@@ -653,6 +723,11 @@ public class GraphSearcher implements IndexSearcher {
 
                 // skip edge loading if we've found a local maximum and we have enough results
                 if (tracking && scoreTracker.shouldStop() && candidates.size() >= rerankK - approximateResults.size()) {
+                    continue;
+                }
+
+                // a node this search already expanded has no unvisited neighbors left to score
+                if (skipExpanded && expandedEvicted.contains(topCandidateNode)) {
                     continue;
                 }
 
@@ -693,6 +768,14 @@ public class GraphSearcher implements IndexSearcher {
     }
 
     private void searchLayer0(int topK, int rerankK, float threshold) {
+        // A node evicted by the last call was expanded earlier, unless that call's threshold let its score tracker
+        // skip expansions. On a view whose neighbor lists cannot change, expanding it again scores nothing.
+        // The call must also have completed on this view (see evictedExpandedOnView).
+        if (evictedExpandedOnView && evictedResults.size() > 0 && resumeThreshold <= 0 && view.neighborsAreFixed()) {
+            for (int i = 0; i < evictedResults.size(); i++) {
+                expandedEvicted.add(evictedResults.node[i]);
+            }
+        }
         resumeThreshold = threshold;
         // rR is persistent to save on allocations
         rerankedResults.clear();
@@ -702,7 +785,9 @@ public class GraphSearcher implements IndexSearcher {
         evictedResults.foreach(candidates::push);
         evictedResults.clear();
 
+        evictedExpandedOnView = false;
         searchOneLayer(scoreProvider, rerankK, threshold, 0, acceptOrds);
+        evictedExpandedOnView = true;
     }
 
     SearchResult reranking(int topK, int rerankK, float rerankFloor) {
@@ -744,6 +829,10 @@ public class GraphSearcher implements IndexSearcher {
     }
 
     SearchResult resume(int topK, int rerankK, float threshold, float rerankFloor) {
+        if (scoreProvider == null) {
+            throw new IllegalStateException("No search to resume: none was started, or it was ended");
+        }
+        checkNotReleased(scoreProvider);
         if (topK == 0) {
             return new SearchResult(new SearchResult.NodeScore[0], 0, 0, 0, 0, Float.POSITIVE_INFINITY);
         }
@@ -778,13 +867,29 @@ public class GraphSearcher implements IndexSearcher {
      */
     private boolean startAdaptiveTermination(SearchScoreProvider scoreProvider, int rerankK) {
         var scoreFunction = scoreProvider.scoreFunction();
-        var similarity = scoreProvider.adaptiveSimilarity();
-        if (similarity == null && scoreFunction.requiresAdaptiveTermination()) {
-            similarity = scoreFunction.similarityFunction();
+        var named = scoreProvider.adaptiveSimilarity();
+        if (named == null && scoreFunction.requiresAdaptiveTermination()) {
+            named = scoreFunction.similarityFunction();
         }
-        if (similarity == null) return false;
-        float bound = similarity == VectorSimilarityFunction.DOT_PRODUCT ? scoreProvider.dotProductBound() : Float.NaN;
-        return adaptiveTermination.reset(rerankK, adaptiveTerminationGamma, similarity, bound);
+        if (named == null) return false;
+        // The distance is the one the scores are by, which may differ from the index's (see checkScoreProvider).
+        float bound = named == VectorSimilarityFunction.DOT_PRODUCT ? scoreProvider.dotProductBound() : Float.NaN;
+        return adaptiveTermination.reset(rerankK, adaptiveTerminationGamma, named, bound);
+    }
+
+    /**
+     * Logs a warning, once per process, when a score provider names a similarity other than the index's. The search
+     * proceeds by the provider's: some mismatches are deliberate, such as COSINE over a DOT_PRODUCT graph of unit
+     * vectors. Searches that take no score provider score by the index's own similarity.
+     */
+    private void checkScoreProvider(SearchScoreProvider scoreProvider) {
+        if (similarity == null) return;
+        var named = scoreProvider.adaptiveSimilarity();
+        if (named == null) named = scoreProvider.scoreFunction().similarityFunction();
+        if (named != null && named != similarity && !providerMismatchLogged.getAndSet(true)) {
+            logger.warn("The index's similarity is {} but the search scores by {}; its scores use {}. "
+                    + "Logged once per process.", similarity, named, named);
+        }
     }
 
     /** The rerankK-th best score, or adaptively the lowest score within its cutoff and the cap, whichever is lower. */
@@ -840,8 +945,42 @@ public class GraphSearcher implements IndexSearcher {
         return resume(additionalK, rerankK, resumeThreshold, Float.NEGATIVE_INFINITY);
     }
 
+    /**
+     * Ends the current search: its score functions give back the scratch they borrowed, and it can no longer be
+     * resumed. Call it when no more {@link #resume} calls will follow; otherwise the next search or {@link #close}
+     * ends it. Ending it on another thread leaves its scratch to the garbage collector. Calling it again does nothing.
+     */
+    public void endSearch() {
+        SearchScoreProvider ended = scoreProvider;
+        if (ended == null) return;
+        scoreProvider = null;
+        cachingReranker = null;
+        ended.release();
+    }
+
+    /**
+     * The heap this searcher keeps between searches: its queues, visited sets and result buffers, which grow to the
+     * largest search it has run. The view and a search's score functions are not its own.
+     */
+    public long ramBytesUsed() {
+        return SHALLOW_BYTES + candidates.ramBytesUsed() + approximateResults.ramBytesUsed()
+                + rerankedResults.ramBytesUsed() + bestScored.ramBytesUsed() + capScored.ramBytesUsed()
+                + evictedResults.ramBytesUsed() + deferredCandidates.ramBytesUsed() + scoredNeighbors.ramBytesUsed()
+                + intSetBytes(visited) + intSetBytes(expandedEvicted);
+    }
+
+    private static long intSetBytes(IntHashSet set) {
+        return INT_SET_BYTES + RamUsageEstimator.sizeOfArray(set.capacity(), Integer.BYTES);
+    }
+
+    private static final long SHALLOW_BYTES = RamUsageEstimator.shallowSizeOfInstance(GraphSearcher.class)
+            + RamUsageEstimator.shallowSizeOfInstance(AdaptiveTermination.class)
+            + RamUsageEstimator.shallowSizeOfInstance(ScoreTracker.ScoreTrackerFactory.class);
+    private static final long INT_SET_BYTES = RamUsageEstimator.shallowSizeOfInstance(IntHashSet.class);
+
     @Override
     public void close() throws IOException {
+        endSearch();
         view.close();
     }
 

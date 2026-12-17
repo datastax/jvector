@@ -226,7 +226,7 @@ public class TestASHCosine {
         List<VectorFloat<?>> streamed = new ArrayList<>(Arrays.asList(raw));
         streamed.add(zero);
         var options = new StreamingASHIndex.Options();
-        options.coldStartSize = 256;
+        options.trainingCount = 256;
         var index = StreamingASHIndex.coldStart(new ListRandomAccessVectorValues(streamed, DIM), COS,
                 encodedBits(32, 2), 2, scores -> new GraphIndexBuilder(scores, DIM, 16, 64, 1.2f, 1.2f, false, false),
                 options);

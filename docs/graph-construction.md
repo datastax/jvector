@@ -75,7 +75,7 @@ needs to stay reachable, keeps the maximum degree, and moves no node between lay
 
 It is on by default and runs only when nodes are unreachable, which pruning causes in most large
 graphs. At 1M vectors it typically adds 0.2–0.6 s to `cleanup()`, more when pruning strands many
-nodes (about 6 s for 8,400 nodes on 8 cores); at 10M it added under 2 s. Turn it off JVM-wide with
+nodes (about 3.3 s for 16,000 nodes on 48 cores); at 10M it added under 2 s. Turn it off JVM-wide with
 `-Djvector.reconnectOrphans=false` or `GraphIndexBuilderConfig.getInstance().setReconnectOrphans(false)`
 (also over JMX); each builder reads the setting when it is created.
 

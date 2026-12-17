@@ -51,6 +51,14 @@ final class PanamaASHKernels {
         SPREAD4 = VectorShuffle.fromArray(FB, index, 0);
     }
     private static final VectorMask<Byte> FB_LANES = FB.indexInRange(0, F.length());
+    // Constants as vectors: the scalar forms (lanewise or compare with a scalar) go through methods every vector shape
+    // shares, which some JVMs compile into their allocating fallback.
+    private static final IntVector NIBBLE = IntVector.broadcast(I, 15), LOW_BYTE = IntVector.broadcast(I, 0xFF),
+            LANE_INDEX = IntVector.broadcast(I, F.length() - 1), SIXTEEN = IntVector.broadcast(I, 16), ZERO = IntVector.zero(I);
+    private static final FloatVector HALF = FloatVector.broadcast(F, 0.5f);
+    // The vector classes, for casts where a value is held in a local: a loop-carried value can lose its exact class
+    // when C2 compiles the loop mid-run, and its calls then stay virtual and box.
+    private static final Class<?> F_CLASS = F.vectorType(), I_CLASS = I.vectorType();
     private static final int[] TWO_BIT_INDICES = queryIndices(4);
     private static final int[] FOUR_BIT_INDICES = queryIndices(2);
     private static final int[][] TWO_BIT_TAIL_INDICES = tailQueryIndices(4);
@@ -131,17 +139,17 @@ final class PanamaASHKernels {
                     // Two nibbles per code byte; each indexes a 16-entry table (see the note after lutScore).
                     var packed = (IntVector) ByteVector.fromArray(B, codes, offset + pair * stride + lane + i, byteMask)
                             .convertShape(VectorOperators.B2I, I, 0);
-                    var low = packed.lanewise(VectorOperators.AND, 15);
-                    var high = packed.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, 15);
-                    var lowShuffle = low.lanewise(VectorOperators.AND, F.length() - 1).toShuffle();
-                    var highShuffle = high.lanewise(VectorOperators.AND, F.length() - 1).toShuffle();
+                    var low = packed.lanewise(VectorOperators.AND, NIBBLE);
+                    var high = packed.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, NIBBLE);
+                    var lowShuffle = low.lanewise(VectorOperators.AND, LANE_INDEX).toShuffle();
+                    var highShuffle = high.lanewise(VectorOperators.AND, LANE_INDEX).toShuffle();
                     IntVector lowValues = FloatVector.fromArray(F, lut, pair * 32).reinterpretAsInts().rearrange(lowShuffle);
                     IntVector highValues = FloatVector.fromArray(F, lut, pair * 32 + 16).reinterpretAsInts().rearrange(highShuffle);
                     for (int table = F.length(); table < 16; table += F.length()) {
                         lowValues = lowValues.blend(FloatVector.fromArray(F, lut, pair * 32 + table)
-                                .reinterpretAsInts().rearrange(lowShuffle), low.compare(VectorOperators.GE, table));
+                                .reinterpretAsInts().rearrange(lowShuffle), low.compare(VectorOperators.GE, IntVector.broadcast(I, table)));
                         highValues = highValues.blend(FloatVector.fromArray(F, lut, pair * 32 + 16 + table)
-                                .reinterpretAsInts().rearrange(highShuffle), high.compare(VectorOperators.GE, table));
+                                .reinterpretAsInts().rearrange(highShuffle), high.compare(VectorOperators.GE, IntVector.broadcast(I, table)));
                     }
                     FloatVector value = lowValues.reinterpretAsFloats().lanewise(VectorOperators.ADD, highValues.reinterpretAsFloats());
                     FloatVector next = a0.lanewise(VectorOperators.ADD, value);
@@ -172,12 +180,12 @@ final class PanamaASHKernels {
             }
             if ((groups & 1) != 0) {
                 var low = ((IntVector) ByteVector.fromArray(B, codes, offset + pairs * stride + lane + i, byteMask)
-                        .convertShape(VectorOperators.B2I, I, 0)).lanewise(VectorOperators.AND, 15);
-                var lowShuffle = low.lanewise(VectorOperators.AND, F.length() - 1).toShuffle();
+                        .convertShape(VectorOperators.B2I, I, 0)).lanewise(VectorOperators.AND, NIBBLE);
+                var lowShuffle = low.lanewise(VectorOperators.AND, LANE_INDEX).toShuffle();
                 IntVector lowValues = FloatVector.fromArray(F, lut, (groups - 1) * 16).reinterpretAsInts().rearrange(lowShuffle);
                 for (int table = F.length(); table < 16; table += F.length()) {
                     lowValues = lowValues.blend(FloatVector.fromArray(F, lut, (groups - 1) * 16 + table)
-                            .reinterpretAsInts().rearrange(lowShuffle), low.compare(VectorOperators.GE, table));
+                            .reinterpretAsInts().rearrange(lowShuffle), low.compare(VectorOperators.GE, IntVector.broadcast(I, table)));
                 }
                 a0 = a0.lanewise(VectorOperators.ADD, lowValues.reinterpretAsFloats());
             }
@@ -222,11 +230,11 @@ final class PanamaASHKernels {
                 if (pairs == 0) {
                     {
                         int at = blockOffset + pairs * 32;
-                        var c0 = ByteVector.fromArray(FB, codes, at, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF);
-                        var c1 = ByteVector.fromArray(FB, codes, at + 16, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF);
-                        var lowTable = FloatVector.fromArray(F, lut, pairs * 32).reinterpretAsInts();
-                        var l0 = lowTable.rearrange(c0.lanewise(VectorOperators.AND, 15).toShuffle()).reinterpretAsFloats();
-                        var l1 = lowTable.rearrange(c1.lanewise(VectorOperators.AND, 15).toShuffle()).reinterpretAsFloats();
+                        var c0 = (IntVector) I_CLASS.cast(ByteVector.fromArray(FB, codes, at, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE));
+                        var c1 = (IntVector) I_CLASS.cast(ByteVector.fromArray(FB, codes, at + 16, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE));
+                        var lowTable = (IntVector) I_CLASS.cast(FloatVector.fromArray(F, lut, pairs * 32).reinterpretAsInts());
+                        var l0 = lowTable.rearrange(c0.lanewise(VectorOperators.AND, NIBBLE).toShuffle()).reinterpretAsFloats();
+                        var l1 = lowTable.rearrange(c1.lanewise(VectorOperators.AND, NIBBLE).toShuffle()).reinterpretAsFloats();
                         l0.intoArray(out, first);
                         l1.intoArray(out, first + 16);
                     }
@@ -234,43 +242,44 @@ final class PanamaASHKernels {
                     FloatVector lo0, hi0, lo1, hi1;
                     {
                         int at = blockOffset + 0 * 32;
-                        var c0 = ByteVector.fromArray(FB, codes, at, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF);
-                        var c1 = ByteVector.fromArray(FB, codes, at + 16, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF);
-                        var lowTable = FloatVector.fromArray(F, lut, 0 * 32).reinterpretAsInts();
-                        var highTable = FloatVector.fromArray(F, lut, 0 * 32 + 16).reinterpretAsInts();
-                        var l0 = lowTable.rearrange(c0.lanewise(VectorOperators.AND, 15).toShuffle()).reinterpretAsFloats();
-                        var h0 = highTable.rearrange(c0.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, 15).toShuffle()).reinterpretAsFloats();
-                        var l1 = lowTable.rearrange(c1.lanewise(VectorOperators.AND, 15).toShuffle()).reinterpretAsFloats();
-                        var h1 = highTable.rearrange(c1.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, 15).toShuffle()).reinterpretAsFloats();
-                        lo0 = l0; hi0 = h0; lo1 = l1; hi1 = h1;
+                        var c0 = (IntVector) I_CLASS.cast(ByteVector.fromArray(FB, codes, at, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE));
+                        var c1 = (IntVector) I_CLASS.cast(ByteVector.fromArray(FB, codes, at + 16, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE));
+                        var lowTable = (IntVector) I_CLASS.cast(FloatVector.fromArray(F, lut, 0 * 32).reinterpretAsInts());
+                        var highTable = (IntVector) I_CLASS.cast(FloatVector.fromArray(F, lut, 0 * 32 + 16).reinterpretAsInts());
+                        var l0 = lowTable.rearrange(c0.lanewise(VectorOperators.AND, NIBBLE).toShuffle()).reinterpretAsFloats();
+                        var h0 = highTable.rearrange(c0.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, NIBBLE).toShuffle()).reinterpretAsFloats();
+                        var l1 = lowTable.rearrange(c1.lanewise(VectorOperators.AND, NIBBLE).toShuffle()).reinterpretAsFloats();
+                        var h1 = highTable.rearrange(c1.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, NIBBLE).toShuffle()).reinterpretAsFloats();
+                        // Accumulators are cast where assigned and used (see F_CLASS): their adds and stores stay intrinsics.
+                        lo0 = (FloatVector) F_CLASS.cast(l0); hi0 = (FloatVector) F_CLASS.cast(h0); lo1 = (FloatVector) F_CLASS.cast(l1); hi1 = (FloatVector) F_CLASS.cast(h1);
                     }
                     for (int pair = 1; pair < pairs; pair++) {
                         int at = blockOffset + pair * 32;
-                        var c0 = ByteVector.fromArray(FB, codes, at, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF);
-                        var c1 = ByteVector.fromArray(FB, codes, at + 16, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF);
-                        var lowTable = FloatVector.fromArray(F, lut, pair * 32).reinterpretAsInts();
-                        var highTable = FloatVector.fromArray(F, lut, pair * 32 + 16).reinterpretAsInts();
-                        var l0 = lowTable.rearrange(c0.lanewise(VectorOperators.AND, 15).toShuffle()).reinterpretAsFloats();
-                        var h0 = highTable.rearrange(c0.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, 15).toShuffle()).reinterpretAsFloats();
-                        var l1 = lowTable.rearrange(c1.lanewise(VectorOperators.AND, 15).toShuffle()).reinterpretAsFloats();
-                        var h1 = highTable.rearrange(c1.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, 15).toShuffle()).reinterpretAsFloats();
-                        lo0 = lo0.lanewise(VectorOperators.ADD, l0);
-                        hi0 = hi0.lanewise(VectorOperators.ADD, h0);
-                        lo1 = lo1.lanewise(VectorOperators.ADD, l1);
-                        hi1 = hi1.lanewise(VectorOperators.ADD, h1);
+                        var c0 = (IntVector) I_CLASS.cast(ByteVector.fromArray(FB, codes, at, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE));
+                        var c1 = (IntVector) I_CLASS.cast(ByteVector.fromArray(FB, codes, at + 16, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE));
+                        var lowTable = (IntVector) I_CLASS.cast(FloatVector.fromArray(F, lut, pair * 32).reinterpretAsInts());
+                        var highTable = (IntVector) I_CLASS.cast(FloatVector.fromArray(F, lut, pair * 32 + 16).reinterpretAsInts());
+                        var l0 = lowTable.rearrange(c0.lanewise(VectorOperators.AND, NIBBLE).toShuffle()).reinterpretAsFloats();
+                        var h0 = highTable.rearrange(c0.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, NIBBLE).toShuffle()).reinterpretAsFloats();
+                        var l1 = lowTable.rearrange(c1.lanewise(VectorOperators.AND, NIBBLE).toShuffle()).reinterpretAsFloats();
+                        var h1 = highTable.rearrange(c1.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, NIBBLE).toShuffle()).reinterpretAsFloats();
+                        lo0 = (FloatVector) F_CLASS.cast(((FloatVector) F_CLASS.cast(lo0)).lanewise(VectorOperators.ADD, l0));
+                        hi0 = (FloatVector) F_CLASS.cast(((FloatVector) F_CLASS.cast(hi0)).lanewise(VectorOperators.ADD, h0));
+                        lo1 = (FloatVector) F_CLASS.cast(((FloatVector) F_CLASS.cast(lo1)).lanewise(VectorOperators.ADD, l1));
+                        hi1 = (FloatVector) F_CLASS.cast(((FloatVector) F_CLASS.cast(hi1)).lanewise(VectorOperators.ADD, h1));
                     }
                     if ((groups & 1) != 0) {
                         int at = blockOffset + pairs * 32;
-                        var c0 = ByteVector.fromArray(FB, codes, at, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF);
-                        var c1 = ByteVector.fromArray(FB, codes, at + 16, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF);
-                        var lowTable = FloatVector.fromArray(F, lut, pairs * 32).reinterpretAsInts();
-                        var l0 = lowTable.rearrange(c0.lanewise(VectorOperators.AND, 15).toShuffle()).reinterpretAsFloats();
-                        var l1 = lowTable.rearrange(c1.lanewise(VectorOperators.AND, 15).toShuffle()).reinterpretAsFloats();
-                        lo0 = lo0.lanewise(VectorOperators.ADD, l0);
-                        lo1 = lo1.lanewise(VectorOperators.ADD, l1);
+                        var c0 = (IntVector) I_CLASS.cast(ByteVector.fromArray(FB, codes, at, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE));
+                        var c1 = (IntVector) I_CLASS.cast(ByteVector.fromArray(FB, codes, at + 16, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE));
+                        var lowTable = (IntVector) I_CLASS.cast(FloatVector.fromArray(F, lut, pairs * 32).reinterpretAsInts());
+                        var l0 = lowTable.rearrange(c0.lanewise(VectorOperators.AND, NIBBLE).toShuffle()).reinterpretAsFloats();
+                        var l1 = lowTable.rearrange(c1.lanewise(VectorOperators.AND, NIBBLE).toShuffle()).reinterpretAsFloats();
+                        lo0 = (FloatVector) F_CLASS.cast(((FloatVector) F_CLASS.cast(lo0)).lanewise(VectorOperators.ADD, l0));
+                        lo1 = (FloatVector) F_CLASS.cast(((FloatVector) F_CLASS.cast(lo1)).lanewise(VectorOperators.ADD, l1));
                     }
-                    lo0.lanewise(VectorOperators.ADD, hi0).intoArray(out, first);
-                    lo1.lanewise(VectorOperators.ADD, hi1).intoArray(out, first + 16);
+                    ((FloatVector) F_CLASS.cast(lo0)).lanewise(VectorOperators.ADD, (FloatVector) F_CLASS.cast(hi0)).intoArray(out, first);
+                    ((FloatVector) F_CLASS.cast(lo1)).lanewise(VectorOperators.ADD, (FloatVector) F_CLASS.cast(hi1)).intoArray(out, first + 16);
                 }
             } else
             for (int i = 0; i < count; i += F.length()) {
@@ -278,62 +287,63 @@ final class PanamaASHKernels {
                 var byteMask = FB.indexInRange(0, active);
                 // Accumulators start from the first pair's values, never from zero(); one group alone is its own sum
                 if (pairs == 0) {
-                    var low = ByteVector.fromArray(FB, codes, blockOffset + pairs * blockSize + i, byteMask).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF).lanewise(VectorOperators.AND, 15);
-                    var lowShuffle = low.lanewise(VectorOperators.AND, F.length() - 1).toShuffle();
-                    IntVector lowValues = FloatVector.fromArray(F, lut, pairs * 32).reinterpretAsInts().rearrange(lowShuffle);
+                    var low = (IntVector) I_CLASS.cast(ByteVector.fromArray(FB, codes, blockOffset + pairs * blockSize + i, byteMask).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE).lanewise(VectorOperators.AND, NIBBLE));
+                    var lowShuffle = low.lanewise(VectorOperators.AND, LANE_INDEX).toShuffle();
+                    IntVector lowValues = (IntVector) I_CLASS.cast(FloatVector.fromArray(F, lut, pairs * 32).reinterpretAsInts().rearrange(lowShuffle));
                     for (int table = F.length(); table < 16; table += F.length()) {
-                        lowValues = lowValues.blend(FloatVector.fromArray(F, lut, pairs * 32 + table)
-                                .reinterpretAsInts().rearrange(lowShuffle), low.compare(VectorOperators.GE, table));
+                        lowValues = (IntVector) I_CLASS.cast(((IntVector) I_CLASS.cast(lowValues)).blend(FloatVector.fromArray(F, lut, pairs * 32 + table)
+                                .reinterpretAsInts().rearrange(lowShuffle), low.compare(VectorOperators.GE, IntVector.broadcast(I, table))));
                     }
-                    lowValues.reinterpretAsFloats().intoArray(out, first + i, F.indexInRange(0, active));
+                    ((IntVector) I_CLASS.cast(lowValues)).reinterpretAsFloats().intoArray(out, first + i, F.indexInRange(0, active));
                     continue;
                 }
+                // Accumulators and table blends are cast where assigned and used (see F_CLASS), as above.
                 FloatVector even, odd;
                 {
-                    var packed = ByteVector.fromArray(FB, codes, blockOffset + 0 * blockSize + i, byteMask).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF);
-                    var low = packed.lanewise(VectorOperators.AND, 15);
-                    var high = packed.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, 15);
-                    var lowShuffle = low.lanewise(VectorOperators.AND, F.length() - 1).toShuffle();
-                    var highShuffle = high.lanewise(VectorOperators.AND, F.length() - 1).toShuffle();
-                    IntVector lowValues = FloatVector.fromArray(F, lut, 0 * 32).reinterpretAsInts().rearrange(lowShuffle);
-                    IntVector highValues = FloatVector.fromArray(F, lut, 0 * 32 + 16).reinterpretAsInts().rearrange(highShuffle);
+                    var packed = (IntVector) I_CLASS.cast(ByteVector.fromArray(FB, codes, blockOffset + 0 * blockSize + i, byteMask).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE));
+                    var low = (IntVector) I_CLASS.cast(packed.lanewise(VectorOperators.AND, NIBBLE));
+                    var high = (IntVector) I_CLASS.cast(packed.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, NIBBLE));
+                    var lowShuffle = low.lanewise(VectorOperators.AND, LANE_INDEX).toShuffle();
+                    var highShuffle = high.lanewise(VectorOperators.AND, LANE_INDEX).toShuffle();
+                    IntVector lowValues = (IntVector) I_CLASS.cast(FloatVector.fromArray(F, lut, 0 * 32).reinterpretAsInts().rearrange(lowShuffle));
+                    IntVector highValues = (IntVector) I_CLASS.cast(FloatVector.fromArray(F, lut, 0 * 32 + 16).reinterpretAsInts().rearrange(highShuffle));
                     for (int table = F.length(); table < 16; table += F.length()) {
-                        lowValues = lowValues.blend(FloatVector.fromArray(F, lut, 0 * 32 + table)
-                                .reinterpretAsInts().rearrange(lowShuffle), low.compare(VectorOperators.GE, table));
-                        highValues = highValues.blend(FloatVector.fromArray(F, lut, 0 * 32 + 16 + table)
-                                .reinterpretAsInts().rearrange(highShuffle), high.compare(VectorOperators.GE, table));
+                        lowValues = (IntVector) I_CLASS.cast(((IntVector) I_CLASS.cast(lowValues)).blend(FloatVector.fromArray(F, lut, 0 * 32 + table)
+                                .reinterpretAsInts().rearrange(lowShuffle), low.compare(VectorOperators.GE, IntVector.broadcast(I, table))));
+                        highValues = (IntVector) I_CLASS.cast(((IntVector) I_CLASS.cast(highValues)).blend(FloatVector.fromArray(F, lut, 0 * 32 + 16 + table)
+                                .reinterpretAsInts().rearrange(highShuffle), high.compare(VectorOperators.GE, IntVector.broadcast(I, table))));
                     }
-                    even = lowValues.reinterpretAsFloats();
-                    odd = highValues.reinterpretAsFloats();
+                    even = (FloatVector) F_CLASS.cast(((IntVector) I_CLASS.cast(lowValues)).reinterpretAsFloats());
+                    odd = (FloatVector) F_CLASS.cast(((IntVector) I_CLASS.cast(highValues)).reinterpretAsFloats());
                 }
                 for (int pair = 1; pair < pairs; pair++) {
-                    var packed = ByteVector.fromArray(FB, codes, blockOffset + pair * blockSize + i, byteMask).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF);
-                    var low = packed.lanewise(VectorOperators.AND, 15);
-                    var high = packed.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, 15);
-                    var lowShuffle = low.lanewise(VectorOperators.AND, F.length() - 1).toShuffle();
-                    var highShuffle = high.lanewise(VectorOperators.AND, F.length() - 1).toShuffle();
-                    IntVector lowValues = FloatVector.fromArray(F, lut, pair * 32).reinterpretAsInts().rearrange(lowShuffle);
-                    IntVector highValues = FloatVector.fromArray(F, lut, pair * 32 + 16).reinterpretAsInts().rearrange(highShuffle);
+                    var packed = (IntVector) I_CLASS.cast(ByteVector.fromArray(FB, codes, blockOffset + pair * blockSize + i, byteMask).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE));
+                    var low = (IntVector) I_CLASS.cast(packed.lanewise(VectorOperators.AND, NIBBLE));
+                    var high = (IntVector) I_CLASS.cast(packed.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, NIBBLE));
+                    var lowShuffle = low.lanewise(VectorOperators.AND, LANE_INDEX).toShuffle();
+                    var highShuffle = high.lanewise(VectorOperators.AND, LANE_INDEX).toShuffle();
+                    IntVector lowValues = (IntVector) I_CLASS.cast(FloatVector.fromArray(F, lut, pair * 32).reinterpretAsInts().rearrange(lowShuffle));
+                    IntVector highValues = (IntVector) I_CLASS.cast(FloatVector.fromArray(F, lut, pair * 32 + 16).reinterpretAsInts().rearrange(highShuffle));
                     for (int table = F.length(); table < 16; table += F.length()) {
-                        lowValues = lowValues.blend(FloatVector.fromArray(F, lut, pair * 32 + table)
-                                .reinterpretAsInts().rearrange(lowShuffle), low.compare(VectorOperators.GE, table));
-                        highValues = highValues.blend(FloatVector.fromArray(F, lut, pair * 32 + 16 + table)
-                                .reinterpretAsInts().rearrange(highShuffle), high.compare(VectorOperators.GE, table));
+                        lowValues = (IntVector) I_CLASS.cast(((IntVector) I_CLASS.cast(lowValues)).blend(FloatVector.fromArray(F, lut, pair * 32 + table)
+                                .reinterpretAsInts().rearrange(lowShuffle), low.compare(VectorOperators.GE, IntVector.broadcast(I, table))));
+                        highValues = (IntVector) I_CLASS.cast(((IntVector) I_CLASS.cast(highValues)).blend(FloatVector.fromArray(F, lut, pair * 32 + 16 + table)
+                                .reinterpretAsInts().rearrange(highShuffle), high.compare(VectorOperators.GE, IntVector.broadcast(I, table))));
                     }
-                    even = even.lanewise(VectorOperators.ADD, lowValues.reinterpretAsFloats());
-                    odd = odd.lanewise(VectorOperators.ADD, highValues.reinterpretAsFloats());
+                    even = (FloatVector) F_CLASS.cast(((FloatVector) F_CLASS.cast(even)).lanewise(VectorOperators.ADD, ((IntVector) I_CLASS.cast(lowValues)).reinterpretAsFloats()));
+                    odd = (FloatVector) F_CLASS.cast(((FloatVector) F_CLASS.cast(odd)).lanewise(VectorOperators.ADD, ((IntVector) I_CLASS.cast(highValues)).reinterpretAsFloats()));
                 }
                 if ((groups & 1) != 0) {
-                    var low = ByteVector.fromArray(FB, codes, blockOffset + pairs * blockSize + i, byteMask).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF).lanewise(VectorOperators.AND, 15);
-                    var lowShuffle = low.lanewise(VectorOperators.AND, F.length() - 1).toShuffle();
-                    IntVector lowValues = FloatVector.fromArray(F, lut, pairs * 32).reinterpretAsInts().rearrange(lowShuffle);
+                    var low = (IntVector) I_CLASS.cast(ByteVector.fromArray(FB, codes, blockOffset + pairs * blockSize + i, byteMask).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE).lanewise(VectorOperators.AND, NIBBLE));
+                    var lowShuffle = low.lanewise(VectorOperators.AND, LANE_INDEX).toShuffle();
+                    IntVector lowValues = (IntVector) I_CLASS.cast(FloatVector.fromArray(F, lut, pairs * 32).reinterpretAsInts().rearrange(lowShuffle));
                     for (int table = F.length(); table < 16; table += F.length()) {
-                        lowValues = lowValues.blend(FloatVector.fromArray(F, lut, pairs * 32 + table)
-                                .reinterpretAsInts().rearrange(lowShuffle), low.compare(VectorOperators.GE, table));
+                        lowValues = (IntVector) I_CLASS.cast(((IntVector) I_CLASS.cast(lowValues)).blend(FloatVector.fromArray(F, lut, pairs * 32 + table)
+                                .reinterpretAsInts().rearrange(lowShuffle), low.compare(VectorOperators.GE, IntVector.broadcast(I, table))));
                     }
-                    even = even.lanewise(VectorOperators.ADD, lowValues.reinterpretAsFloats());
+                    even = (FloatVector) F_CLASS.cast(((FloatVector) F_CLASS.cast(even)).lanewise(VectorOperators.ADD, ((IntVector) I_CLASS.cast(lowValues)).reinterpretAsFloats()));
                 }
-                even.lanewise(VectorOperators.ADD, odd).intoArray(out, first + i, F.indexInRange(0, active));
+                ((FloatVector) F_CLASS.cast(even)).lanewise(VectorOperators.ADD, (FloatVector) F_CLASS.cast(odd)).intoArray(out, first + i, F.indexInRange(0, active));
             }
             // Headers per lane: big-endian half-float scale and offset, then the landmark byte
             int scales = blockOffset + body, offsets = scales + 2 * blockSize, landmarks = offsets + 2 * blockSize;
@@ -371,9 +381,9 @@ final class PanamaASHKernels {
         FloatVector low = FloatVector.zero(F), high = FloatVector.zero(F);
         int i = 0;
         for (; i + lanes <= pairs; i += lanes) {
-            var packed = ByteVector.fromArray(FB, code, codeOffset + i, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, 0xFF);
-            offsets.lanewise(VectorOperators.ADD, packed.lanewise(VectorOperators.AND, 15)).intoArray(maps, 0);
-            offsets.lanewise(VectorOperators.ADD, packed.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, 15)).lanewise(VectorOperators.ADD, 16).intoArray(maps, lanes);
+            var packed = ByteVector.fromArray(FB, code, codeOffset + i, FB_LANES).rearrange(SPREAD4).reinterpretAsInts().lanewise(VectorOperators.AND, LOW_BYTE);
+            offsets.lanewise(VectorOperators.ADD, packed.lanewise(VectorOperators.AND, NIBBLE)).intoArray(maps, 0);
+            offsets.lanewise(VectorOperators.ADD, packed.lanewise(VectorOperators.LSHR, 4).lanewise(VectorOperators.AND, NIBBLE)).lanewise(VectorOperators.ADD, SIXTEEN).intoArray(maps, lanes);
             low = low.lanewise(VectorOperators.ADD, FloatVector.fromArray(F, lut, i * 32, maps, 0));
             high = high.lanewise(VectorOperators.ADD, FloatVector.fromArray(F, lut, i * 32, maps, lanes));
         }
@@ -422,8 +432,8 @@ final class PanamaASHKernels {
                     if (remaining <= 0) break;
                     int active = Math.min(F.length(), (remaining - 1) / perByte + 1);
                     var fields = packed.lanewise(VectorOperators.LSHR, slot * bits);
-                    var magnitude = ((FloatVector) fields.lanewise(VectorOperators.AND, sign - 1).convertShape(VectorOperators.I2F, F, 0)).lanewise(VectorOperators.ADD, 0.5f);
-                    var values = magnitude.blend(magnitude.lanewise(VectorOperators.NEG), fields.lanewise(VectorOperators.AND, sign).compare(VectorOperators.EQ, 0).cast(F));
+                    var magnitude = ((FloatVector) fields.lanewise(VectorOperators.AND, IntVector.broadcast(I, sign - 1)).convertShape(VectorOperators.I2F, F, 0)).lanewise(VectorOperators.ADD, HALF);
+                    var values = magnitude.blend(magnitude.lanewise(VectorOperators.NEG), fields.lanewise(VectorOperators.AND, IntVector.broadcast(I, sign)).compare(VectorOperators.EQ, ZERO).cast(F));
                     int[] gather = active == F.length() ? indices
                             : (bits == 2 ? TWO_BIT_TAIL_INDICES : FOUR_BIT_TAIL_INDICES)[active];
                     var q = FloatVector.fromArray(F, query, base * perByte + slot, gather, 0, F.indexInRange(0, active));

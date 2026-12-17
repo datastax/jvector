@@ -398,4 +398,53 @@ float cosine_i8(const int8_t * __restrict__ a, size_t aoffset,
     return (float)(dotResult / sqrt((double)normAResult * (double)normBResult));
 }
 
+// ---------------------------------------------------------------------------
+// dot_rows_i8  —  one signed int8 query against a batch of signed int8 rows
+// ---------------------------------------------------------------------------
+//
+// The query is fixed for the whole batch, so the bias moves to it: each row is
+// flipped to unsigned (r + 128) and the query stays signed, so
+//   VPDPBUSD(r + 128, q) = r·q + 128 * sum(q)
+// and 128 * sum(q) is computed once per call instead of once per row. A row then
+// costs one XOR and one VPDPBUSD per 64 bytes. Masked loads read the tail; a
+// masked-off lane flips to 128 but meets a zero query lane, adding nothing.
+void dot_rows_i8(const int8_t * __restrict__ q, size_t qoffset, const int8_t * __restrict__ rows,
+                 size_t stride, size_t count, size_t length, int32_t * __restrict__ out)
+{
+    q += qoffset;
+    const __m512i flip = _mm512_set1_epi8(-128);
+    const __m512i ones = _mm512_set1_epi8(1);
+    const size_t tail = length & 63;
+    const __mmask64 tailMask = tail == 0 ? 0 : (~0ULL >> (64 - tail));
+    const size_t full = length - tail;
+
+    // 128 * sum(q): VPDPBUSD(1, q) sums q in groups of four.
+    __m512i qsum = _mm512_setzero_si512();
+    for (size_t i = 0; i < full; i += 64)
+        qsum = _mm512_dpbusd_epi32(qsum, ones, _mm512_loadu_si512(q + i));
+    if (tail != 0)
+        qsum = _mm512_dpbusd_epi32(qsum, ones, _mm512_maskz_loadu_epi8(tailMask, q + full));
+    const int64_t bias = 128 * (int64_t)hsum_epi32(qsum);
+
+    for (size_t r = 0; r < count; ++r) {
+        const int8_t *row = rows + r * stride;
+        __m512i acc0 = _mm512_setzero_si512(), acc1 = _mm512_setzero_si512();
+        __m512i acc2 = _mm512_setzero_si512(), acc3 = _mm512_setzero_si512();
+        size_t i = 0;
+        for (; i + 256 <= full; i += 256) {
+            acc0 = _mm512_dpbusd_epi32(acc0, _mm512_xor_si512(_mm512_loadu_si512(row + i), flip), _mm512_loadu_si512(q + i));
+            acc1 = _mm512_dpbusd_epi32(acc1, _mm512_xor_si512(_mm512_loadu_si512(row + i + 64), flip), _mm512_loadu_si512(q + i + 64));
+            acc2 = _mm512_dpbusd_epi32(acc2, _mm512_xor_si512(_mm512_loadu_si512(row + i + 128), flip), _mm512_loadu_si512(q + i + 128));
+            acc3 = _mm512_dpbusd_epi32(acc3, _mm512_xor_si512(_mm512_loadu_si512(row + i + 192), flip), _mm512_loadu_si512(q + i + 192));
+        }
+        for (; i < full; i += 64)
+            acc0 = _mm512_dpbusd_epi32(acc0, _mm512_xor_si512(_mm512_loadu_si512(row + i), flip), _mm512_loadu_si512(q + i));
+        if (tail != 0)
+            acc1 = _mm512_dpbusd_epi32(acc1, _mm512_xor_si512(_mm512_maskz_loadu_epi8(tailMask, row + full), flip),
+                                       _mm512_maskz_loadu_epi8(tailMask, q + full));
+        __m512i acc = _mm512_add_epi32(_mm512_add_epi32(acc0, acc1), _mm512_add_epi32(acc2, acc3));
+        out[r] = (int32_t)((int64_t)hsum_epi32(acc) - bias);
+    }
+}
+
 } // namespace AVX3_DL

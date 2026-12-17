@@ -164,8 +164,20 @@ public class ThreadSafeGrowableBitSet extends BitSet {
 
   @Override
   public long ramBytesUsed() {
-    throw new UnsupportedOperationException();
+    lock.readLock().lock();
+    try {
+      return BASE_BYTES + RamUsageEstimator.sizeOfArray(bitSet.size() >>> 6, Long.BYTES);
+    } finally {
+      lock.readLock().unlock();
+    }
   }
+
+  // This object, the wrapped bit set and the lock with its two views; the bits are counted by their words.
+  private static final long BASE_BYTES = RamUsageEstimator.shallowSizeOfInstance(ThreadSafeGrowableBitSet.class)
+      + RamUsageEstimator.shallowSizeOfInstance(java.util.BitSet.class)
+      + RamUsageEstimator.shallowSizeOfInstance(ReentrantReadWriteLock.class)
+      + RamUsageEstimator.shallowSizeOfInstance(ReentrantReadWriteLock.ReadLock.class)
+      + RamUsageEstimator.shallowSizeOfInstance(ReentrantReadWriteLock.WriteLock.class);
 
   public ThreadSafeGrowableBitSet copy() {
     lock.readLock().lock();

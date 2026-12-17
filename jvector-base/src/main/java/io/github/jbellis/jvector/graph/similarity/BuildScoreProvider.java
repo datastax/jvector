@@ -16,9 +16,13 @@
 
 package io.github.jbellis.jvector.graph.similarity;
 
+import io.github.jbellis.jvector.annotations.Experimental;
+import io.github.jbellis.jvector.graph.InPlaceVectorValues;
 import io.github.jbellis.jvector.graph.RandomAccessByteVectorValues;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.RemappedRandomAccessVectorValues;
+import io.github.jbellis.jvector.quantization.AffineInt8Quantization;
+import io.github.jbellis.jvector.quantization.AffineInt8Vectors;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.ASHVectors;
 import io.github.jbellis.jvector.quantization.ASHSymmetricScorer;
@@ -26,12 +30,15 @@ import io.github.jbellis.jvector.graph.VectorValues;
 import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
 import io.github.jbellis.jvector.quantization.BQVectors;
 import io.github.jbellis.jvector.quantization.PQVectors;
+import io.github.jbellis.jvector.util.ThreadScratch;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
+import java.nio.ByteOrder;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
 
@@ -56,6 +63,19 @@ public interface BuildScoreProvider {
      * objects in some hot construction loops.
      */
     boolean isExact();
+
+    /**
+     * The similarity these scores estimate, which a graph built with this provider records as its own; null when the
+     * provider does not say, or scores int8 vectors (see {@link #byteSimilarityFunction}).
+     */
+    default VectorSimilarityFunction similarityFunction() {
+        return null;
+    }
+
+    /** The similarity of int8 vectors these scores compute, or null when the provider scores float vectors. */
+    default ByteVectorSimilarityFunction byteSimilarityFunction() {
+        return null;
+    }
 
     /**
      * @return the approximate centroid of the known nodes.  We use the closest node
@@ -123,28 +143,6 @@ public interface BuildScoreProvider {
     }
 
     /**
-     * Returns the similarity function the graph built with this provider is meant to be searched with, or
-     * empty if the provider doesn't name a single one. A graph reports it as its own
-     * {@link io.github.jbellis.jvector.api.Index#similarityFunction()}. (Named apart from that method so
-     * that it can't shadow a {@code similarityFunction()} method of a class that creates a provider.)
-     * <p>
-     * The factories in this interface report the function they were given; the default implementation,
-     * which custom providers inherit, returns empty.
-     */
-    default Optional<VectorSimilarityFunction> searchSimilarityFunction() {
-        return Optional.empty();
-    }
-
-    /**
-     * As {@link #searchSimilarityFunction()}, for a provider over int8 vectors: the function a graph built with
-     * it reports as its {@link io.github.jbellis.jvector.api.Index#byteSimilarityFunction()}. The default
-     * implementation returns empty.
-     */
-    default Optional<ByteVectorSimilarityFunction> searchByteSimilarityFunction() {
-        return Optional.empty();
-    }
-
-    /**
      * Called on the pruning thread at the start of each diversity prune, before its {@link #diversityScoreFunctionFor}
      * calls. Providers that keep per-prune state reset it here, and a provider that wraps another must pass it on: a
      * wrapper that doesn't can make PQ diversity scoring reuse vectors decoded before a node's codes changed.
@@ -166,6 +164,9 @@ public interface BuildScoreProvider {
      * graphToRavvOrdMap maps graph node IDs to ravv ordinals.
      */
     static BuildScoreProvider randomAccessScoreProvider(RandomAccessVectorValues ravv, VectorSimilarityFunction similarityFunction) {
+        if (ravv instanceof InPlaceVectorValues && VectorUtil.supportsInPlaceScoring()) {
+            return inPlaceScoreProvider((InPlaceVectorValues) ravv, similarityFunction);
+        }
         // We need two sources of vectors in order to perform diversity check comparisons without
         // colliding.  ThreadLocalSupplier makes this a no-op if the RAVV is actually un-shared.
         Supplier<RandomAccessVectorValues> vectors = ravv.threadLocalSupplier();
@@ -173,8 +174,8 @@ public interface BuildScoreProvider {
 
         return new BuildScoreProvider() {
             @Override
-            public Optional<VectorSimilarityFunction> searchSimilarityFunction() {
-                return Optional.of(similarityFunction);
+            public VectorSimilarityFunction similarityFunction() {
+                return similarityFunction;
             }
 
             /// Exact scores against `node1`.
@@ -253,12 +254,13 @@ public interface BuildScoreProvider {
      */
     static BuildScoreProvider pqBuildScoreProvider(VectorSimilarityFunction vsf, PQVectors pqv) {
         int dimension = pqv.getOriginalSize() / Float.BYTES;
-        final ThreadLocal<VectorFloat<?>> reusableVector = ThreadLocal.withInitial(() -> vts.createFloatVector(dimension));;
+        // held here, as a pool may erase its threads' locals between tasks
+        final ThreadScratch<VectorFloat<?>> reusableVector = new ThreadScratch<>(() -> vts.createFloatVector(dimension));
 
         return new BuildScoreProvider() {
             @Override
-            public Optional<VectorSimilarityFunction> searchSimilarityFunction() {
-                return Optional.of(vsf);
+            public VectorSimilarityFunction similarityFunction() {
+                return vsf;
             }
 
             @Override
@@ -292,7 +294,7 @@ public interface BuildScoreProvider {
             @Override
             public SearchScoreProvider searchProviderFor(int node1) {
                 VectorFloat<?> decoded = reusableVector.get();
-                pqv.getCompressor().decode(pqv.get(node1), decoded);
+                pqv.decodeForBuild(node1, decoded);
                 return searchProviderFor(decoded);
             }
 
@@ -321,8 +323,8 @@ public interface BuildScoreProvider {
 
         return new BuildScoreProvider() {
             @Override
-            public Optional<ByteVectorSimilarityFunction> searchByteSimilarityFunction() {
-                return Optional.of(bvsf);
+            public ByteVectorSimilarityFunction byteSimilarityFunction() {
+                return bvsf;
             }
 
             /// Exact scores against `node1`.
@@ -412,17 +414,18 @@ public interface BuildScoreProvider {
     }
 
     /**
-     * Returns a BSP that compares {@code bqv}'s binary codes, for a graph meant to be searched with
-     * {@code similarityFunction}. The codes are compared the same way whatever the function;
-     * {@code similarityFunction} is only reported by {@link #searchSimilarityFunction()}.
-     *
-     * @param similarityFunction the function the graph is meant to be searched with, or null if it has none
+     * As {@link #bqBuildScoreProvider(BQVectors)}, for a graph searched with {@code similarity}, which the binary
+     * codes approximate and the graph records as its own.
      */
-    static BuildScoreProvider bqBuildScoreProvider(BQVectors bqv, VectorSimilarityFunction similarityFunction) {
+    static BuildScoreProvider bqBuildScoreProvider(VectorSimilarityFunction similarity, BQVectors bqv) {
+        return bqBuildScoreProvider(bqv, Objects.requireNonNull(similarity, "similarity"));
+    }
+
+    private static BuildScoreProvider bqBuildScoreProvider(BQVectors bqv, VectorSimilarityFunction similarity) {
         return new BuildScoreProvider() {
             @Override
-            public Optional<VectorSimilarityFunction> searchSimilarityFunction() {
-                return Optional.ofNullable(similarityFunction);
+            public VectorSimilarityFunction similarityFunction() {
+                return similarity;
             }
 
             @Override
@@ -494,8 +497,8 @@ public interface BuildScoreProvider {
 
         return new BuildScoreProvider() {
             @Override
-            public Optional<VectorSimilarityFunction> searchSimilarityFunction() {
-                return Optional.of(vsf);
+            public VectorSimilarityFunction similarityFunction() {
+                return vsf;
             }
 
             @Override
@@ -527,6 +530,119 @@ public interface BuildScoreProvider {
             public SearchScoreProvider diversityProviderFor(int node1) {
                 // Keep search/diversity consistent for approximate scoring.
                 return searchProviderFor(node1);
+            }
+        };
+    }
+
+    /**
+     * Returns a BSP that performs approximate score comparisons using the given Affine INT8 (AINT8) rows, with the
+     * similarity they were quantized for. Every node must have its row before it is added to the graph, as
+     * {@link AffineInt8Quantization#encodeAll} or {@link AffineInt8Vectors#encodeAndSet} gives it.
+     */
+    @Experimental
+    static BuildScoreProvider aint8BuildScoreProvider(AffineInt8Vectors vectors) {
+        return vectors.buildScoreProvider();
+    }
+
+    /**
+     * {@link #randomAccessScoreProvider(RandomAccessVectorValues, VectorSimilarityFunction)} for a source whose vectors
+     * are stored in native memory, when the provider scores them in place: the same provider, with each compared
+     * node's vector read in place at its stored address, or copied out as there when it has none.
+     */
+    private static BuildScoreProvider inPlaceScoreProvider(InPlaceVectorValues ravv, VectorSimilarityFunction similarityFunction) {
+        // We need two sources of vectors in order to perform diversity check comparisons without
+        // colliding.  ThreadLocalSupplier makes this a no-op if the RAVV is actually un-shared.
+        Supplier<RandomAccessVectorValues> vectors = ravv.threadLocalSupplier();
+        Supplier<RandomAccessVectorValues> vectorsCopy = ravv.threadLocalSupplier();
+        ByteOrder order = ravv.storedByteOrder();
+
+        return new BuildScoreProvider() {
+            @Override
+            public VectorSimilarityFunction similarityFunction() {
+                return similarityFunction;
+            }
+
+            /// Exact scores against `node1`.
+            ///
+            /// For a value-shared source the anchor is read on the first comparison and kept as
+            /// a private copy, so creating a score function reads nothing, later reads through the
+            /// same views can't overwrite the anchor, and each comparison reads only `node2`.
+            private ScoreFunction.ExactScoreFunction scoreFunctionFor(int node1) {
+                if (ravv.isValueShared()) {
+                    return new ScoreFunction.ExactScoreFunction() {
+                        private VectorFloat<?> anchor;
+
+                        @Override
+                        public float similarityTo(int node2) {
+                            var a = anchor;
+                            if (a == null) {
+                                anchor = a = vts.createFloatVector(ravv.dimension());
+                                vectors.get().getVectorInto(node1, a, 0);
+                            }
+                            var values = (InPlaceVectorValues) vectorsCopy.get();
+                            long address = values.storedAddress(node2);
+                            if (address <= 0) return copied(a, values, node2);
+                            return similarityFunction.compare(a, address, order);
+                        }
+
+                        // A vector without an address: the copy path, kept out of the hot method.
+                        private float copied(VectorFloat<?> a, RandomAccessVectorValues values, int node2) {
+                            return similarityFunction.compare(a, values.getVector(node2));
+                        }
+                    };
+                }
+                var vector = vectors.get().getVector(node1);
+                return new InPlaceValuesScoreFunction(vector, similarityFunction, (InPlaceVectorValues) vectorsCopy.get(), order);
+            }
+
+            @Override
+            public boolean isExact() {
+                return true;
+            }
+
+            @Override
+            public VectorFloat<?> approximateCentroid() {
+                var vv = vectors.get();
+                var centroid = vts.createFloatVector(vv.dimension());
+                int size = vv.size();
+                for (int i = 0; i < size; i++) {
+                    var v = vv.getVector(i);
+                    if (v != null) VectorUtil.addInPlace(centroid, v);
+                }
+                VectorUtil.scale(centroid, 1.0f / size);
+                return centroid;
+            }
+
+            @Override
+            public SearchScoreProvider searchProviderFor(VectorFloat<?> vector) {
+                // Construction keeps the standard stopping rule for full-precision scores.
+                var vc = (InPlaceVectorValues) vectorsCopy.get();
+                return new DefaultSearchScoreProvider(new InPlaceValuesScoreFunction(vector, similarityFunction, vc, order));
+            }
+
+            @Override
+            public SearchScoreProvider searchProviderFor(int node1) {
+                return new DefaultSearchScoreProvider(scoreFunctionFor(node1));
+            }
+
+            @Override
+            public SearchScoreProvider diversityProviderFor(int node1) {
+                return new DefaultSearchScoreProvider(diversityFunctionFor(node1));
+            }
+
+            @Override
+            public ScoreFunction diversityScoreFunctionFor(int node1) {
+                return diversityFunctionFor(node1);
+            }
+
+            /// Exact scores against `node1` for a diversity check, which scores one pair at a time and runs for every
+            /// neighbor list an insert touches. When `node1` has an address it is read in place too, so a check copies
+            /// no vector ({@link InPlacePairScoreFunction}); a `node1` without one is scored as {@link #scoreFunctionFor}.
+            private ScoreFunction.ExactScoreFunction diversityFunctionFor(int node1) {
+                var values = (InPlaceVectorValues) vectorsCopy.get();
+                long address1 = values.storedAddress(node1);
+                if (address1 <= 0) return scoreFunctionFor(node1);
+                return new InPlacePairScoreFunction(address1, values, similarityFunction, order);
             }
         };
     }

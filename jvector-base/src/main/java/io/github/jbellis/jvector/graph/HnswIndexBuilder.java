@@ -422,8 +422,8 @@ public abstract class HnswIndexBuilder implements Closeable {
     /** Whether this builder scores with exact comparisons, as opposed to compressed vectors. */
     abstract boolean scoresExactly();
 
-    /** The similarity function the graph this builder builds is searched with, if it names one. */
-    abstract Optional<VectorSimilarityFunction> similarityFunction();
+    /** The similarity function the graph this builder builds is searched with, or null if it names none. */
+    abstract VectorSimilarityFunction similarityFunction();
 
     /**
      * Creates the underlying {@link GraphIndexBuilder} from this builder's current settings. Called
@@ -605,12 +605,11 @@ public abstract class HnswIndexBuilder implements Closeable {
                 }
             }
         }
-        Optional<VectorSimilarityFunction> graphSimilarity = existingGraph.similarityFunction();
-        Optional<VectorSimilarityFunction> builderSimilarity = similarityFunction();
-        if (graphSimilarity.isPresent() && builderSimilarity.isPresent()
-                && graphSimilarity.get() != builderSimilarity.get()) {
+        VectorSimilarityFunction graphSimilarity = existingGraph.similarityFunction();
+        VectorSimilarityFunction builderSimilarity = similarityFunction();
+        if (graphSimilarity != null && builderSimilarity != null && graphSimilarity != builderSimilarity) {
             problems.add(String.format("the existing graph was built with %s similarity, but this builder uses %s",
-                    graphSimilarity.get(), builderSimilarity.get()));
+                    graphSimilarity, builderSimilarity));
         }
         if (maxDegreesSet) {
             problems.add("withExistingGraph() takes its max degrees from the existing graph; "

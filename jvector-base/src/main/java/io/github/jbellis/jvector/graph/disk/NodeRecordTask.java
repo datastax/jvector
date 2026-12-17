@@ -177,7 +177,7 @@ class NodeRecordTask implements Callable<Void> {
                     writer.writeInt(0);
                     for (int n = 0; n < graph.getDegree(0); n++) writer.writeInt(-1);
                 } else {
-                    if (!graph.containsNode(originalOrdinal)) {
+                    if (!view.contains(0, originalOrdinal)) {
                         throw new IllegalStateException("Missing graph node " + originalOrdinal);
                     }
                     for (var feature : inlineFeatures)
@@ -241,7 +241,7 @@ class NodeRecordTask implements Callable<Void> {
                 writeFully(channel, neighborData, currentPosition);
             } else {
                 // Validate node exists
-                if (!graph.containsNode(originalOrdinal)) {
+                if (!view.contains(0, originalOrdinal)) {
                     throw new IllegalStateException(
                         String.format("Ordinal mapper mapped new ordinal %s to non-existing node %s",
                                       newOrdinal, originalOrdinal));

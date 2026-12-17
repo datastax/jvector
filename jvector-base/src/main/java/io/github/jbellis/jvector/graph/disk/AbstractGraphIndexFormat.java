@@ -177,7 +177,7 @@ abstract class AbstractGraphIndexFormat implements GraphIndexFormat {
             entryNode = en == null ? GraphIndex.ENTRY_NODE_ABSENT : ctx.ordinalMapper.oldToNew(en.node);
         }
         var commonHeader = new CommonHeader(getVersion(), ctx.dimension, entryNode, layerInfo, ctx.ordinalMapper.maxOrdinal() + 1,
-                ctx.similarity, ctx.compression);
+                ctx.compression);
         var header = new Header(commonHeader, ctx.featureMap);
         header.write(out);
         assert out.position() == ctx.startOffset + ctx.headerSize
@@ -198,7 +198,7 @@ abstract class AbstractGraphIndexFormat implements GraphIndexFormat {
             entryNode = en == null ? GraphIndex.ENTRY_NODE_ABSENT : ctx.ordinalMapper.oldToNew(en.node);
         }
         var commonHeader = new CommonHeader(getVersion(), ctx.dimension, entryNode, layerInfo, ctx.ordinalMapper.maxOrdinal() + 1,
-                ctx.similarity, ctx.compression);
+                ctx.compression);
         var header = new Header(commonHeader, ctx.featureMap);
         header.write(out);
         out.writeLong(headerOffset);
@@ -275,10 +275,15 @@ abstract class AbstractGraphIndexFormat implements GraphIndexFormat {
                 var originalOrdinal = ctx.ordinalMapper.newToOld(newOrdinal);
 
                 if (originalOrdinal == OrdinalMapper.OMITTED) {
-                    throw new IllegalStateException("Ordinal mapper mapped new ordinal " + newOrdinal
-                            + " to non-existing node. This behavior is not supported on OnDiskSequentialGraphIndexWriter. Use OnDiskGraphIndexWriter instead.");
+                    // a gap: the placeholder record the random-access writers write, id -1 and no neighbors
+                    out.writeInt(-1);
+                    for (var feature : ctx.inlineFeatures) writeZeros(out, feature.featureSize());
+                    out.writeInt(0);
+                    for (int n = 0; n < ctx.graph.getDegree(0); n++) out.writeInt(-1);
+                    writeZeros(out, ctx.l0Layout.paddingAfter(newOrdinal, ctx.ordinalMapper.maxOrdinal()));
+                    continue;
                 }
-                if (!ctx.graph.containsNode(originalOrdinal)) {
+                if (!view.contains(0, originalOrdinal)) {
                     throw new IllegalStateException(String.format("Ordinal mapper mapped new ordinal %s to non-existing node %s", newOrdinal, originalOrdinal));
                 }
 
@@ -426,19 +431,22 @@ abstract class AbstractGraphIndexFormat implements GraphIndexFormat {
     protected static Set<FeatureId> v8Features() {
         return EnumSet.of(FeatureId.INLINE_VECTORS, FeatureId.FUSED_PQ, FeatureId.NVQ_VECTORS,
                 FeatureId.SEPARATED_VECTORS, FeatureId.SEPARATED_NVQ, FeatureId.FUSED_ASH,
-                FeatureId.PAGE_ALIGNMENT, FeatureId.INLINE_BYTE_VECTORS);
+                FeatureId.PAGE_ALIGNMENT, FeatureId.INLINE_BYTE_VECTORS, FeatureId.SEPARATED_BYTE_VECTORS,
+                FeatureId.SIMILARITY, FeatureId.INLINE_AINT8_VECTORS);
     }
 
     /**
      * Helper to create the frozen set of features supported by version 7: everything in version 6
-     * plus {@link FeatureId#FUSED_ASH}, {@link FeatureId#PAGE_ALIGNMENT} and
-     * {@link FeatureId#INLINE_BYTE_VECTORS}. Deliberately enumerated for the same reason as
-     * {@link #v6Features()}.
+     * plus {@link FeatureId#FUSED_ASH}, {@link FeatureId#PAGE_ALIGNMENT}, int8 vectors inline
+     * ({@link FeatureId#INLINE_BYTE_VECTORS}) or separated ({@link FeatureId#SEPARATED_BYTE_VECTORS}),
+     * {@link FeatureId#SIMILARITY} and {@link FeatureId#INLINE_AINT8_VECTORS}. Deliberately enumerated for
+     * the same reason as {@link #v6Features()}.
      */
     protected static Set<FeatureId> v7Features() {
         return EnumSet.of(FeatureId.INLINE_VECTORS, FeatureId.FUSED_PQ, FeatureId.NVQ_VECTORS,
                 FeatureId.SEPARATED_VECTORS, FeatureId.SEPARATED_NVQ, FeatureId.FUSED_ASH,
-                FeatureId.PAGE_ALIGNMENT, FeatureId.INLINE_BYTE_VECTORS);
+                FeatureId.PAGE_ALIGNMENT, FeatureId.INLINE_BYTE_VECTORS, FeatureId.SEPARATED_BYTE_VECTORS,
+                FeatureId.SIMILARITY, FeatureId.INLINE_AINT8_VECTORS);
     }
 
     /**
