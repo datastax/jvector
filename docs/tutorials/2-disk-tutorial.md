@@ -32,7 +32,7 @@ boolean addHierarchy = true;
 BuildScoreProvider bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, vsf);
 
 // nothing new here
-ImmutableGraphIndex heapGraph;
+GraphIndex heapGraph;
 try (GraphIndexBuilder builder = new GraphIndexBuilder(bsp, dim, M, ef, overflow, alpha, addHierarchy)) {
     heapGraph = builder.build(ravv);
 }
@@ -107,6 +107,18 @@ SearchScoreProvider ssp = DefaultSearchScoreProvider.exact(query, vsf, graphRavv
 // Right now we only care about `rerankK`.
 SearchResult sr = searcher.search(ssp, topK, rerankK, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
 ```
+
+Files written in format version 7 or later (the default is 8) record the similarity function the graph was built
+with, so the searcher can score with the stored vectors by that function, with no score provider to build and no
+function to pass:
+
+```java
+SearchResult sr = searcher.search(query, topK, rerankK, Bits.ALL);
+```
+
+It throws `IllegalStateException` for a file written before version 7, which records no function; open those with
+`OnDiskGraphIndex.load(readers, similarity)` to give them one, or search them as above.
+`graph.similarityFunction()` reports the recorded function, or null when there is none.
 
 The code from this tutorial is available in [`DiskIntro.java`](../../jvector-examples/src/main/java/io/github/jbellis/jvector/example/tutorial/DiskIntro.java). Run it from the root of this repo using
 ```sh

@@ -5,7 +5,7 @@
 # the mean of a sample of them in the background and switches to AINT8 rows. Searches use the index's rows
 # and rescore with full-precision vectors. streaming-fp streams the same graph with exact scores.
 yamlSchemaVersion: 3
-onDiskIndexVersion: 7
+onDiskIndexVersion: 8
 
 dataset: cohere-english-v3-1M
 

@@ -55,7 +55,7 @@ public class TestAdaptiveStoppingBounds {
             var vectors = new ListRandomAccessVectorValues(base, DIM);
             for (var similarity : VectorSimilarityFunction.values()) {
                 if (similarity == VectorSimilarityFunction.COSINE && !unitLength) continue;
-                ImmutableGraphIndex graph;
+                GraphIndex graph;
                 try (var builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(vectors, similarity),
                         DIM, 16, 64, 1.2f, 1.2f, false)) {
                     graph = builder.build(vectors);
@@ -102,7 +102,7 @@ public class TestAdaptiveStoppingBounds {
         }
         var vectors = new ListRandomAccessVectorValues(base, DIM);
         var similarity = VectorSimilarityFunction.DOT_PRODUCT;
-        ImmutableGraphIndex graph;
+        GraphIndex graph;
         try (var builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(vectors, similarity),
                 DIM, 16, 64, 1.2f, 1.2f, false)) {
             graph = builder.build(vectors);
@@ -142,7 +142,8 @@ public class TestAdaptiveStoppingBounds {
 
     /**
      * A search of an index that knows its similarity stops adaptively by it when the score provider asks to, a provider
-     * that names no similarity stops by the standard rule, and one that names another similarity is rejected.
+     * that names no similarity stops by the standard rule, and one that names another similarity is searched by it,
+     * with a warning (#770), as some mismatches are deliberate.
      */
     @Test
     public void adaptiveStoppingUsesTheIndexSimilarity() throws Exception {
@@ -151,7 +152,7 @@ public class TestAdaptiveStoppingBounds {
         for (int i = 0; i < N; i++) base.add(TestUtil.randomVector(random, DIM));
         var vectors = new ListRandomAccessVectorValues(base, DIM);
         var similarity = VectorSimilarityFunction.EUCLIDEAN;
-        ImmutableGraphIndex graph;
+        GraphIndex graph;
         try (var builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(vectors, similarity),
                 DIM, 16, 64, 1.2f, 1.2f, false)) {
             graph = builder.build(vectors);
@@ -177,7 +178,9 @@ public class TestAdaptiveStoppingBounds {
             var query = TestUtil.randomVector(random, DIM);
             var mismatched = new DefaultSearchScoreProvider(
                     DefaultSearchScoreProvider.exact(query, other, vectors).scoreFunction(), null, other);
-            assertThrows(IllegalArgumentException.class, () -> adaptive.search(mismatched, k, Bits.ALL));
+            var found = adaptive.search(mismatched, k, Bits.ALL).getNodes();
+            assertEquals(k, found.length);
+            for (var ns : found) assertEquals(other.compare(query, vectors.getVector(ns.node)), ns.score, 0f);
         }
     }
 }

@@ -19,7 +19,10 @@ package io.github.jbellis.jvector.graph.disk;
 import io.github.jbellis.jvector.annotations.VisibleForTesting;
 import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
-import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
+import io.github.jbellis.jvector.graph.GraphIndex;
+import io.github.jbellis.jvector.management.CompressionType;
+import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -27,6 +30,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -44,6 +48,7 @@ import java.util.stream.IntStream;
  * - v2: Basic format with no magic number
  * - v3: Added magic number and feature set support
  * - v4: Added multi-layer support and ID upper bound
+ * - v8: Added the similarity function the graph was built with, and the compression of the codes it is searched with
  * <p>
  * The on-disk layout for v4+ is:
  * - Magic number (to identify JVector files)
@@ -55,6 +60,8 @@ import java.util.stream.IntStream;
  * - ID upper bound
  * - Number of layers
  * - Layer info (size and degree for each layer)
+ * - From v8: the compression type, as {@link RecordedCompression} writes it (the similarity is the
+ *   {@link io.github.jbellis.jvector.graph.disk.feature.FeatureId#SIMILARITY} feature, from v7)
  */
 public class CommonHeader {
     private static final Logger logger = LoggerFactory.getLogger(CommonHeader.class);
@@ -66,20 +73,33 @@ public class CommonHeader {
     public final int entryNode;
     public final List<LayerInfo> layerInfo;
     public final int idUpperBound;
+    /** The recorded compression type; always {@link RecordedCompression#UNKNOWN} before version 8. */
+    final RecordedCompression compression;
     private final GraphIndexFormat graphIndexFormat;
 
     CommonHeader(int version, int dimension, int entryNode, List<LayerInfo> layerInfo, int idUpperBound) {
+        this(version, dimension, entryNode, layerInfo, idUpperBound, RecordedCompression.UNKNOWN);
+    }
+
+    CommonHeader(int version, int dimension, int entryNode, List<LayerInfo> layerInfo, int idUpperBound,
+                 RecordedCompression compression) {
         this.version = version;
         this.dimension = dimension;
         this.entryNode = entryNode;
         this.layerInfo = layerInfo;
         this.idUpperBound = idUpperBound;
+        this.compression = compression;
         this.graphIndexFormat = GraphIndexFormatFactory.forVersion(version);
+    }
+
+    /** The compression type this header records; empty before version 8, or if it is unknown. */
+    public Optional<CompressionType> compressionType() {
+        return compression.type();
     }
 
     void write(IndexWriter out) throws IOException {
         logger.debug("Writing common header at position {}", out.position());
-        graphIndexFormat.writeCommonHeader(out, layerInfo, dimension, entryNode, idUpperBound);
+        graphIndexFormat.writeCommonHeader(out, this);
         logger.debug("Common header finished writing at position {}", out.position());
     }
 
@@ -105,7 +125,7 @@ public class CommonHeader {
             this.degree = degree;
         }
 
-        public static List<LayerInfo> fromGraph(ImmutableGraphIndex graph, OrdinalMapper mapper) {
+        public static List<LayerInfo> fromGraph(GraphIndex graph, OrdinalMapper mapper) {
             return IntStream.rangeClosed(0, graph.getMaxLevel())
                     .mapToObj(i -> new LayerInfo(graph.size(i), graph.getDegree(i)))
                     .collect(Collectors.toList());

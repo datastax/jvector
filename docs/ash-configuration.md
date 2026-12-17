@@ -197,6 +197,7 @@ never encoded keep the all-zero code. `StreamingASHIndex` fills a
 `MutableASHVectors` as vectors arrive, all encoded with the one model the index
 keeps for its life.
 
+
 ### In-memory code layout
 
 `ASHVectors` keeps one copy of the codes, in compact pages. Each vector's code

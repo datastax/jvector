@@ -20,7 +20,7 @@ import io.github.jbellis.jvector.TestUtil;
 import io.github.jbellis.jvector.disk.SimpleMappedReader;
 import io.github.jbellis.jvector.graph.GraphIndexBuilder;
 import io.github.jbellis.jvector.graph.GraphSearcher;
-import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
+import io.github.jbellis.jvector.graph.GraphIndex;
 import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.SearchResult;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
@@ -515,14 +515,14 @@ public class TestResumeSkipsExpandedNodes {
         return new ListRandomAccessVectorValues(list, DIMENSION);
     }
 
-    private static ImmutableGraphIndex build(ListRandomAccessVectorValues vectors, VectorSimilarityFunction similarity,
+    private static GraphIndex build(ListRandomAccessVectorValues vectors, VectorSimilarityFunction similarity,
                                              boolean hierarchy) throws IOException {
         var builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(vectors, similarity),
                                             DIMENSION, 16, 60, 1.2f, 1.2f, hierarchy);
         return builder.build(vectors);
     }
 
-    private Loaded writeAndLoad(ImmutableGraphIndex graph, ListRandomAccessVectorValues vectors) throws IOException {
+    private Loaded writeAndLoad(GraphIndex graph, ListRandomAccessVectorValues vectors) throws IOException {
         var path = Files.createTempFile(testDirectory, "graph", ".idx");
         TestUtil.writeGraph(graph, vectors, path);
         var readers = new SimpleMappedReader.Supplier(path.toAbsolutePath());

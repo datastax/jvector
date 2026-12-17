@@ -3,7 +3,7 @@
 # graph is searched with full-precision vectors. Compare with streaming-pq, which builds the same graph
 # from PQ codes.
 yamlSchemaVersion: 3
-onDiskIndexVersion: 7
+onDiskIndexVersion: 8
 
 dataset: cohere-english-v3-1M
 

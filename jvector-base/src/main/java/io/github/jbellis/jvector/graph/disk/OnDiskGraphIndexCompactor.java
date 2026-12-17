@@ -40,6 +40,7 @@ import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.util.*;
+import io.github.jbellis.jvector.management.CompressionType;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
@@ -125,6 +126,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     // quantization inline (FUSED_PQ) or have none. When non-null, compact(Path, Path) retrains the
     // compressor on merged vectors and writes a single merged CompressedVectors to compressedPath.
     private final List<CompressedVectors> sourceCompressed;
+    // whether a source's compressed vectors must be of the type it records; passed on to each shard
+    private final boolean strict;
     private List<FixedBitSet> liveNodes;
     private final List<Integer> numLiveNodesPerSource;
     /**
@@ -165,6 +168,9 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     // did not supply per-source CompressedVectors). Set by compactGraphImpl; consulted wherever
     // the fused path consults the inline strategy for codes.
     private QuantizationCompactionStrategy activeSidecarStrategy = QuantizationCompactionStrategy.NONE;
+    // The compression type the output records for codes written beside it: set while compact(graphPath,
+    // compressedPath) runs, unknown otherwise (the sources' separate codes don't carry over to the output).
+    private RecordedCompression sidecarCompression = RecordedCompression.UNKNOWN;
     // Wide code: a second, near-lossless PQ (2 dimensions per subspace) trained at merge time and kept in a
     // scratch cache by new ordinal, encoded by the same pre-encode pass as the scan code. At level 0 the cell
     // join reranks its candidates and scores the node's retained edges from it, and the diversity checks
@@ -283,8 +289,69 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         return false;
     }
     /**
+     * Constructs a compactor that scores by the similarity function the sources record, for graphs without a
+     * non-fused compressed sidecar. Unlike the constructors that take a function, it can't compact sources with a
+     * function they weren't built for: it throws rather than warns.
+     *
+     * @throws IllegalArgumentException if a source records no similarity function (it was written before format
+     *         version 7 and opened without one), or the sources record different ones; compact those with a constructor that takes the
+     *         function. Also if a source's compressed vectors are of another type than the source records (see
+     *         {@link OnDiskGraphIndex#compressionType()})
+     */
+    @Experimental
+    public OnDiskGraphIndexCompactor(
+            List<OnDiskGraphIndex> sources,
+            List<FixedBitSet> liveNodes,
+            ForkJoinPool executor) {
+        this(sources, null, liveNodes, executor);
+    }
+
+    /**
+     * As {@link #OnDiskGraphIndexCompactor(List, List, ForkJoinPool)}, with a non-fused compressed sidecar; see
+     * {@link #OnDiskGraphIndexCompactor(List, List, List, VectorSimilarityFunction, ForkJoinPool)} for
+     * {@code sourceCompressed}.
+     *
+     * @throws IllegalArgumentException if a source records no similarity function, or the sources record
+     *         different ones, or a source's compressed vectors are of another type than the source records
+     */
+    @Experimental
+    public OnDiskGraphIndexCompactor(
+            List<OnDiskGraphIndex> sources,
+            List<CompressedVectors> sourceCompressed,
+            List<FixedBitSet> liveNodes,
+            ForkJoinPool executor) {
+        this(sources, sourceCompressed, liveNodes, recordedFunction(sources), executor, true, false);
+    }
+
+    /**
+     * The similarity function every source records. Null for no sources, which the constructor then rejects.
+     */
+    private static VectorSimilarityFunction recordedFunction(List<OnDiskGraphIndex> sources) {
+        if (sources == null || sources.isEmpty()) {
+            return null;
+        }
+        VectorSimilarityFunction function = null;
+        for (int s = 0; s < sources.size(); s++) {
+            var recorded = sources.get(s).similarityFunction();
+            if (recorded == null) {
+                throw new IllegalArgumentException("Source " + s + " records no similarity function (it was written "
+                        + "before format version 7); pass the function to compact it with");
+            }
+            if (function == null) {
+                function = recorded;
+            } else if (recorded != function) {
+                throw new IllegalArgumentException("Source " + s + " records " + recorded
+                        + " similarity, but source 0 records " + function + "; pass the function to compact them with");
+            }
+        }
+        return function;
+    }
+
+    /**
      * Constructs a new OnDiskGraphIndexCompactor for graphs without a non-fused compressed sidecar.
      * Equivalent to calling the 6-arg constructor with {@code sourceCompressed = null}.
+     * A source that records a different similarity function is compacted by {@code similarityFunction}, with a
+     * warning; {@link #OnDiskGraphIndexCompactor(List, List, ForkJoinPool)} uses the recorded one instead.
      */
     @Experimental
     public OnDiskGraphIndexCompactor(
@@ -312,18 +379,26 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             List<FixedBitSet> liveNodes,
             VectorSimilarityFunction similarityFunction,
             ForkJoinPool executor) {
-        this(sources, sourceCompressed, liveNodes, similarityFunction, executor, false);
+        this(sources, sourceCompressed, liveNodes, similarityFunction, executor, false, false);
     }
 
-    /** As above; a shard passes live nodes it has already cleared of gaps, so its sources are not read again. */
+    /**
+     * @param strict whether a source whose compressed vectors disagree with the compression type it records is
+     *               rejected (the constructors that take no function) or compacted with a warning
+     * @param liveNodesHaveNoGaps true for a shard, which passes live nodes it has already cleared of gaps, so its
+     *                            sources are not read again
+     */
     private OnDiskGraphIndexCompactor(
             List<OnDiskGraphIndex> sources,
             List<CompressedVectors> sourceCompressed,
             List<FixedBitSet> liveNodes,
             VectorSimilarityFunction similarityFunction,
             ForkJoinPool executor,
+            boolean strict,
             boolean liveNodesHaveNoGaps) {
-        checkBeforeCompact(sources, sourceCompressed, liveNodes, similarityFunction);
+        checkBeforeCompact(sources, sourceCompressed, liveNodes);
+        checkCompressionTypes(sources, sourceCompressed, strict);
+        this.strict = strict;
 
         if (executor != null) {
             this.executor = executor;
@@ -358,12 +433,65 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
         // 0..live-1), so the extent is known before the mapping itself exists.
         maxOrdinal = numTotalNodes - 1;
         this.similarityFunction = similarityFunction;
+        warnOnSimilarityMismatch(sources, similarityFunction);
+    }
+
+    // A source whose compressed vectors are of another type than it records (see OnDiskGraphIndex.compressionType)
+    // was paired with the wrong codes. The constructors that take a function warn, as for a similarity mismatch;
+    // those that take none reject it.
+    private static void checkCompressionTypes(List<OnDiskGraphIndex> sources, List<CompressedVectors> sourceCompressed,
+                                              boolean strict) {
+        if (sourceCompressed == null || sourceCompressed.isEmpty()) {
+            return;
+        }
+        for (int s = 0; s < sources.size(); s++) {
+            var recorded = sources.get(s).compressionType();
+            var given = RecordedCompression.typeOf(sourceCompressed.get(s));
+            if (recorded.isPresent() && given != null && recorded.get() != given) {
+                String message = String.format("Source %d records %s compression, but its compressed vectors are %s",
+                        s, recorded.get(), given);
+                if (strict) {
+                    throw new IllegalArgumentException(message);
+                }
+                log.warn(message);
+            }
+        }
+    }
+
+    /**
+     * The compression type the output records: that of its fused codes, or of the codes written beside it, or
+     * {@code NONE} when it has neither and every source recorded {@code NONE}.
+     */
+    private RecordedCompression outputCompression(io.github.jbellis.jvector.graph.disk.feature.FusedFeature fused) {
+        if (fused != null) {
+            return RecordedCompression.of(RecordedCompression.fusedType(Map.of(fused.id(), fused)));
+        }
+        if (sidecarCompression != RecordedCompression.UNKNOWN) {
+            return sidecarCompression;
+        }
+        boolean allNone = sources.stream()
+                .allMatch(s -> s.compressionType().equals(Optional.of(CompressionType.NONE)));
+        return allNone ? RecordedCompression.of(CompressionType.NONE) : RecordedCompression.UNKNOWN;
+    }
+
+    // The output records the compactor's function (format version 8 and above). A source that recorded a
+    // different one was built for another function, and its edges were chosen by it; compacting it anyway is
+    // what earlier releases did, so this warns rather than refuses.
+    private static void warnOnSimilarityMismatch(List<OnDiskGraphIndex> sources, VectorSimilarityFunction similarityFunction) {
+        for (int s = 0; s < sources.size(); s++) {
+            var recorded = sources.get(s).similarityFunction();
+            if (recorded != null && recorded != similarityFunction) {
+                log.warn("Source {} was built with {} similarity, but the compactor uses {}; the output records {}",
+                        s, recorded, similarityFunction, similarityFunction);
+            }
+        }
     }
 
     /**
      * Sets the on-disk format version of the output; the default is {@link OnDiskGraphIndex#CURRENT_VERSION}.
      * The sources may be of any version the reader supports, and the output is written at this one.
-     * An output that carries fused PQ needs version 6; one with upper layers needs version 4 or above.
+     * An output that carries fused PQ needs version 6 or above; one with upper layers needs version 4 or above.
+     * From version 7 the output records this compactor's similarity function.
      * A compressed sidecar written beside the graph ({@link #compact(Path, Path)}) serializes its merged
      * compressor at the same version; a PQ with an anisotropic threshold needs version 3 or above there.
      *
@@ -468,12 +596,11 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     private void checkBeforeCompact(
             List<OnDiskGraphIndex> sources,
             List<CompressedVectors> sourceCompressed,
-            List<FixedBitSet> liveNodes,
-            VectorSimilarityFunction similarityFunction) {
+            List<FixedBitSet> liveNodes) {
         validateInputSizes(sources, liveNodes);
         validateLiveNodesBounds(sources, liveNodes);
         validateGraphConfiguration(sources);
-        validateFeatures(sources, similarityFunction);
+        validateFeatures(sources);
         validateCompressed(sources, sourceCompressed);
     }
 
@@ -607,7 +734,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
     /**
      * Validates that all sources have compatible features for compaction.
      */
-    private void validateFeatures(List<OnDiskGraphIndex> sources, VectorSimilarityFunction similarityFunction) {
+    private void validateFeatures(List<OnDiskGraphIndex> sources) {
         Set<FeatureId> refKeys = sources.get(0).getFeatures().keySet();
         boolean sameFeatures = sources.stream()
                 .skip(1)
@@ -616,13 +743,6 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
 
         if (!sameFeatures) {
             throw new IllegalArgumentException("Each source must have the same features");
-        }
-        // A source that records its similarity must record the compaction's.
-        for (var source : sources) {
-            if (source.similarityFunction() != null && source.similarityFunction() != similarityFunction) {
-                throw new IllegalArgumentException("A source records similarity " + source.similarityFunction()
-                        + ", not the compaction's " + similarityFunction);
-            }
         }
         if (refKeys.contains(FeatureId.INLINE_BYTE_VECTORS) || refKeys.contains(FeatureId.SEPARATED_BYTE_VECTORS)) {
             // The merge scores and selects neighbors with float similarities; int8 graphs are built with
@@ -784,7 +904,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                     }
                 }
             }
-            OnDiskGraphIndexCompactor shard = new OnDiskGraphIndexCompactor(sources, sourceCompressed, shardLiveNodes, similarityFunction, executor, true);
+            OnDiskGraphIndexCompactor shard = new OnDiskGraphIndexCompactor(sources, sourceCompressed, shardLiveNodes, similarityFunction, executor, strict, true);
             shard.shared = training;
             shard.version = version;
             shard.walkPairBytes = walkPairBytes;
@@ -868,6 +988,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             train(sidecarStrategy, true);
             scratch.retrain(similarityFunction);
             activeSidecarStrategy = sidecarStrategy;
+            sidecarCompression = RecordedCompression.of(RecordedCompression.typeOf(sourceCompressed.get(0)));
             vectorStore = scratch;
             compactGraphImpl(graphPath, inlineStrategy);
             // Record the graph path with the sidecar strategy before writeSidecar: the strategy
@@ -878,6 +999,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
             throw new RuntimeException("Sidecar compaction failed", e);
         } finally {
             activeSidecarStrategy = QuantizationCompactionStrategy.NONE;
+            sidecarCompression = RecordedCompression.UNKNOWN;
             vectorStore = QuantizationCompactionStrategy.NONE;
             inlineStrategy.onAfterClose(graphPath);
             scratch.onAfterClose(graphPath);
@@ -1025,7 +1147,8 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
                 numTotalNodes, maxOrdinal, dimension, maxDegrees.get(0));
         // The output stores the vectors as the sources do; inline when they have both, as the view reads them.
         boolean separatedVectors = !sources.get(0).getFeatures().containsKey(FeatureId.INLINE_VECTORS);
-        try (CompactWriter writer = new CompactWriter(outputPath, version, maxOrdinal, numTotalNodes, 0, layerInfo, entryNode, dimension, maxDegrees, outputFusedFeature, separatedVectors, similarityFunction)) {
+        try (CompactWriter writer = new CompactWriter(outputPath, version, maxOrdinal, numTotalNodes, 0, layerInfo, entryNode, dimension, maxDegrees, outputFusedFeature,
+                separatedVectors, similarityFunction, outputCompression(outputFusedFeature))) {
             // Header has to be written first so the writer's position is past the header
             // before any strategy that mmaps past the projected end of the output runs.
             writer.writeHeader();
@@ -2326,6 +2449,7 @@ public final class OnDiskGraphIndexCompactor implements Accountable {
      * Creates a score provider for searching across different source indexes. Uses approximate
      * PQ-based scoring if compressedPrecision is enabled, otherwise uses exact scoring.
      */
+    @SuppressWarnings("deprecation")
     private SearchScoreProvider buildCrossSourceScoreProvider(boolean compressedPrecision,
                                                               OnDiskGraphIndex searchSource,
                                                               int searchSourceIdx,

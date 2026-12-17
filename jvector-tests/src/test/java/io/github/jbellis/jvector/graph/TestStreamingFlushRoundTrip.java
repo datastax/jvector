@@ -897,7 +897,7 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
     }
 
     /** {@code onDisk} is {@code graph} written through {@code mapper}: the same nodes, edges and entry, renumbered. */
-    private static void assertSameGraph(String what, ImmutableGraphIndex graph, OnDiskGraphIndex onDisk,
+    private static void assertSameGraph(String what, GraphIndex graph, OnDiskGraphIndex onDisk,
                                         OrdinalMapper mapper) throws IOException {
         if (mapper == null) {
             TestUtil.assertGraphEquals(graph, onDisk);
@@ -997,7 +997,7 @@ public class TestStreamingFlushRoundTrip extends RandomizedTest {
     }
 
     /** For each new ordinal the writer gives {@code graph}'s nodes by default, the node's ordinal in {@code graph}. */
-    private static int[] newToOld(ImmutableGraphIndex graph) {
+    private static int[] newToOld(GraphIndex graph) {
         var oldToNew = OnDiskGraphIndexWriter.sequentialRenumbering(graph);
         int[] newToOld = new int[oldToNew.size()];
         oldToNew.forEach((oldOrdinal, newOrdinal) -> newToOld[newOrdinal] = oldOrdinal);

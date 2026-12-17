@@ -86,11 +86,12 @@ final class CompactWriter implements AutoCloseable {
 
     /**
      * @param version the on-disk format version to write, one {@link GraphIndexFormatFactory} knows.
-     *                Fused PQ needs a version that supports it (6), an output with upper layers one
+     *                Fused PQ needs a version that supports it (6 and above), an output with upper layers one
      *                that supports multi-layer graphs (4 and above).
      * @param separatedVectors whether the vectors are written in one block after the graph
      *                ({@link FeatureId#SEPARATED_VECTORS}) instead of in each node record.
      * @param similarity the similarity the output records, at versions that record one.
+     * @param compression the compression type to record in the header; only version 8 and above write it
      */
     CompactWriter(Path outputPath,
                   int version,
@@ -103,7 +104,8 @@ final class CompactWriter implements AutoCloseable {
                   List<Integer> layerDegrees,
                   FusedFeature fusedFeature,
                   boolean separatedVectors,
-                  VectorSimilarityFunction similarity)
+                  VectorSimilarityFunction similarity,
+                  RecordedCompression compression)
             throws IOException {
         this.fusedFeature = fusedFeature;
         this.fusedPQEnabled = fusedFeature != null;
@@ -161,7 +163,8 @@ final class CompactWriter implements AutoCloseable {
         this.recordSize = rsize;
 
         this.configuredLayerInfo.set(0, new CommonHeader.LayerInfo(numBaseLayerNodes, baseDegree));
-        var commonHeader = new CommonHeader(version, dimension, entryNode, this.configuredLayerInfo, this.maxOrdinal + 1);
+        var commonHeader = new CommonHeader(version, dimension, entryNode, this.configuredLayerInfo, this.maxOrdinal + 1,
+                compression);
         this.header = new Header(commonHeader, featureMap);
         this.headerSize = header.size();
         if (separatedVectors) {

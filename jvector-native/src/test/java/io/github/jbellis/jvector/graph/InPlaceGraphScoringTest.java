@@ -254,7 +254,7 @@ class InPlaceGraphScoringTest {
     private static final int NEAR_TIE_HITS = 4;
 
     /** A graph built on one thread, so insertion order and every comparison are the same in every run. */
-    private static ImmutableGraphIndex build(BuildScoreProvider bsp, RandomAccessVectorValues ravv, ForkJoinPool pool)
+    private static GraphIndex build(BuildScoreProvider bsp, RandomAccessVectorValues ravv, ForkJoinPool pool)
             throws Exception {
         try (var builder = GraphIndexBuilder.builder(bsp, DIM, 16).withBeamWidth(64).withNeighborOverflow(1.2f)
                 .withAlpha(1.2f).withSimdExecutor(pool).withParallelExecutor(pool).build()) {
@@ -262,7 +262,7 @@ class InPlaceGraphScoringTest {
         }
     }
 
-    private static void assertSameEdges(ImmutableGraphIndex expected, ImmutableGraphIndex actual, String where)
+    private static void assertSameEdges(GraphIndex expected, GraphIndex actual, String where)
             throws Exception {
         assertEquals(expected.getMaxLevel(), actual.getMaxLevel(), where + " levels");
         try (var e = expected.getView(); var a = actual.getView()) {
@@ -277,7 +277,7 @@ class InPlaceGraphScoringTest {
         }
     }
 
-    private static int[] neighbors(ImmutableGraphIndex.View view, int level, int node) {
+    private static int[] neighbors(GraphIndex.View view, int level, int node) {
         var it = view.getNeighborsIterator(level, node);
         int[] out = new int[it.size()];
         for (int i = 0; i < out.length; i++) out[i] = it.nextInt();

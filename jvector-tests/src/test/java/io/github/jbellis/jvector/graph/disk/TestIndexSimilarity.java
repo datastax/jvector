@@ -22,7 +22,7 @@ import io.github.jbellis.jvector.TestUtil;
 import io.github.jbellis.jvector.disk.SimpleMappedReader;
 import io.github.jbellis.jvector.graph.GraphIndexBuilder;
 import io.github.jbellis.jvector.graph.GraphSearcher;
-import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
+import io.github.jbellis.jvector.graph.GraphIndex;
 import io.github.jbellis.jvector.graph.ListRandomAccessByteVectorValues;
 import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
@@ -108,10 +108,12 @@ public class TestIndexSimilarity extends RandomizedTest {
                 assertFalse(index.getFeatureSet().contains(FeatureId.SIMILARITY));
                 var query = vectors.getVector(0);
                 assertEquals(vsf.compare(query, vectors.getVector(1)), view.rerankerFor(query).similarityTo(1), 1e-6f);
+                // Another similarity is scored by, with a warning, not refused (#770): some mismatches are deliberate.
                 var other = other(vsf);
-                assertThrows(IllegalArgumentException.class, () -> view.rerankerFor(query, other));
-                assertThrows(IllegalArgumentException.class,
-                        () -> GraphSearcher.search(query, 5, vectors, other, index, Bits.ALL));
+                assertEquals(other.compare(query, vectors.getVector(1)), view.rerankerFor(query, other).similarityTo(1), 1e-6f);
+                for (var ns : GraphSearcher.search(query, 5, vectors, other, index, Bits.ALL).getNodes()) {
+                    assertEquals(other.compare(query, vectors.getVector(ns.node)), ns.score, 1e-6f);
+                }
                 assertEquals(5, GraphSearcher.search(query, 5, vectors, index, Bits.ALL).getNodes().length);
             }
             // The one given at open must be the one the index records.
@@ -139,8 +141,10 @@ public class TestIndexSimilarity extends RandomizedTest {
                 try (var index = OnDiskGraphIndex.load(readers, VectorSimilarityFunction.COSINE);
                      var view = index.getView()) {
                     assertEquals(VectorSimilarityFunction.COSINE, index.similarityFunction());
-                    assertThrows(IllegalArgumentException.class,
-                            () -> view.rerankerFor(vectors.getVector(0), VectorSimilarityFunction.EUCLIDEAN));
+                    // Another similarity is scored by, with a warning (#770).
+                    var query = vectors.getVector(0);
+                    assertEquals(VectorSimilarityFunction.EUCLIDEAN.compare(query, vectors.getVector(1)),
+                            view.rerankerFor(query, VectorSimilarityFunction.EUCLIDEAN).similarityTo(1), 1e-6f);
                 }
             }
         }
@@ -180,8 +184,10 @@ public class TestIndexSimilarity extends RandomizedTest {
                 var query = bytes.getVector(0);
                 assertEquals(ByteVectorSimilarityFunction.COSINE.compare(query, bytes.getVector(1)),
                         view.byteVectorRerankerFor(query).similarityTo(1), 1e-6f);
-                assertThrows(IllegalArgumentException.class,
-                        () -> view.byteVectorRerankerFor(query, ByteVectorSimilarityFunction.EUCLIDEAN));
+                // Another similarity is scored by, with a warning (#770).
+                assertEquals(ByteVectorSimilarityFunction.EUCLIDEAN.compare(
+                                ByteVectorSimilarityFunction.EUCLIDEAN.similarityInput(query), bytes.getVector(1)),
+                        view.byteVectorRerankerFor(query, ByteVectorSimilarityFunction.EUCLIDEAN).similarityTo(1), 1e-6f);
             }
             // A float similarity cannot be recorded for int8 vectors.
             var fixture = new TestUtil.RandomlyConnectedGraphIndex(SIZE, 8, new Random(5));
@@ -203,7 +209,7 @@ public class TestIndexSimilarity extends RandomizedTest {
     }
 
     @Test
-    public void compactionRecordsItsSimilarityAndRejectsSourcesThatDiffer() throws Exception {
+    public void compactionRecordsItsSimilarityAndWarnsAboutSourcesThatDiffer() throws Exception {
         var vectors = vectors(7);
         var graph = build(vectors, VectorSimilarityFunction.COSINE);
         var older = write(graph, vectors, 6, null);
@@ -222,8 +228,16 @@ public class TestIndexSimilarity extends RandomizedTest {
                 assertEquals(VectorSimilarityFunction.COSINE, merged.similarityFunction());
                 assertEquals(2 * SIZE, merged.size(0));
             }
+            // A source that records another similarity is compacted by the compactor's, with a warning (#770).
+            var euclidean = directory.resolve("compacted-euclidean");
+            new OnDiskGraphIndexCompactor(sources, List.of(live, live), VectorSimilarityFunction.EUCLIDEAN,
+                    ForkJoinPool.commonPool()).compact(euclidean);
+            try (var readers = new SimpleMappedReader.Supplier(euclidean); var merged = OnDiskGraphIndex.load(readers)) {
+                assertEquals(VectorSimilarityFunction.EUCLIDEAN, merged.similarityFunction());
+            }
+            // Without a function, sources must agree on the one they record; the older one records none.
             assertThrows(IllegalArgumentException.class, () -> new OnDiskGraphIndexCompactor(sources,
-                    List.of(live, live), VectorSimilarityFunction.EUCLIDEAN, ForkJoinPool.commonPool()));
+                    List.of(live, live), ForkJoinPool.commonPool()));
         }
     }
 
@@ -246,12 +260,12 @@ public class TestIndexSimilarity extends RandomizedTest {
         }
     }
 
-    private static ImmutableGraphIndex build(RandomAccessVectorValues vectors, VectorSimilarityFunction vsf) {
+    private static GraphIndex build(RandomAccessVectorValues vectors, VectorSimilarityFunction vsf) {
         var builder = new GraphIndexBuilder(vectors, vsf, 8, 30, 1.2f, 1.2f, false);
         return TestUtil.buildSequentially(builder, vectors);
     }
 
-    private Path write(ImmutableGraphIndex graph, RandomAccessVectorValues vectors, int version,
+    private Path write(GraphIndex graph, RandomAccessVectorValues vectors, int version,
                        VectorSimilarityFunction given) throws IOException {
         Path path = Files.createTempFile(directory, "index-v" + version, ".graph");
         var builder = new OnDiskGraphIndexWriter.Builder(graph, path).withVersion(version).with(new InlineVectors(DIM));

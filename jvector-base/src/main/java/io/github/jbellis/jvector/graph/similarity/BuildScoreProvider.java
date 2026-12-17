@@ -39,6 +39,7 @@ import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import java.nio.ByteOrder;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 /**
@@ -404,6 +405,10 @@ public interface BuildScoreProvider {
         };
     }
 
+    /**
+     * Returns a BSP that compares {@code bqv}'s binary codes. It names no similarity function; see
+     * {@link #bqBuildScoreProvider(BQVectors, VectorSimilarityFunction)}.
+     */
     static BuildScoreProvider bqBuildScoreProvider(BQVectors bqv) {
         return bqBuildScoreProvider(bqv, null);
     }
