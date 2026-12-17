@@ -24,11 +24,15 @@ import org.junit.jupiter.api.Test;
 import org.netlib.util.intW;
 
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -296,6 +300,54 @@ class NativeLinearAlgebraTest {
                 }
             }
         }
+    }
+
+    /**
+     * The routines are ordinary downcalls, not critical ones: a thread in a long decomposition is in native code, so a
+     * garbage collection requested meanwhile runs at once, as with netlib's JNI connector. A critical downcall would
+     * hold that safepoint, and every thread stopped for it, until the decomposition returned.
+     */
+    @Test
+    void longCallsDoNotHoldUpSafepoints() throws Exception {
+        var linearAlgebra = nativeOrSkip();
+        var random = new Random(8);
+        // Grow the decomposition until one takes long enough to request a collection well inside it.
+        int n = 256;
+        long callNanos;
+        do {
+            n *= 2;
+            long start = System.nanoTime();
+            eigen(linearAlgebra, "U", n, doubles(random, n * n));
+            callNanos = System.nanoTime() - start;
+        } while (callNanos < 500_000_000L && n < 4096);
+        assumeTrue(callNanos >= 200_000_000L, "a " + n + "x" + n + " decomposition takes only "
+                + callNanos / 1_000_000 + " ms here, too short to request a collection inside it");
+
+        int size = n;
+        double[] matrix = doubles(random, size * size);
+        var started = new CountDownLatch(1);
+        var returned = new AtomicLong();
+        var failure = new AtomicReference<Throwable>();
+        var thread = new Thread(() -> {
+            try {
+                started.countDown();
+                eigen(linearAlgebra, "U", size, matrix);
+                returned.set(System.nanoTime());
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        });
+        thread.start();
+        started.await();
+        Thread.sleep(callNanos / 4_000_000);
+        System.gc(); // a stop-the-world collection: a safepoint every Java thread must reach
+        long collected = System.nanoTime();
+        thread.join();
+        if (failure.get() != null) throw new AssertionError(failure.get());
+        // Held up by the call, the collection would end as the call returned; it must end well before.
+        assertTrue(returned.get() - collected > callNanos / 4,
+                "a collection requested during a " + callNanos / 1_000_000 + " ms decomposition ended "
+                        + (returned.get() - collected) / 1_000_000 + " ms before the decomposition returned");
     }
 
     private static double[] eigen(LinearAlgebra linearAlgebra, String uplo, int n, double[] a) {

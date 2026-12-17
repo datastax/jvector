@@ -31,6 +31,10 @@ import java.util.Arrays;
 import java.util.logging.Logger;
 
 import static java.lang.foreign.ValueLayout.ADDRESS;
+import static java.lang.foreign.ValueLayout.JAVA_BYTE;
+import static java.lang.foreign.ValueLayout.JAVA_DOUBLE;
+import static java.lang.foreign.ValueLayout.JAVA_FLOAT;
+import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
 /**
@@ -38,11 +42,14 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  * that netlib's JNI connector calls, without the connector, whose prebuilt binary needs a newer glibc
  * than some supported distributions provide.
  *
- * <p>Like the connector, every argument is passed by reference and Java arrays are passed in place:
- * a critical downcall with heap access pins them for the call, as JNI's
- * {@code GetPrimitiveArrayCritical} does. Unlike the connector, each option letter is followed by
- * its hidden length, which gfortran's calling convention requires. Scalars travel in one-element
- * arrays, so no call allocates native memory.</p>
+ * <p>Every argument is passed by reference, as Fortran expects, in native memory: each call copies
+ * the arrays the routine reads into a confined arena and copies back the ones it writes. The downcalls
+ * are therefore ordinary ones, during which the thread is in native code and safepoints, garbage
+ * collection among them, do not wait for it. A critical downcall could pass the Java arrays in place,
+ * but would hold up every safepoint, and every thread stopped for one, until the routine returned,
+ * which for a large decomposition takes seconds. The copies are O(n²) against the routines' O(n³)
+ * work; workspaces are allocated, not copied. Unlike the connector, each option letter is followed by
+ * its hidden length, which gfortran's calling convention requires.</p>
  */
 public final class NativeLinearAlgebra implements LinearAlgebra {
     private static final Logger LOG = Logger.getLogger(LinearAlgebra.class.getName());
@@ -116,14 +123,16 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
         return path != null ? path : System.getProperty("dev.ludovic.netlib." + name + ".nativeLib", "lib" + name + ".so.3");
     }
 
-    /** A void Fortran routine taking {@code references} pointers followed by {@code letters} hidden lengths. */
+    /**
+     * A void Fortran routine taking {@code references} pointers followed by {@code letters} hidden lengths. Not
+     * {@link Linker.Option#critical critical}: these routines are long, and a critical call holds up safepoints.
+     */
     private static MethodHandle downcall(SymbolLookup library, String routine, int references, int letters) {
         var symbol = library.find(routine).orElseThrow(() -> new IllegalArgumentException("no " + routine));
         var arguments = new MemoryLayout[references + letters];
         Arrays.fill(arguments, 0, references, ADDRESS);
         Arrays.fill(arguments, references, arguments.length, JAVA_LONG);
-        return Linker.nativeLinker().downcallHandle(symbol, FunctionDescriptor.ofVoid(arguments),
-                Linker.Option.critical(true));
+        return Linker.nativeLinker().downcallHandle(symbol, FunctionDescriptor.ofVoid(arguments));
     }
 
     @Override
@@ -134,10 +143,12 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     @Override
     public void dgemm(String transa, String transb, int m, int n, int k, double alpha, double[] a, int lda,
                       double[] b, int ldb, double beta, double[] c, int ldc) {
-        try {
-            dgemm.invokeExact(letter(transa), letter(transb), of(m), of(n), of(k), of(alpha), MemorySegment.ofArray(a),
-                    of(lda), MemorySegment.ofArray(b), of(ldb), of(beta), MemorySegment.ofArray(c), of(ldc),
-                    LETTER, LETTER);
+        try (var arena = Arena.ofConfined()) {
+            var cs = in(arena, c);
+            dgemm.invokeExact(letter(arena, transa), letter(arena, transb), of(arena, m), of(arena, n), of(arena, k),
+                    of(arena, alpha), in(arena, a), of(arena, lda), in(arena, b), of(arena, ldb), of(arena, beta), cs,
+                    of(arena, ldc), LETTER, LETTER);
+            out(cs, c);
         } catch (Throwable t) {
             throw failed("dgemm", t);
         }
@@ -146,10 +157,12 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     @Override
     public void sgemm(String transa, String transb, int m, int n, int k, float alpha, float[] a, int lda,
                       float[] b, int ldb, float beta, float[] c, int ldc) {
-        try {
-            sgemm.invokeExact(letter(transa), letter(transb), of(m), of(n), of(k), of(alpha), MemorySegment.ofArray(a),
-                    of(lda), MemorySegment.ofArray(b), of(ldb), of(beta), MemorySegment.ofArray(c), of(ldc),
-                    LETTER, LETTER);
+        try (var arena = Arena.ofConfined()) {
+            var cs = in(arena, c);
+            sgemm.invokeExact(letter(arena, transa), letter(arena, transb), of(arena, m), of(arena, n), of(arena, k),
+                    of(arena, alpha), in(arena, a), of(arena, lda), in(arena, b), of(arena, ldb), of(arena, beta), cs,
+                    of(arena, ldc), LETTER, LETTER);
+            out(cs, c);
         } catch (Throwable t) {
             throw failed("sgemm", t);
         }
@@ -158,9 +171,12 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     @Override
     public void dsyrk(String uplo, String trans, int n, int k, double alpha, double[] a, int lda,
                       double beta, double[] c, int ldc) {
-        try {
-            dsyrk.invokeExact(letter(uplo), letter(trans), of(n), of(k), of(alpha), MemorySegment.ofArray(a), of(lda),
-                    of(beta), MemorySegment.ofArray(c), of(ldc), LETTER, LETTER);
+        try (var arena = Arena.ofConfined()) {
+            // C is copied in whatever beta is: the triangle the routine does not reference must come back unchanged.
+            var cs = in(arena, c);
+            dsyrk.invokeExact(letter(arena, uplo), letter(arena, trans), of(arena, n), of(arena, k), of(arena, alpha),
+                    in(arena, a), of(arena, lda), of(arena, beta), cs, of(arena, ldc), LETTER, LETTER);
+            out(cs, c);
         } catch (Throwable t) {
             throw failed("dsyrk", t);
         }
@@ -169,9 +185,11 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     @Override
     public void dsymv(String uplo, int n, double alpha, double[] a, int lda, double[] x, int incx,
                       double beta, double[] y, int incy) {
-        try {
-            dsymv.invokeExact(letter(uplo), of(n), of(alpha), MemorySegment.ofArray(a), of(lda),
-                    MemorySegment.ofArray(x), of(incx), of(beta), MemorySegment.ofArray(y), of(incy), LETTER);
+        try (var arena = Arena.ofConfined()) {
+            var ys = in(arena, y);
+            dsymv.invokeExact(letter(arena, uplo), of(arena, n), of(arena, alpha), in(arena, a), of(arena, lda),
+                    in(arena, x), of(arena, incx), of(arena, beta), ys, of(arena, incy), LETTER);
+            out(ys, y);
         } catch (Throwable t) {
             throw failed("dsymv", t);
         }
@@ -180,61 +198,125 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     @Override
     public void dgesdd(String jobz, int m, int n, double[] a, int lda, double[] s, double[] u, int ldu,
                        double[] vt, int ldvt, double[] work, int lwork, int[] iwork, intW info) {
-        int[] status = {info.val};
-        try {
-            dgesdd.invokeExact(letter(jobz), of(m), of(n), MemorySegment.ofArray(a), of(lda), MemorySegment.ofArray(s),
-                    MemorySegment.ofArray(u), of(ldu), MemorySegment.ofArray(vt), of(ldvt), MemorySegment.ofArray(work),
-                    of(lwork), MemorySegment.ofArray(iwork), MemorySegment.ofArray(status), LETTER);
+        try (var arena = Arena.ofConfined()) {
+            // Every matrix is copied both ways: the job decides which ones the routine writes, and A among them.
+            MemorySegment as = in(arena, a), ss = in(arena, s), us = in(arena, u), vts = in(arena, vt);
+            MemorySegment works = workspace(arena, work), status = of(arena, info.val);
+            dgesdd.invokeExact(letter(arena, jobz), of(arena, m), of(arena, n), as, of(arena, lda), ss, us,
+                    of(arena, ldu), vts, of(arena, ldvt), works, of(arena, lwork), workspace(arena, iwork), status,
+                    LETTER);
+            out(as, a);
+            out(ss, s);
+            out(us, u);
+            out(vts, vt);
+            first(works, work);
+            info.val = status.get(JAVA_INT, 0);
         } catch (Throwable t) {
             throw failed("dgesdd", t);
         }
-        info.val = status[0];
     }
 
     @Override
     public void sgesdd(String jobz, int m, int n, float[] a, int lda, float[] s, float[] u, int ldu,
                        float[] vt, int ldvt, float[] work, int lwork, int[] iwork, intW info) {
-        int[] status = {info.val};
-        try {
-            sgesdd.invokeExact(letter(jobz), of(m), of(n), MemorySegment.ofArray(a), of(lda), MemorySegment.ofArray(s),
-                    MemorySegment.ofArray(u), of(ldu), MemorySegment.ofArray(vt), of(ldvt), MemorySegment.ofArray(work),
-                    of(lwork), MemorySegment.ofArray(iwork), MemorySegment.ofArray(status), LETTER);
+        try (var arena = Arena.ofConfined()) {
+            MemorySegment as = in(arena, a), ss = in(arena, s), us = in(arena, u), vts = in(arena, vt);
+            MemorySegment works = workspace(arena, work), status = of(arena, info.val);
+            sgesdd.invokeExact(letter(arena, jobz), of(arena, m), of(arena, n), as, of(arena, lda), ss, us,
+                    of(arena, ldu), vts, of(arena, ldvt), works, of(arena, lwork), workspace(arena, iwork), status,
+                    LETTER);
+            out(as, a);
+            out(ss, s);
+            out(us, u);
+            out(vts, vt);
+            first(works, work);
+            info.val = status.get(JAVA_INT, 0);
         } catch (Throwable t) {
             throw failed("sgesdd", t);
         }
-        info.val = status[0];
     }
 
     @Override
     public void dsyevd(String jobz, String uplo, int n, double[] a, int lda, double[] w, double[] work,
                        int lwork, int[] iwork, int liwork, intW info) {
-        int[] status = {info.val};
-        try {
-            dsyevd.invokeExact(letter(jobz), letter(uplo), of(n), MemorySegment.ofArray(a), of(lda),
-                    MemorySegment.ofArray(w), MemorySegment.ofArray(work), of(lwork), MemorySegment.ofArray(iwork),
-                    of(liwork), MemorySegment.ofArray(status), LETTER, LETTER);
+        try (var arena = Arena.ofConfined()) {
+            MemorySegment as = in(arena, a), ws = in(arena, w), works = workspace(arena, work);
+            MemorySegment iworks = workspace(arena, iwork), status = of(arena, info.val);
+            dsyevd.invokeExact(letter(arena, jobz), letter(arena, uplo), of(arena, n), as, of(arena, lda), ws, works,
+                    of(arena, lwork), iworks, of(arena, liwork), status, LETTER, LETTER);
+            out(as, a);
+            out(ws, w);
+            first(works, work);
+            first(iworks, iwork);
+            info.val = status.get(JAVA_INT, 0);
         } catch (Throwable t) {
             throw failed("dsyevd", t);
         }
-        info.val = status[0];
     }
 
     /** A Fortran option letter: one character, no terminator; its length is passed separately. */
-    private static MemorySegment letter(String option) {
+    private static MemorySegment letter(Arena arena, String option) {
         if (option.length() != 1) throw new IllegalArgumentException("Expected one option letter, got \"" + option + "\"");
-        return MemorySegment.ofArray(new byte[] {(byte) option.charAt(0)});
+        return arena.allocateFrom(JAVA_BYTE, (byte) option.charAt(0));
     }
 
-    private static MemorySegment of(int value) {
-        return MemorySegment.ofArray(new int[] {value});
+    private static MemorySegment of(Arena arena, int value) {
+        return arena.allocateFrom(JAVA_INT, value);
     }
 
-    private static MemorySegment of(double value) {
-        return MemorySegment.ofArray(new double[] {value});
+    private static MemorySegment of(Arena arena, double value) {
+        return arena.allocateFrom(JAVA_DOUBLE, value);
     }
 
-    private static MemorySegment of(float value) {
-        return MemorySegment.ofArray(new float[] {value});
+    private static MemorySegment of(Arena arena, float value) {
+        return arena.allocateFrom(JAVA_FLOAT, value);
+    }
+
+    /** A native copy of an array the routine reads. */
+    private static MemorySegment in(Arena arena, double[] array) {
+        return arena.allocateFrom(JAVA_DOUBLE, array);
+    }
+
+    private static MemorySegment in(Arena arena, float[] array) {
+        return arena.allocateFrom(JAVA_FLOAT, array);
+    }
+
+    /** Copies what the routine wrote back into the array its copy was made from. */
+    private static void out(MemorySegment segment, double[] array) {
+        MemorySegment.copy(segment, JAVA_DOUBLE, 0, array, 0, array.length);
+    }
+
+    private static void out(MemorySegment segment, float[] array) {
+        MemorySegment.copy(segment, JAVA_FLOAT, 0, array, 0, array.length);
+    }
+
+    /**
+     * Native room for a workspace, as large as the caller's array and not copied: LAPACK does not read a
+     * workspace, and returns in its first element only the optimal size, from a workspace query.
+     */
+    private static MemorySegment workspace(Arena arena, double[] array) {
+        return arena.allocate(JAVA_DOUBLE, array.length);
+    }
+
+    private static MemorySegment workspace(Arena arena, float[] array) {
+        return arena.allocate(JAVA_FLOAT, array.length);
+    }
+
+    private static MemorySegment workspace(Arena arena, int[] array) {
+        return arena.allocate(JAVA_INT, array.length);
+    }
+
+    /** Copies a workspace's first element, the optimal size a workspace query returns. */
+    private static void first(MemorySegment segment, double[] array) {
+        if (array.length > 0) array[0] = segment.get(JAVA_DOUBLE, 0);
+    }
+
+    private static void first(MemorySegment segment, float[] array) {
+        if (array.length > 0) array[0] = segment.get(JAVA_FLOAT, 0);
+    }
+
+    private static void first(MemorySegment segment, int[] array) {
+        if (array.length > 0) array[0] = segment.get(JAVA_INT, 0);
     }
 
     private static RuntimeException failed(String routine, Throwable t) {
