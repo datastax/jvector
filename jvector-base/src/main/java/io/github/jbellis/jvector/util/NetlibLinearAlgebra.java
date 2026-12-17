@@ -41,7 +41,7 @@ final class NetlibLinearAlgebra implements LinearAlgebra {
 
     /**
      * The FFM implementation when jvector-native provides one; it returns null when native access
-     * is disabled, and netlib's pure-Java implementation when the system libraries are missing.
+     * is denied, and netlib's pure-Java implementation when the system libraries are missing.
      * Otherwise netlib chooses, as before: its JNI connector when it loads, else pure Java.
      */
     private static LinearAlgebra choose() {

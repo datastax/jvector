@@ -24,14 +24,16 @@ import org.netlib.util.intW;
  * The BLAS and LAPACK routines that ASH training uses, with netlib's argument conventions:
  * column-major arrays, Fortran option letters as strings, and LAPACK status in {@code info}.
  *
- * <p>On Java 22 and later, with native access enabled, JVector calls the system BLAS and LAPACK
- * ({@code libblas.so.3} and {@code liblapack.so.3}, or the libraries named by netlib's
+ * <p>On Java 22 and later, with jvector-native on the class path, JVector calls the system BLAS and
+ * LAPACK ({@code libblas.so.3} and {@code liblapack.so.3}, or the libraries named by netlib's
  * {@code dev.ludovic.netlib.blas.nativeLib}/{@code nativeLibPath} and
  * {@code dev.ludovic.netlib.lapack.nativeLib}/{@code nativeLibPath} properties) directly through
  * the Foreign Function and Memory API, and uses netlib's pure-Java implementation when they cannot
  * be loaded. netlib's JNI connector is not used there: it is built against a newer glibc than some
- * supported distributions provide, such as Ubuntu 20.04. Older Java versions, and Java 22 and
- * later without native access, use {@link BLAS#getInstance()} and {@link LAPACK#getInstance()}.</p>
+ * supported distributions provide, such as Ubuntu 20.04. As with the native vectorization provider,
+ * {@code --enable-native-access} only silences the JVM's warning. Older Java versions, and Java 22
+ * and later without jvector-native or with native access denied, use {@link BLAS#getInstance()} and
+ * {@link LAPACK#getInstance()}.</p>
  *
  * <p>This interface exists for JVector's own use; it is not a general linear-algebra API.</p>
  */

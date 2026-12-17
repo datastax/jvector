@@ -65,10 +65,11 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     /**
      * The implementation for {@link LinearAlgebra#getInstance()}: this class when the libraries and all
      * seven routines are found, netlib's pure-Java implementation when they are not, and null when
-     * native access is disabled, which leaves the choice to netlib.
+     * native access is denied, which leaves the choice to netlib. Like the native vectorization
+     * provider, it does not need {@code --enable-native-access}: without it the JVM allows the calls
+     * and prints its native-access warning.
      */
     public static LinearAlgebra create() {
-        if (!NativeLinearAlgebra.class.getModule().isNativeAccessEnabled()) return null;
         return create(blasLibrary(), lapackLibrary());
     }
 
@@ -87,6 +88,10 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
             };
             String name = blasLibrary.equals(lapackLibrary) ? blasLibrary : blasLibrary + " and " + lapackLibrary;
             return new NativeLinearAlgebra("FFM (" + name + ")", handles);
+        } catch (IllegalCallerException e) {
+            // Native access is denied (--illegal-native-access=deny, or a named module not granted it).
+            LOG.fine("Native access is denied (" + e.getMessage() + "); BLAS and LAPACK go through netlib.");
+            return null;
         } catch (IllegalArgumentException | UnsupportedOperationException e) {
             // libraryLookup throws IllegalArgumentException for a library it cannot load,
             // downcall for a missing routine. Either one sends all seven routines to Java: a model is

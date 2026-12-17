@@ -298,15 +298,20 @@ it uses depends on the Java version, not the operating system:
 
 | Runtime | System BLAS and LAPACK found | Not found |
 | --- | --- | --- |
-| Java 22+, native access enabled | Called directly through FFM | netlib's pure-Java implementation |
-| Java 11-21, or Java 22+ without native access | netlib's JNI connector, where it loads | netlib's pure-Java implementation |
+| Java 22+ with `jvector-native` | Called directly through FFM | netlib's pure-Java implementation |
+| Java 11-21, or Java 22+ without `jvector-native` or with native access denied | netlib's JNI connector, where it loads | netlib's pure-Java implementation |
+
+As with the native vectorization provider, `--enable-native-access` is not
+required: without it the JVM allows the calls and prints its native-access
+warning. Only when native access is denied (`--illegal-native-access=deny`, or
+a named module not granted it) does netlib choose, as on older Java versions.
 
 The libraries are `libblas.so.3` and `liblapack.so.3`, or the files named by
 netlib's `dev.ludovic.netlib.blas.nativeLibPath` / `nativeLib` and
 `dev.ludovic.netlib.lapack.nativeLibPath` / `nativeLib` properties. The FFM
 path needs both libraries and all seven routines; if either library is missing,
-all seven use pure Java, so install the LAPACK package alongside BLAS. On Java 22
-and later, netlib's JNI connector is never used: its prebuilt binaries need
+all seven use pure Java, so install the LAPACK package alongside BLAS. On the
+FFM path, netlib's JNI connector is never used: its prebuilt binaries need
 glibc 2.34, so on older distributions such as Ubuntu 20.04 it cannot load and
 training would fall back to pure Java even with OpenBLAS installed. The FFM path
 calls the same Fortran routines in the same libraries as the connector, and
