@@ -25,9 +25,10 @@ import java.util.Optional;
 import java.util.logging.Logger;
 
 /**
- * Sets the BLAS thread count in the native library that netlib loads for JVector's BLAS and LAPACK
- * calls: {@code dev.ludovic.netlib.blas.nativeLibPath}, else {@code dev.ludovic.netlib.blas.nativeLib},
- * else {@code libblas.so.3}. Opening it again returns the handle netlib uses.
+ * Sets the BLAS thread count in the native library that JVector's BLAS and LAPACK calls use
+ * ({@link NativeLinearAlgebra#blasLibrary()}): {@code dev.ludovic.netlib.blas.nativeLibPath}, else
+ * {@code dev.ludovic.netlib.blas.nativeLib}, else {@code libblas.so.3}. Opening it again returns the
+ * handle those calls use.
  */
 final class NativeBlasThreads {
     private static final Logger LOG = Logger.getLogger(NativeBlasThreads.class.getName());
@@ -99,8 +100,7 @@ final class NativeBlasThreads {
     }
 
     private static Control find() {
-        String path = System.getProperty("dev.ludovic.netlib.blas.nativeLibPath");
-        String library = path != null ? path : System.getProperty("dev.ludovic.netlib.blas.nativeLib", "libblas.so.3");
+        String library = NativeLinearAlgebra.blasLibrary();
         SymbolLookup lookup;
         try {
             lookup = SymbolLookup.libraryLookup(library, Arena.global());

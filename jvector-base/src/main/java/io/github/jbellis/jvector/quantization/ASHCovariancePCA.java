@@ -16,11 +16,10 @@
 
 package io.github.jbellis.jvector.quantization;
 
-import dev.ludovic.netlib.blas.BLAS;
-import dev.ludovic.netlib.lapack.LAPACK;
 import org.netlib.util.intW;
 
 import io.github.jbellis.jvector.util.BlasThreads;
+import io.github.jbellis.jvector.util.LinearAlgebra;
 
 import java.util.Objects;
 
@@ -63,9 +62,9 @@ final class ASHCovariancePCA {
         if (!Double.isFinite(energy)) throw new IllegalArgumentException("PCA input energy overflows FP64");
         // Preserve direct SVD's full null-space basis for underdetermined inputs.
         if (rows < dims || energy == 0) return null;
-        BLAS blas = BLAS.getInstance();
+        LinearAlgebra linearAlgebra = LinearAlgebra.getInstance();
         double[] covariance = new double[dims * dims];
-        blas.dsyrk("U", "T", dims, rows, 1.0, x, rows, 0.0, covariance, dims);
+        linearAlgebra.dsyrk("U", "T", dims, rows, 1.0, x, rows, 0.0, covariance, dims);
         double trace = 0;
         for (int col = 0; col < dims; col++) {
             for (int row = 0; row <= col; row++) {
@@ -82,8 +81,7 @@ final class ASHCovariancePCA {
         double[] values = new double[dims], query = new double[1];
         int[] integerQuery = new int[1];
         intW info = new intW(0);
-        LAPACK lapack = LAPACK.getInstance();
-        lapack.dsyevd("V", "U", dims, eigenvectors, dims, values, query, -1, integerQuery, -1, info);
+        linearAlgebra.dsyevd("V", "U", dims, eigenvectors, dims, values, query, -1, integerQuery, -1, info);
         if (info.val != 0) throw new IllegalStateException("PCA eigen workspace query failed: " + info.val);
         if (!Double.isFinite(query[0]) || query[0] < 1 || query[0] > Integer.MAX_VALUE || integerQuery[0] < 1) {
             throw new IllegalStateException("Invalid PCA eigen workspace size");
@@ -91,7 +89,7 @@ final class ASHCovariancePCA {
         double[] work = new double[(int) Math.ceil(query[0])];
         int[] integerWork = new int[integerQuery[0]];
         info.val = 0;
-        lapack.dsyevd("V", "U", dims, eigenvectors, dims, values, work, work.length,
+        linearAlgebra.dsyevd("V", "U", dims, eigenvectors, dims, values, work, work.length,
                 integerWork, integerWork.length, info);
         if (info.val < 0) throw new IllegalStateException("Invalid native PCA eigen argument: " + info.val);
         if (info.val > 0) return null;
@@ -120,7 +118,7 @@ final class ASHCovariancePCA {
             int column = probes[p];
             if ((p > 0 && column == probes[0]) || (p > 1 && column == probes[1])) continue;
             System.arraycopy(eigenvectors, column * dims, vector, 0, dims);
-            blas.dsymv("U", dims, 1.0, covariance, dims, vector, 1, 0.0, product, 1);
+            linearAlgebra.dsymv("U", dims, 1.0, covariance, dims, vector, 1, 0.0, product, 1);
             double residual = 0;
             for (int i = 0; i < dims; i++) {
                 double difference = product[i] - values[column] * vector[i];

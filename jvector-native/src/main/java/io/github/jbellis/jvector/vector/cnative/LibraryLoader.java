@@ -18,6 +18,8 @@ package io.github.jbellis.jvector.vector.cnative;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * This class is used to load supporting native libraries. First, it tries to load the library from the system path.
@@ -58,12 +60,21 @@ public class LibraryLoader {
     /// Returns `false` when the library is unavailable, native access is denied to this module
     /// (`IllegalCallerException`, e.g. with `--illegal-native-access=deny`), or a security policy
     /// blocks loading (`SecurityException`). The bundled copy isn't retried after access denial.
+    /// The library is loaded once; later calls return the first call's result.
     public static boolean loadJvector() { return loadLibrary("jvector"); }
 
     /** Loads the optional oneDNN add-on for FP32 base batches and FP16/INT8 queries; Highway stays independent. */
     public static boolean loadAshFp16() { return loadLibrary("jvector_ash_fp16"); }
 
+    // Each library is loaded once per class loader: the vectorization provider and ASH training's BLAS calls both
+    // load libjvector, and a second extraction would load a second copy of it.
+    private static final Map<String, Boolean> LOADED = new ConcurrentHashMap<>();
+
     private static boolean loadLibrary(String library) {
+        return LOADED.computeIfAbsent(library, LibraryLoader::load);
+    }
+
+    private static boolean load(String library) {
         try {
             System.loadLibrary(library);
             return true;

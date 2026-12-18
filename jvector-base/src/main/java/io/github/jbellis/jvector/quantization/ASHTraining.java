@@ -18,6 +18,7 @@ package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.util.BlasThreads;
+import io.github.jbellis.jvector.util.LinearAlgebra;
 import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorUtilSupport;
@@ -26,8 +27,6 @@ import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
-import dev.ludovic.netlib.blas.BLAS;
-import dev.ludovic.netlib.lapack.LAPACK;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Random;
@@ -535,7 +534,7 @@ final class ASHTraining {
     static double[] nativeMultiply(double[] aCol, int m, int k, double[] bCol, int n) {
         double[] cCol = new double[m * n];
 
-        BLAS.getInstance().dgemm(
+        LinearAlgebra.getInstance().dgemm(
                 "N", "N",
                 m, n, k,
                 1.0,
@@ -559,7 +558,7 @@ final class ASHTraining {
         if (outRows == xldCol || outRows == rCol) {
             throw new IllegalArgumentException("ITQ projection output must not alias an input");
         }
-        BLAS.getInstance().dgemm("T", "T", dims, rows, dims, 1.0,
+        LinearAlgebra.getInstance().dgemm("T", "T", dims, rows, dims, 1.0,
                 rCol, dims, xldCol, rows, 0.0, outRows, dims);
     }
 
@@ -573,7 +572,7 @@ final class ASHTraining {
         if (mCol == xldCol || mCol == encodedRows) {
             throw new IllegalArgumentException("ITQ update output must not alias an input");
         }
-        BLAS.getInstance().dgemm("T", "T", dims, dims, rows, 1.0,
+        LinearAlgebra.getInstance().dgemm("T", "T", dims, dims, rows, 1.0,
                 xldCol, rows, encodedRows, dims, 0.0, mCol, dims);
     }
 
@@ -626,7 +625,7 @@ final class ASHTraining {
         intW info = new intW(0);
         double[] workQuery = new double[1];
         // LAPACK's workspace query does not modify input matrix values.
-        LAPACK.getInstance().dgesdd(job, rows, cols, xCol, rows, s, u, ldu,
+        LinearAlgebra.getInstance().dgesdd(job, rows, cols, xCol, rows, s, u, ldu,
                 vt, cols, workQuery, -1, iwork, info);
         if (info.val != 0) {
             throw new IllegalStateException("PCA SVD workspace query failed with info=" + info.val);
@@ -636,7 +635,7 @@ final class ASHTraining {
         }
         double[] work = new double[(int) Math.ceil(workQuery[0])];
         double[] a = xCol.clone(); // The actual decomposition overwrites its input.
-        LAPACK.getInstance().dgesdd(job, rows, cols, a, rows, s, u, ldu,
+        LinearAlgebra.getInstance().dgesdd(job, rows, cols, a, rows, s, u, ldu,
                 vt, cols, work, work.length, iwork, info);
         if (info.val != 0) {
             throw new IllegalStateException("PCA SVD failed with info=" + info.val);
