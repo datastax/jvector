@@ -1,5 +1,18 @@
 # Upgrading from 4.0.x to 4.1.x
 
+## Mutable compressed vector writes
+
+Recompile callers of `MutableCompressedVectors.encodeAndSet(int, T)` and
+`setZero(int)`. Both methods now return `long` instead of `void`. The return
+type is part of the JVM method descriptor, so binaries compiled against the old
+signatures can fail with `NoSuchMethodError`. Calls that ignore the result need
+no source changes.
+
+If you implement `MutableCompressedVectors`, update both signatures and return
+the estimated number of bytes of vector storage the call added. Return zero
+when the write reuses existing storage. Exclude temporary encoding buffers and
+unrelated changes to shared compressor memory.
+
 ## On-disk format version 7
 - Version 7 of the on-disk graph format adds five features: fused ASH (`FeatureId.FUSED_ASH`), ASH codes
   stored in the graph alongside each node's neighbors; page alignment (`FeatureId.PAGE_ALIGNMENT`),
