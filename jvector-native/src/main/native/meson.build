@@ -171,15 +171,32 @@ if cpu == 'x86_64'
 endif
 
 # The JNI entry points for ASH training's BLAS and LAPACK calls (src/jvector_blas_jni.cpp) need the JDK's
-# headers. build_native_lib.sh passes the JDK running the build as jdk_home; without it, Meson finds a JDK
-# itself (JAVA_HOME, else javac on PATH).
+# headers. build_native_lib.sh (and so Maven and releases) always passes the JDK running the build as
+# jdk_home, and then they are required. A bare `meson setup` looks for a JDK itself (JAVA_HOME, else javac on
+# PATH) and without one builds libjvector without the entry points, which is enough for the C++ tests; Java
+# then calls BLAS and LAPACK through FFM. Meson's own 'jni' dependency is not used: before Meson 1.4 it needs
+# Java as a project language, so a javac at configure time.
+fs = import('fs')
 jdk_home = get_option('jdk_home')
-if jdk_home != ''
+jni_required = jdk_home != ''
+if not jni_required
+  jdk_home = run_command('sh', '-c',
+    'if [ -n "$JAVA_HOME" ]; then echo "$JAVA_HOME"; ' +
+    'elif j=$(command -v javac); then dirname "$(dirname "$(readlink -f "$j")")"; fi',
+    check: false).stdout().strip()
+endif
+jni_sources = []
+jni_deps = []
+if jdk_home != '' and fs.exists(jdk_home / 'include' / 'jni.h')
   jni_platform = {'linux': 'linux', 'windows': 'win32', 'darwin': 'darwin'}.get(host_machine.system(), host_machine.system())
-  jni_dep = declare_dependency(include_directories: include_directories(jdk_home / 'include',
-                                                                         jdk_home / 'include' / jni_platform))
+  jni_sources = ['src/jvector_blas_jni.cpp']
+  jni_deps = [declare_dependency(include_directories: include_directories(jdk_home / 'include',
+                                                                          jdk_home / 'include' / jni_platform))]
+elif jni_required
+  error('jdk_home=' + jdk_home + ' has no include/jni.h')
 else
-  jni_dep = dependency('jni', version: '>= 1.8.0')
+  warning('No JDK found (JAVA_HOME or javac): libjvector is built without the BLAS and LAPACK JNI entry points. ' +
+          'Pass -Djdk_home=<JDK> to include them.')
 endif
 
 # vectorUtil provides a single runtime-dispatch entry point.
@@ -191,10 +208,9 @@ endif
 vectorutil_lib = shared_library(
   'jvector',
   sources            : ['src/jvector_simd.cpp',
-                        'src/jvector_blas_jni.cpp',
-                        highway_proj.get_variable('highway_abort_src')],
+                        highway_proj.get_variable('highway_abort_src')] + jni_sources,
   include_directories: include_directories('src'),
-  dependencies       : [hwy_dep, jni_dep],
+  dependencies       : [hwy_dep] + jni_deps,
   cpp_args           : ['-DJVECTOR_BUILD', '-fvisibility=hidden'] + dispatch_defines,
   link_whole         : isa_libs,
   version            : meson.project_version(),
