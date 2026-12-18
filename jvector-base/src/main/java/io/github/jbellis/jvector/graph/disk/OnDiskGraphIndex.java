@@ -1101,7 +1101,7 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
 
     /** Convenience function for writing a vanilla DiskANN-style index with no extra Features. */
     public static void write(ImmutableGraphIndex graph, RandomAccessVectorValues vectors, Path path) throws IOException {
-        write(graph, vectors, OnDiskGraphIndexWriter.sequentialRenumbering(graph), path);
+        write(graph, vectors, OnDiskGraphIndexWriter.sequentialMapper(graph), path);
     }
 
     /** Convenience function for writing a vanilla DiskANN-style index with no extra Features. */
@@ -1111,7 +1111,17 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
                              Path path)
             throws IOException
     {
-        try (var writer = new OnDiskGraphIndexWriter.Builder(graph, path).withMap(oldToNewOrdinals)
+        write(graph, vectors, new OrdinalMapper.MapMapper(oldToNewOrdinals), path);
+    }
+
+    /** Convenience function for writing a vanilla DiskANN-style index with no extra Features. */
+    public static void write(ImmutableGraphIndex graph,
+                             RandomAccessVectorValues vectors,
+                             OrdinalMapper ordinalMapper,
+                             Path path)
+            throws IOException
+    {
+        try (var writer = new OnDiskGraphIndexWriter.Builder(graph, path).withMapper(ordinalMapper)
                 .with(new InlineVectors(vectors.dimension()))
                 .build())
         {

@@ -158,7 +158,10 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
      * while preserving the original relative ordering in `graph`.  That is, for all node ids i and j,
      * if i &lt; j in `graph` then map[i] &lt; map[j] in the returned map.  "Holes" left by
      * deleted nodes are filled in by shifting down the new ordinals.
+     * @deprecated The returned map holds at most about 349M entries; use {@link #sequentialMapper}, which has no
+     * such limit and costs no memory when the graph has no holes.
      */
+    @Deprecated
     public static Map<Integer, Integer> sequentialRenumbering(ImmutableGraphIndex graph) {
         try (var view = graph.getView()) {
             Int2IntHashMap oldToNewMap = new Int2IntHashMap(-1);
@@ -169,6 +172,39 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
                 }
             }
             return oldToNewMap;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * Computes sequential renumbering for graph ordinals, as {@link #sequentialRenumbering} does, as an
+     * {@link OrdinalMapper}: new ordinals are sequential from 0 and keep the original relative order, and "holes"
+     * left by deleted nodes are filled in by shifting down the new ordinals.
+     * <p>
+     * A graph without holes gets an {@link OrdinalMapper.IdentityMapper}. Otherwise a sparse graph (fewer than one
+     * node per eight ordinals) is mapped by hash maps and a denser one by arrays, so any graph whose ordinals fit in
+     * an int can be renumbered. It is not safe to call this while the graph is being modified.
+     * @param graph the graph index to renumber
+     */
+    public static OrdinalMapper sequentialMapper(ImmutableGraphIndex graph) {
+        try (var view = graph.getView()) {
+            int oldOrdinalUpperBound = view.getIdUpperBound();
+            int nodeCount = graph.size(0);
+            if (nodeCount == oldOrdinalUpperBound) {
+                return new OrdinalMapper.IdentityMapper(oldOrdinalUpperBound - 1);
+            }
+            // a sparse mapper holds at most oldOrdinalUpperBound / 8 < 2^28 nodes, within its hash maps' capacity
+            OrdinalMapper.MutableOrdinalMapper mapper = oldOrdinalUpperBound / 8 > nodeCount
+                    ? new OrdinalMapper.SparseOrdinalMapper()
+                    : new OrdinalMapper.DenseOrdinalMapper(oldOrdinalUpperBound, nodeCount);
+            int nextOrdinal = 0;
+            for (int i = 0; i < oldOrdinalUpperBound; i++) {
+                if (view.contains(0, i)) {
+                    mapper.set(i, nextOrdinal++);
+                }
+            }
+            return mapper;
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
@@ -384,7 +420,7 @@ public abstract class AbstractGraphIndexWriter<T extends IndexWriter> implements
             }
 
             if (ordinalMapper == null) {
-                ordinalMapper = new OrdinalMapper.MapMapper(sequentialRenumbering(graphIndex));
+                ordinalMapper = sequentialMapper(graphIndex);
             }
             // Versions before 4 record no id upper bound: a reader takes it to be the node count, so a gap would
             // hide the nodes numbered past it.

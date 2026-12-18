@@ -95,11 +95,11 @@ from the full-precision vectors. AINT8 rows have two on-disk roles, and are neve
 index.prepareForFlush();
 index.builder().cleanup();
 // Cleanup removed the deleted nodes; the writer numbers the rest 0..n-1, and the rows follow that order.
-var oldToNew = OnDiskGraphIndexWriter.sequentialRenumbering(index.graph());
-int[] newToOld = new int[oldToNew.size()];
-oldToNew.forEach((oldOrdinal, newOrdinal) -> newToOld[newOrdinal] = oldOrdinal);
+var mapper = OnDiskGraphIndexWriter.sequentialMapper(index.graph());
+int[] newToOld = new int[mapper.maxOrdinal() + 1];
+Arrays.setAll(newToOld, mapper::newToOld);
 try (var writer = new OnDiskGraphIndexWriter.Builder(index.graph(), path)
-        .withMapper(new OrdinalMapper.MapMapper(oldToNew))
+        .withMapper(mapper)
         .with(new InlineVectors(dimension)).build()) {
     writer.write(Map.of(FeatureId.INLINE_VECTORS,
             node -> new InlineVectors.State(vectors.getVector(node))));

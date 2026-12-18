@@ -18,6 +18,7 @@ package io.github.jbellis.jvector.graph.disk;
 
 import org.agrona.collections.Int2IntHashMap;
 
+import java.util.Arrays;
 import java.util.Map;
 
 /**
@@ -145,6 +146,108 @@ public interface OrdinalMapper {
                 return OMITTED;
             }
             return oldOrdinal;
+        }
+    }
+
+    /**
+     * An OrdinalMapper that is filled in one mapping at a time, as by
+     * {@link AbstractGraphIndexWriter#sequentialMapper}.
+     */
+    interface MutableOrdinalMapper extends OrdinalMapper {
+        /**
+         * Adds a mapping between oldOrdinal and newOrdinal.
+         * Neither oldOrdinal nor newOrdinal may be {@link OrdinalMapper#OMITTED}.
+         */
+        void set(int oldOrdinal, int newOrdinal);
+    }
+
+    /**
+     * An OrdinalMapper for few mappings over a wide ordinal range, backed by hash maps.
+     * Not thread safe for concurrent reads and writes.
+     */
+    class SparseOrdinalMapper implements MutableOrdinalMapper {
+        private final Int2IntHashMap oldToNew;
+        private final Int2IntHashMap newToOld;
+        private int maxOrdinal;
+
+        /**
+         * Creates an empty mapper. An Int2IntHashMap holds at most about 349M entries, so use
+         * {@link DenseOrdinalMapper} for more mappings than that.
+         */
+        SparseOrdinalMapper() {
+            oldToNew = new Int2IntHashMap(OMITTED);
+            newToOld = new Int2IntHashMap(OMITTED);
+            maxOrdinal = -1;
+        }
+
+        @Override
+        public void set(int oldOrdinal, int newOrdinal) {
+            oldToNew.put(oldOrdinal, newOrdinal);
+            newToOld.put(newOrdinal, oldOrdinal);
+            if (newOrdinal > maxOrdinal) {
+                maxOrdinal = newOrdinal;
+            }
+        }
+
+        @Override
+        public int maxOrdinal() {
+            return maxOrdinal;
+        }
+
+        @Override
+        public int oldToNew(int oldOrdinal) {
+            return oldToNew.get(oldOrdinal);
+        }
+
+        @Override
+        public int newToOld(int newOrdinal) {
+            return newToOld.get(newOrdinal);
+        }
+    }
+
+    /**
+     * An OrdinalMapper for mappings that cover most of their ordinal range, backed by arrays.
+     * Not thread safe for concurrent reads and writes.
+     */
+    class DenseOrdinalMapper implements MutableOrdinalMapper {
+        private final int[] oldToNew;
+        private final int[] newToOld;
+        private int maxOrdinal;
+
+        /**
+         * Preallocates space for old ordinals below {@code oldOrdinalUpperBound} and new ordinals below
+         * {@code newOrdinalUpperBound}. The bounds do not affect {@link #maxOrdinal()}. This mapper cannot be resized.
+         */
+        DenseOrdinalMapper(int oldOrdinalUpperBound, int newOrdinalUpperBound) {
+            oldToNew = new int[oldOrdinalUpperBound];
+            newToOld = new int[newOrdinalUpperBound];
+            Arrays.fill(oldToNew, OMITTED);
+            Arrays.fill(newToOld, OMITTED);
+            maxOrdinal = -1;
+        }
+
+        @Override
+        public void set(int oldOrdinal, int newOrdinal) {
+            oldToNew[oldOrdinal] = newOrdinal;
+            newToOld[newOrdinal] = oldOrdinal;
+            if (newOrdinal > maxOrdinal) {
+                maxOrdinal = newOrdinal;
+            }
+        }
+
+        @Override
+        public int maxOrdinal() {
+            return maxOrdinal;
+        }
+
+        @Override
+        public int oldToNew(int oldOrdinal) {
+            return oldToNew[oldOrdinal];
+        }
+
+        @Override
+        public int newToOld(int newOrdinal) {
+            return newToOld[newOrdinal];
         }
     }
 }
