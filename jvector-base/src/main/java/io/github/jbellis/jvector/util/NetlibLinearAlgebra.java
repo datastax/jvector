@@ -16,7 +16,9 @@
 package io.github.jbellis.jvector.util;
 
 import dev.ludovic.netlib.blas.BLAS;
+import dev.ludovic.netlib.blas.NativeBLAS;
 import dev.ludovic.netlib.lapack.LAPACK;
+import dev.ludovic.netlib.lapack.NativeLAPACK;
 import org.netlib.util.intW;
 
 import java.util.logging.Logger;
@@ -40,24 +42,38 @@ final class NetlibLinearAlgebra implements LinearAlgebra {
     }
 
     /**
-     * The FFM implementation when jvector-native provides one; it returns null when native access
-     * is denied, and netlib's pure-Java implementation when the system libraries are missing.
-     * Otherwise netlib chooses, as before: its JNI connector when it loads, else pure Java.
+     * netlib's JNI connector when both its BLAS and LAPACK load: it passes Java arrays to the system
+     * libraries in place. Otherwise jvector-native's implementation when it provides one, which reaches
+     * the same libraries where the connector's prebuilt binary cannot load (it needs glibc 2.34),
+     * through libjvector's JNI entry points (arrays in place) or else FFM (arrays copied); it returns
+     * null when native access is denied, and netlib's pure-Java implementation when the system
+     * libraries are missing. Otherwise netlib chooses, as before.
      */
     private static LinearAlgebra choose() {
-        LinearAlgebra chosen = null;
-        try {
-            chosen = (LinearAlgebra) Class.forName(NATIVE).getMethod("create").invoke(null);
-        } catch (ClassNotFoundException e) {
-            // Before Java 22, or without jvector-native on the class path.
-        } catch (ReflectiveOperationException | LinkageError e) {
-            LOG.warning("Native BLAS and LAPACK through FFM are unavailable: " + e);
+        LinearAlgebra chosen = connector();
+        if (chosen == null) {
+            try {
+                chosen = (LinearAlgebra) Class.forName(NATIVE).getMethod("create").invoke(null);
+            } catch (ClassNotFoundException e) {
+                // Before Java 22, or without jvector-native on the class path.
+            } catch (ReflectiveOperationException | LinkageError e) {
+                LOG.warning("Native BLAS and LAPACK through FFM are unavailable: " + e);
+            }
         }
         if (chosen == null) {
             chosen = new NetlibLinearAlgebra(BLAS.getInstance(), LAPACK.getInstance());
         }
         LOG.info("ASH training uses BLAS and LAPACK through " + chosen.description());
         return chosen;
+    }
+
+    /** netlib's JNI connector for both BLAS and LAPACK, or null when either one does not load. */
+    static LinearAlgebra connector() {
+        try {
+            return new NetlibLinearAlgebra(NativeBLAS.getInstance(), NativeLAPACK.getInstance());
+        } catch (RuntimeException | LinkageError e) {
+            return null;
+        }
     }
 
     @Override

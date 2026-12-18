@@ -43,6 +43,9 @@ fi
 
 REQUIRED_SYMBOLS=(
   jvector_supports_abi
+  Java_io_github_jbellis_jvector_vector_NativeBlasJni_version
+  Java_io_github_jbellis_jvector_vector_NativeBlasJni_dgemm
+  Java_io_github_jbellis_jvector_vector_NativeBlasJni_dgesdd
   jvector_simd_get_active_isa
   jvector_simd_get_max_isa_env
   dot_product_f32
@@ -143,6 +146,23 @@ for ARCH in x86_64 aarch64; do
     fi
   else
     echo "WARNING: ldd not available on this OS (e.g. macOS); use 'otool -L ${LIBNAME}' manually if needed." >&2
+  fi
+
+  # libjvector must load on every supported distribution, so it may not require a newer glibc than the
+  # releases it has always needed: 2.14 (x86_64) and 2.17 (aarch64, its first). Building on a newer system adds a
+  # requirement as soon as the code calls a function whose glibc version changed: dlopen, for one, moved into libc
+  # in 2.34, which is why netlib's JNI connector does not load on Ubuntu 20.04 or 22.04.
+  echo "-- glibc baseline (objdump -T) --"
+  if command -v objdump &>/dev/null; then
+    MAX_GLIBC=$(objdump -T "${LIB}" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+    echo "  highest glibc symbol version: ${MAX_GLIBC:-none}"
+    if [ -n "${MAX_GLIBC}" ] && [ "$(printf '%s\n2.17\n' "${MAX_GLIBC}" | sort -V | tail -1)" != "2.17" ]; then
+      echo "ERROR: ${LIBNAME} requires glibc ${MAX_GLIBC}; it must load with glibc 2.17." >&2
+      objdump -T "${LIB}" | grep -E "GLIBC_${MAX_GLIBC//./\\.}([^0-9]|$)" >&2 || true
+      FAIL=1
+    fi
+  else
+    echo "WARNING: objdump not available, skipping glibc baseline check." >&2
   fi
 
   # Note that an exhaustive check of exported symbols is not strictly necessary, because the

@@ -293,13 +293,32 @@ that waits on storage needs more queries in flight than cores; see
 ### BLAS and LAPACK libraries
 
 ASH training is the only BLAS and LAPACK user, through seven routines (`dgemm`,
-`sgemm`, `dsyrk`, `dsymv`, `dgesdd`, `sgesdd`, `dsyevd`). Which implementation
-it uses depends on the Java version, not the operating system:
+`sgemm`, `dsyrk`, `dsymv`, `dgesdd`, `sgesdd`, `dsyevd`). JVector chooses how to
+call them once per JVM, in this order:
 
-| Runtime | System BLAS and LAPACK found | Not found |
-| --- | --- | --- |
-| Java 22+ with `jvector-native` | Called directly through FFM | netlib's pure-Java implementation |
-| Java 11-21, or Java 22+ without `jvector-native` or with native access denied | netlib's JNI connector, where it loads | netlib's pure-Java implementation |
+1. **netlib's JNI connector**, when both its BLAS and its LAPACK load. Its
+   prebuilt binaries need glibc 2.34 or later.
+2. **libjvector's JNI entry points**, on Java 22 and later with `jvector-native`,
+   where the connector cannot load: on older distributions such as Ubuntu 20.04
+   (glibc 2.31) and 22.04 (2.35). They call the same Fortran routines in the same
+   libraries the same way, with the Java arrays passed in place, so training is
+   as fast as through the connector and produces bit-identical results.
+   libjvector needs only glibc 2.17.
+3. **The system libraries through FFM**, where libjvector does not load either
+   (for example on a platform it is not built for). Same routines and results,
+   but every array is copied into native memory and back, so training takes
+   longer (1.7-2.1x as long, measured on 48 cores with OpenBLAS) and needs native
+   memory the size of the copied arrays.
+4. **netlib's pure-Java implementation**, when the system libraries are missing.
+
+| Runtime | glibc 2.34+, system libraries found | Older glibc, system libraries found | System libraries not found |
+| --- | --- | --- | --- |
+| Java 22+ with `jvector-native` | netlib's JNI connector | libjvector's JNI entry points | netlib's pure-Java implementation |
+| Java 11-21, or Java 22+ without `jvector-native` or with native access denied | netlib's JNI connector | netlib's pure-Java implementation | netlib's pure-Java implementation |
+
+Where the connector cannot load, netlib logs `Failed to load implementation
+from: dev.ludovic.netlib.blas.JNIBLAS` before JVector moves on; that warning is
+expected.
 
 As with the native vectorization provider, `--enable-native-access` is not
 required: without it the JVM allows the calls and prints its native-access
@@ -308,15 +327,11 @@ a named module not granted it) does netlib choose, as on older Java versions.
 
 The libraries are `libblas.so.3` and `liblapack.so.3`, or the files named by
 netlib's `dev.ludovic.netlib.blas.nativeLibPath` / `nativeLib` and
-`dev.ludovic.netlib.lapack.nativeLibPath` / `nativeLib` properties. The FFM
-path needs both libraries and all seven routines; if either library is missing,
-all seven use pure Java, so install the LAPACK package alongside BLAS. On the
-FFM path, netlib's JNI connector is never used: its prebuilt binaries need
-glibc 2.34, so on older distributions such as Ubuntu 20.04 it cannot load and
-training would fall back to pure Java even with OpenBLAS installed. The FFM path
-calls the same Fortran routines in the same libraries as the connector, and
-produces bit-identical results where both load. JVector logs the choice once, at
-the first training: `ASH training uses BLAS and LAPACK through ...`.
+`dev.ludovic.netlib.lapack.nativeLibPath` / `nativeLib` properties; every path
+above reads the same properties. JVector's own paths need both libraries and all
+seven routines; if either library is missing, all seven use pure Java, so
+install the LAPACK package alongside BLAS. JVector logs the choice once, at the
+first training: `ASH training uses BLAS and LAPACK through ...`.
 
 ### BLAS threads
 

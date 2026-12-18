@@ -23,6 +23,9 @@ import io.github.jbellis.jvector.util.LinearAlgebra;
 import org.junit.jupiter.api.Test;
 import org.netlib.util.intW;
 
+import java.lang.management.ManagementFactory;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicLong;
@@ -36,12 +39,29 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * The FFM routines match netlib's pure-Java implementation, and JVector falls back to that
- * implementation, never netlib's JNI connector, when the system libraries are missing. Results are
- * compared with a tolerance: native BLAS and LAPACK block and order their sums differently.
+ * The routines, through libjvector's JNI entry points and through FFM, match netlib's pure-Java implementation,
+ * and fall back to it, never netlib's JNI connector, when the system libraries are missing. JVector uses them only
+ * where the connector does not load. Results are compared with Java with a tolerance, since native BLAS and LAPACK
+ * block and order their sums differently, and with the connector and each other bit for bit.
  */
 class NativeLinearAlgebraTest {
     private static final LinearAlgebra JAVA = LinearAlgebra.netlib(JavaBLAS.getInstance(), JavaLAPACK.getInstance());
+
+    /** The JNI path, where libjvector loads, and the FFM path; skips the test without system libraries. */
+    private static List<LinearAlgebra> bothPaths() {
+        var paths = new ArrayList<LinearAlgebra>();
+        if (NativeBlasJni.available()) paths.add(nativeOrSkip(true));
+        paths.add(nativeOrSkip(false));
+        return paths;
+    }
+
+    private static LinearAlgebra nativeOrSkip(boolean jni) {
+        var linearAlgebra = NativeLinearAlgebra.create(NativeLinearAlgebra.blasLibrary(), NativeLinearAlgebra.lapackLibrary(), jni);
+        assumeTrue(linearAlgebra instanceof NativeLinearAlgebra,
+                "No system BLAS and LAPACK (" + NativeLinearAlgebra.blasLibrary() + ", "
+                        + NativeLinearAlgebra.lapackLibrary() + "); set dev.ludovic.netlib.{blas,lapack}.nativeLib");
+        return linearAlgebra;
+    }
 
     private static LinearAlgebra nativeOrSkip() {
         var linearAlgebra = NativeLinearAlgebra.create(NativeLinearAlgebra.blasLibrary(), NativeLinearAlgebra.lapackLibrary());
@@ -51,10 +71,30 @@ class NativeLinearAlgebraTest {
         return linearAlgebra;
     }
 
+    /**
+     * JVector prefers netlib's connector, which passes Java arrays in place, and uses FFM, which copies
+     * them, only where the connector does not load.
+     */
     @Test
-    void jvectorUsesTheSystemLibrariesWhenTheyLoad() {
+    void jvectorPrefersTheConnectorAndOtherwiseUsesTheSystemLibraries() {
         nativeOrSkip();
-        assertInstanceOf(NativeLinearAlgebra.class, LinearAlgebra.getInstance(), LinearAlgebra.getInstance().description());
+        var chosen = LinearAlgebra.getInstance();
+        if (connectorLoads()) {
+            assertFalse(chosen instanceof NativeLinearAlgebra, chosen.description());
+            assertTrue(chosen.description().contains("JNIBLAS"), chosen.description());
+        } else {
+            assertInstanceOf(NativeLinearAlgebra.class, chosen, chosen.description());
+        }
+    }
+
+    private static boolean connectorLoads() {
+        try {
+            NativeBLAS.getInstance();
+            NativeLAPACK.getInstance();
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     @Test
@@ -74,7 +114,6 @@ class NativeLinearAlgebraTest {
      */
     @Test
     void matchesNetlibsConnectorBitForBit() {
-        var linearAlgebra = nativeOrSkip();
         LinearAlgebra connector;
         try {
             connector = LinearAlgebra.netlib(NativeBLAS.getInstance(), NativeLAPACK.getInstance());
@@ -82,7 +121,26 @@ class NativeLinearAlgebraTest {
             assumeTrue(false, "netlib's connector does not load here: " + e);
             return;
         }
-        assertArrayEquals(routines(connector), routines(linearAlgebra));
+        double[] expected = routines(connector);
+        for (var linearAlgebra : bothPaths()) {
+            assertArrayEquals(expected, routines(linearAlgebra), linearAlgebra.description());
+        }
+    }
+
+    /** The JNI and FFM paths call the same routines with the same values, so they agree bit for bit. */
+    @Test
+    void jniAndFfmAgreeBitForBit() {
+        var ffm = nativeOrSkip(false);
+        assumeTrue(NativeBlasJni.available(), "libjvector does not load here");
+        assertArrayEquals(routines(ffm), routines(nativeOrSkip(true)));
+    }
+
+    /** Where libjvector loads, the routines are called through its JNI entry points, with the arrays in place. */
+    @Test
+    void theJniPathIsUsedWhereLibjvectorLoads() {
+        var linearAlgebra = nativeOrSkip();
+        assertEquals(NativeBlasJni.available(), linearAlgebra.description().startsWith("libjvector JNI"),
+                linearAlgebra.description());
     }
 
     /** Runs every routine on fixed inputs and returns all outputs, as doubles. */
@@ -131,81 +189,113 @@ class NativeLinearAlgebraTest {
 
     @Test
     void dgemmMatchesJava() {
-        var linearAlgebra = nativeOrSkip();
-        var random = new Random(1);
-        int m = 7, n = 5, k = 3;
-        for (String ta : new String[] {"N", "T"}) {
-            for (String tb : new String[] {"N", "T"}) {
-                int lda = ta.equals("N") ? m : k, ldb = tb.equals("N") ? k : n;
-                double[] a = doubles(random, lda * (ta.equals("N") ? k : m));
-                double[] b = doubles(random, ldb * (tb.equals("N") ? n : k));
-                double[] expected = doubles(random, m * n), actual = expected.clone();
-                JAVA.dgemm(ta, tb, m, n, k, 1.5, a, lda, b, ldb, 0.5, expected, m);
-                linearAlgebra.dgemm(ta, tb, m, n, k, 1.5, a, lda, b, ldb, 0.5, actual, m);
-                assertClose(expected, actual, 1e-12, "dgemm " + ta + tb);
+        for (var linearAlgebra : bothPaths()) {
+            var random = new Random(1);
+            int m = 7, n = 5, k = 3;
+            for (String ta : new String[] {"N", "T"}) {
+                for (String tb : new String[] {"N", "T"}) {
+                    int lda = ta.equals("N") ? m : k, ldb = tb.equals("N") ? k : n;
+                    double[] a = doubles(random, lda * (ta.equals("N") ? k : m));
+                    double[] b = doubles(random, ldb * (tb.equals("N") ? n : k));
+                    double[] expected = doubles(random, m * n), actual = expected.clone();
+                    JAVA.dgemm(ta, tb, m, n, k, 1.5, a, lda, b, ldb, 0.5, expected, m);
+                    linearAlgebra.dgemm(ta, tb, m, n, k, 1.5, a, lda, b, ldb, 0.5, actual, m);
+                    assertClose(expected, actual, 1e-12, "dgemm " + ta + tb);
+                }
             }
+        }
+    }
+
+    /** With beta 0 the output is not copied in, which is safe because BLAS does not read it: NaNs there vanish. */
+    @Test
+    void outputsAreOverwrittenWhenBetaIsZero() {
+        for (var linearAlgebra : bothPaths()) {
+            var random = new Random(3);
+            int m = 6, n = 4, k = 5;
+            double[] a = doubles(random, m * k), b = doubles(random, k * n), x = doubles(random, n);
+            double[] expected = new double[m * n], actual = new double[m * n];
+            java.util.Arrays.fill(actual, Double.NaN);
+            JAVA.dgemm("N", "N", m, n, k, 1.0, a, m, b, k, 0.0, expected, m);
+            linearAlgebra.dgemm("N", "N", m, n, k, 1.0, a, m, b, k, 0.0, actual, m);
+            assertClose(expected, actual, 1e-12, "dgemm, beta 0");
+
+            float[] fa = floats(random, m * k), fb = floats(random, k * n), fexpected = new float[m * n], factual = new float[m * n];
+            java.util.Arrays.fill(factual, Float.NaN);
+            JAVA.sgemm("N", "N", m, n, k, 1f, fa, m, fb, k, 0f, fexpected, m);
+            linearAlgebra.sgemm("N", "N", m, n, k, 1f, fa, m, fb, k, 0f, factual, m);
+            assertClose(fexpected, factual, 1e-5f, "sgemm, beta 0");
+
+            double[] sym = doubles(random, n * n), yExpected = new double[n], yActual = new double[n];
+            java.util.Arrays.fill(yActual, Double.NaN);
+            JAVA.dsymv("U", n, 1.0, sym, n, x, 1, 0.0, yExpected, 1);
+            linearAlgebra.dsymv("U", n, 1.0, sym, n, x, 1, 0.0, yActual, 1);
+            assertClose(yExpected, yActual, 1e-12, "dsymv, beta 0");
         }
     }
 
     @Test
     void sgemmMatchesJava() {
-        var linearAlgebra = nativeOrSkip();
-        var random = new Random(2);
-        int m = 6, n = 4, k = 5;
-        for (String ta : new String[] {"N", "T"}) {
-            for (String tb : new String[] {"N", "T"}) {
-                int lda = ta.equals("N") ? m : k, ldb = tb.equals("N") ? k : n;
-                float[] a = floats(random, lda * (ta.equals("N") ? k : m));
-                float[] b = floats(random, ldb * (tb.equals("N") ? n : k));
-                float[] expected = floats(random, m * n), actual = expected.clone();
-                JAVA.sgemm(ta, tb, m, n, k, 1.5f, a, lda, b, ldb, 0.5f, expected, m);
-                linearAlgebra.sgemm(ta, tb, m, n, k, 1.5f, a, lda, b, ldb, 0.5f, actual, m);
-                assertClose(expected, actual, 1e-5f, "sgemm " + ta + tb);
+        for (var linearAlgebra : bothPaths()) {
+            var random = new Random(2);
+            int m = 6, n = 4, k = 5;
+            for (String ta : new String[] {"N", "T"}) {
+                for (String tb : new String[] {"N", "T"}) {
+                    int lda = ta.equals("N") ? m : k, ldb = tb.equals("N") ? k : n;
+                    float[] a = floats(random, lda * (ta.equals("N") ? k : m));
+                    float[] b = floats(random, ldb * (tb.equals("N") ? n : k));
+                    float[] expected = floats(random, m * n), actual = expected.clone();
+                    JAVA.sgemm(ta, tb, m, n, k, 1.5f, a, lda, b, ldb, 0.5f, expected, m);
+                    linearAlgebra.sgemm(ta, tb, m, n, k, 1.5f, a, lda, b, ldb, 0.5f, actual, m);
+                    assertClose(expected, actual, 1e-5f, "sgemm " + ta + tb);
+                }
             }
         }
     }
 
     @Test
     void dsyrkMatchesJavaAndLeavesTheOtherTriangle() {
-        var linearAlgebra = nativeOrSkip();
-        var random = new Random(3);
-        int n = 6, k = 9;
-        for (String uplo : new String[] {"U", "L"}) {
-            for (String trans : new String[] {"N", "T"}) {
-                int lda = trans.equals("N") ? n : k;
-                double[] a = doubles(random, lda * (trans.equals("N") ? k : n));
-                double[] expected = doubles(random, n * n), actual = expected.clone();
-                JAVA.dsyrk(uplo, trans, n, k, 1.0, a, lda, 0.25, expected, n);
-                linearAlgebra.dsyrk(uplo, trans, n, k, 1.0, a, lda, 0.25, actual, n);
-                // Both triangles: the referenced one is computed, the other must be untouched.
-                assertClose(expected, actual, 1e-12, "dsyrk " + uplo + trans);
+        for (var linearAlgebra : bothPaths()) {
+            var random = new Random(3);
+            int n = 6, k = 9;
+            for (String uplo : new String[] {"U", "L"}) {
+                for (String trans : new String[] {"N", "T"}) {
+                    int lda = trans.equals("N") ? n : k;
+                    double[] a = doubles(random, lda * (trans.equals("N") ? k : n));
+                    double[] expected = doubles(random, n * n), actual = expected.clone();
+                    JAVA.dsyrk(uplo, trans, n, k, 1.0, a, lda, 0.25, expected, n);
+                    linearAlgebra.dsyrk(uplo, trans, n, k, 1.0, a, lda, 0.25, actual, n);
+                    // Both triangles: the referenced one is computed, the other must be untouched.
+                    assertClose(expected, actual, 1e-12, "dsyrk " + uplo + trans);
+                }
             }
         }
     }
 
     @Test
     void dsymvMatchesJava() {
-        var linearAlgebra = nativeOrSkip();
-        var random = new Random(4);
-        int n = 8;
-        for (String uplo : new String[] {"U", "L"}) {
-            double[] a = doubles(random, n * n), x = doubles(random, n);
-            double[] expected = doubles(random, n), actual = expected.clone();
-            JAVA.dsymv(uplo, n, 2.0, a, n, x, 1, 0.5, expected, 1);
-            linearAlgebra.dsymv(uplo, n, 2.0, a, n, x, 1, 0.5, actual, 1);
-            assertClose(expected, actual, 1e-12, "dsymv " + uplo);
+        for (var linearAlgebra : bothPaths()) {
+            var random = new Random(4);
+            int n = 8;
+            for (String uplo : new String[] {"U", "L"}) {
+                double[] a = doubles(random, n * n), x = doubles(random, n);
+                double[] expected = doubles(random, n), actual = expected.clone();
+                JAVA.dsymv(uplo, n, 2.0, a, n, x, 1, 0.5, expected, 1);
+                linearAlgebra.dsymv(uplo, n, 2.0, a, n, x, 1, 0.5, actual, 1);
+                assertClose(expected, actual, 1e-12, "dsymv " + uplo);
+            }
         }
     }
 
     @Test
     void dgesddMatchesJavaForEveryJobUsed() {
-        var linearAlgebra = nativeOrSkip();
-        var random = new Random(5);
-        // "S" (ASHOrthogonalizer), "O" on a tall matrix and "A" on a wide one (ASHTraining).
-        checkDgesdd(linearAlgebra, "S", 9, 6, random);
-        checkDgesdd(linearAlgebra, "S", 5, 8, random);
-        checkDgesdd(linearAlgebra, "O", 10, 4, random);
-        checkDgesdd(linearAlgebra, "A", 4, 7, random);
+        for (var linearAlgebra : bothPaths()) {
+            var random = new Random(5);
+            // "S" (ASHOrthogonalizer), "O" on a tall matrix and "A" on a wide one (ASHTraining).
+            checkDgesdd(linearAlgebra, "S", 9, 6, random);
+            checkDgesdd(linearAlgebra, "S", 5, 8, random);
+            checkDgesdd(linearAlgebra, "O", 10, 4, random);
+            checkDgesdd(linearAlgebra, "A", 4, 7, random);
+        }
     }
 
     private static void checkDgesdd(LinearAlgebra linearAlgebra, String job, int m, int n, Random random) {
@@ -254,62 +344,71 @@ class NativeLinearAlgebraTest {
 
     @Test
     void sgesddMatchesJava() {
-        var linearAlgebra = nativeOrSkip();
-        var random = new Random(6);
-        int m = 9, n = 6, rank = 6;
-        float[] input = floats(random, m * n);
-        float[][] results = new float[2][];
-        LinearAlgebra[] implementations = {JAVA, linearAlgebra};
-        for (int r = 0; r < 2; r++) {
-            float[] s = new float[rank], u = new float[m * rank], vt = new float[rank * n], query = new float[1];
-            int[] iwork = new int[8 * rank];
-            var info = new intW(0);
-            implementations[r].sgesdd("S", m, n, input.clone(), m, s, u, m, vt, rank, query, -1, iwork, info);
-            assertEquals(0, info.val);
-            float[] work = new float[(int) query[0]];
-            implementations[r].sgesdd("S", m, n, input.clone(), m, s, u, m, vt, rank, work, work.length, iwork, info);
-            assertEquals(0, info.val);
-            results[r] = s;
+        for (var linearAlgebra : bothPaths()) {
+            var random = new Random(6);
+            int m = 9, n = 6, rank = 6;
+            float[] input = floats(random, m * n);
+            float[][] results = new float[2][];
+            LinearAlgebra[] implementations = {JAVA, linearAlgebra};
+            for (int r = 0; r < 2; r++) {
+                float[] s = new float[rank], u = new float[m * rank], vt = new float[rank * n], query = new float[1];
+                int[] iwork = new int[8 * rank];
+                var info = new intW(0);
+                implementations[r].sgesdd("S", m, n, input.clone(), m, s, u, m, vt, rank, query, -1, iwork, info);
+                assertEquals(0, info.val);
+                float[] work = new float[(int) query[0]];
+                implementations[r].sgesdd("S", m, n, input.clone(), m, s, u, m, vt, rank, work, work.length, iwork, info);
+                assertEquals(0, info.val);
+                results[r] = s;
+            }
+            assertClose(results[0], results[1], 1e-5f, "sgesdd singular values");
         }
-        assertClose(results[0], results[1], 1e-5f, "sgesdd singular values");
     }
 
     @Test
     void dsyevdMatchesJava() {
-        var linearAlgebra = nativeOrSkip();
-        var random = new Random(7);
-        int n = 7;
-        double[] symmetric = new double[n * n];
-        for (int col = 0; col < n; col++) {
-            for (int row = 0; row <= col; row++) {
-                double value = random.nextGaussian();
-                symmetric[row + col * n] = value;
-                symmetric[col + row * n] = value;
-            }
-        }
-        for (String uplo : new String[] {"U", "L"}) {
-            double[] expected = eigen(JAVA, uplo, n, symmetric.clone());
-            double[] vectors = symmetric.clone();
-            double[] actual = eigen(linearAlgebra, uplo, n, vectors);
-            assertClose(expected, actual, 1e-12, "dsyevd " + uplo + " eigenvalues");
+        for (var linearAlgebra : bothPaths()) {
+            var random = new Random(7);
+            int n = 7;
+            double[] symmetric = new double[n * n];
             for (int col = 0; col < n; col++) {
-                for (int row = 0; row < n; row++) {
-                    double product = 0;
-                    for (int i = 0; i < n; i++) product += symmetric[row + i * n] * vectors[i + col * n];
-                    assertEquals(actual[col] * vectors[row + col * n], product, 1e-12, "dsyevd " + uplo + " A v = lambda v");
+                for (int row = 0; row <= col; row++) {
+                    double value = random.nextGaussian();
+                    symmetric[row + col * n] = value;
+                    symmetric[col + row * n] = value;
+                }
+            }
+            for (String uplo : new String[] {"U", "L"}) {
+                double[] expected = eigen(JAVA, uplo, n, symmetric.clone());
+                double[] vectors = symmetric.clone();
+                double[] actual = eigen(linearAlgebra, uplo, n, vectors);
+                assertClose(expected, actual, 1e-12, "dsyevd " + uplo + " eigenvalues");
+                for (int col = 0; col < n; col++) {
+                    for (int row = 0; row < n; row++) {
+                        double product = 0;
+                        for (int i = 0; i < n; i++) product += symmetric[row + i * n] * vectors[i + col * n];
+                        assertEquals(actual[col] * vectors[row + col * n], product, 1e-12, "dsyevd " + uplo + " A v = lambda v");
+                    }
                 }
             }
         }
     }
 
     /**
-     * The routines are ordinary downcalls, not critical ones: a thread in a long decomposition is in native code, so a
-     * garbage collection requested meanwhile runs at once, as with netlib's JNI connector. A critical downcall would
-     * hold that safepoint, and every thread stopped for it, until the decomposition returned.
+     * A thread in a long decomposition is in native code, through JNI (arrays pinned, as with netlib's connector) or
+     * an ordinary FFM downcall, so a safepoint requested meanwhile, here a thread dump, completes at once. A critical
+     * downcall would hold that safepoint, and every thread stopped for it, until the decomposition returned. (With
+     * arrays pinned, a garbage collection may still wait for the call on collectors that cannot pin regions, as with
+     * the connector; a thread dump does not depend on the collector.)
      */
     @Test
     void longCallsDoNotHoldUpSafepoints() throws Exception {
-        var linearAlgebra = nativeOrSkip();
+        for (var linearAlgebra : bothPaths()) {
+            assertSafepointsProceed(linearAlgebra);
+        }
+    }
+
+    private static void assertSafepointsProceed(LinearAlgebra linearAlgebra) throws Exception {
         var random = new Random(8);
         // Grow the decomposition until one takes long enough to request a collection well inside it.
         int n = 256;
@@ -340,14 +439,15 @@ class NativeLinearAlgebraTest {
         thread.start();
         started.await();
         Thread.sleep(callNanos / 4_000_000);
-        System.gc(); // a stop-the-world collection: a safepoint every Java thread must reach
-        long collected = System.nanoTime();
+        // A thread dump is a VM operation at a safepoint every Java thread must reach.
+        ManagementFactory.getThreadMXBean().dumpAllThreads(false, false);
+        long dumped = System.nanoTime();
         thread.join();
         if (failure.get() != null) throw new AssertionError(failure.get());
-        // Held up by the call, the collection would end as the call returned; it must end well before.
-        assertTrue(returned.get() - collected > callNanos / 4,
-                "a collection requested during a " + callNanos / 1_000_000 + " ms decomposition ended "
-                        + (returned.get() - collected) / 1_000_000 + " ms before the decomposition returned");
+        // Held up by the call, the dump would end as the call returned; it must end well before.
+        assertTrue(returned.get() - dumped > callNanos / 4, linearAlgebra.description() + ": a thread dump requested"
+                + " during a " + callNanos / 1_000_000 + " ms decomposition ended "
+                + (returned.get() - dumped) / 1_000_000 + " ms before the decomposition returned");
     }
 
     private static double[] eigen(LinearAlgebra linearAlgebra, String uplo, int n, double[] a) {

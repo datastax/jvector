@@ -170,6 +170,18 @@ if cpu == 'x86_64'
   isa_libs += avx3_spr_lib
 endif
 
+# The JNI entry points for ASH training's BLAS and LAPACK calls (src/jvector_blas_jni.cpp) need the JDK's
+# headers. build_native_lib.sh passes the JDK running the build as jdk_home; without it, Meson finds a JDK
+# itself (JAVA_HOME, else javac on PATH).
+jdk_home = get_option('jdk_home')
+if jdk_home != ''
+  jni_platform = {'linux': 'linux', 'windows': 'win32', 'darwin': 'darwin'}.get(host_machine.system(), host_machine.system())
+  jni_dep = declare_dependency(include_directories: include_directories(jdk_home / 'include',
+                                                                         jdk_home / 'include' / jni_platform))
+else
+  jni_dep = dependency('jni', version: '>= 1.8.0')
+endif
+
 # vectorUtil provides a single runtime-dispatch entry point.
 # link_whole pulls every ISA object into the shared library so that no
 # symbols are dropped when consumers link against it.
@@ -179,9 +191,10 @@ endif
 vectorutil_lib = shared_library(
   'jvector',
   sources            : ['src/jvector_simd.cpp',
+                        'src/jvector_blas_jni.cpp',
                         highway_proj.get_variable('highway_abort_src')],
   include_directories: include_directories('src'),
-  dependencies       : hwy_dep,
+  dependencies       : [hwy_dep, jni_dep],
   cpp_args           : ['-DJVECTOR_BUILD', '-fvisibility=hidden'] + dispatch_defines,
   link_whole         : isa_libs,
   version            : meson.project_version(),
