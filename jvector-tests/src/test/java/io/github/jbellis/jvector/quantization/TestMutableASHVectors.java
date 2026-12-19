@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
 
 import static org.junit.Assert.*;
 
@@ -101,14 +102,17 @@ public class TestMutableASHVectors extends RandomizedTest {
         assertTrue(where + ": " + differing + " components differ", differing <= MAX_DIFFERING_COMPONENTS);
     }
 
-    private static void addAll(MutableASHVectors growing, List<VectorFloat<?>> data, int threads) throws Exception {
+    private static long addAll(MutableASHVectors growing, List<VectorFloat<?>> data, int threads) throws Exception {
         var failure = new AtomicReference<Throwable>();
+        var totalGrowth = new LongAdder();
         var list = new ArrayList<Thread>();
         for (int w = 0; w < threads; w++) {
             final int first = w;
             var t = new Thread(() -> {
                 try {
-                    for (int i = first; i < data.size(); i += threads) growing.encodeAndSet(i, data.get(i));
+                    long threadGrowth = 0;
+                    for (int i = first; i < data.size(); i += threads) threadGrowth += growing.encodeAndSet(i, data.get(i));
+                    totalGrowth.add(threadGrowth);
                 } catch (Throwable e) { failure.compareAndSet(null, e); }
             });
             list.add(t);
@@ -116,6 +120,7 @@ public class TestMutableASHVectors extends RandomizedTest {
         }
         for (var t : list) t.join();
         if (failure.get() != null) throw new AssertionError(failure.get());
+        return totalGrowth.sum();
     }
 
     @Test
@@ -127,10 +132,11 @@ public class TestMutableASHVectors extends RandomizedTest {
             var encoded = fixed(ash, data);
             var growing = new MutableASHVectors(ash, SMALL_PAGE_BYTES);
             long emptyBytes = growing.ramBytesUsed();
-            addAll(growing, data, 8);
+            long reportedGrowth = addAll(growing, data, 8);
             assertEquals(data.size(), growing.count());
             assertTrue(growing.pageCount() > 10);
             assertTrue(growing.ramBytesUsed() > emptyBytes);
+            assertEquals("bits=" + bits, growing.ramBytesUsed() - emptyBytes, reportedGrowth);
             // Every vector's code landed at its own ordinal, as encoding it alone gives it.
             var stored = new AsymmetricHashing.QuantizedVector[data.size()];
             for (int i = 0; i < data.size(); i++) {
@@ -258,5 +264,49 @@ public class TestMutableASHVectors extends RandomizedTest {
         // Any other ordinal outside the store is still rejected.
         assertThrows(IndexOutOfBoundsException.class, () -> store.snapshot(new int[]{-1}));
         assertThrows(IndexOutOfBoundsException.class, () -> store.snapshot(new int[]{300}));
+    }
+
+    @Test
+    public void retainedByteGrowthTracksPagesAndTableExpansion() throws Exception {
+        var data = vectors(64, 41);
+        for (int bits : new int[]{1, 2, 4}) {
+            var ash = model(data, AsymmetricHashing.ITQ, bits);
+            var ashVectors = new MutableASHVectors(ash, SMALL_PAGE_BYTES);
+            MutableCompressedVectors<VectorFloat<?>> vectors = ashVectors;
+            int perPage = ashVectors.vectorsPerPage();
+            assertTrue(perPage >= 2);
+
+            // Initial allocation creates page 0.
+            long before = vectors.ramBytesUsed();
+            long singlePageGrowth = vectors.encodeAndSet(0, data.get(0));
+            assertTrue(singlePageGrowth > 0);
+            assertEquals(vectors.ramBytesUsed() - before, singlePageGrowth);
+
+            // Subsequent writes in the same page and overwrites reuse storage.
+            before = vectors.ramBytesUsed();
+            assertEquals(0, vectors.setZero(1));
+            assertEquals(0, vectors.encodeAndSet(perPage - 1, data.get(1)));
+            assertEquals(0, vectors.encodeAndSet(0, data.get(2)));
+            assertEquals(0, vectors.setZero(0));
+            assertEquals(before, vectors.ramBytesUsed());
+
+            // Crossing a page boundary allocates one new page.
+            before = vectors.ramBytesUsed();
+            long nextPageGrowth = vectors.encodeAndSet(perPage, data.get(3));
+            assertEquals(singlePageGrowth, nextPageGrowth);
+            assertEquals(vectors.ramBytesUsed() - before, nextPageGrowth);
+
+            // Sparse write beyond initial 4-slot page table allocates intervening pages and expands the table.
+            before = vectors.ramBytesUsed();
+            long sparseGrowth = vectors.setZero(perPage * 10);
+            assertTrue(sparseGrowth > 9L * singlePageGrowth);
+            assertEquals(vectors.ramBytesUsed() - before, sparseGrowth);
+
+            // Writing into an intervening page allocated by the sparse write returns zero.
+            before = vectors.ramBytesUsed();
+            assertEquals(0, vectors.encodeAndSet(perPage * 5, data.get(4)));
+            assertEquals(0, vectors.setZero(perPage));
+            assertEquals(before, vectors.ramBytesUsed());
+        }
     }
 }

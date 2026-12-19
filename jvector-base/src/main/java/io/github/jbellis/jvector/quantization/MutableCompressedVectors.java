@@ -25,8 +25,11 @@ public interface MutableCompressedVectors<T> extends CompressedVectors {
      *
      * @param ordinal the ordinal to set
      * @param vector the vector to encode and set
+     * @return the estimated increase in retained vector storage attributable to this invocation, in bytes.
+     *         Returns {@code 0} when existing storage is reused. Excludes temporary encoding buffers and
+     *         unrelated changes to shared compressor memory.
      */
-    void encodeAndSet(int ordinal, T vector);
+    long encodeAndSet(int ordinal, T vector);
 
     /**
      * Set the vector at the given ordinal to zero.
@@ -35,6 +38,9 @@ public interface MutableCompressedVectors<T> extends CompressedVectors {
      * neither encoded nor set to zero.
      *
      * @param ordinal the ordinal to set
+     * @return the estimated increase in retained vector storage attributable to this invocation, in bytes.
+     *         Returns {@code 0} when existing storage is reused. Excludes temporary encoding buffers and
+     *         unrelated changes to shared compressor memory.
      */
-    void setZero(int ordinal);
+    long setZero(int ordinal);
 }
