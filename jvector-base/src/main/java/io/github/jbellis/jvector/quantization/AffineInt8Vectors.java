@@ -92,20 +92,27 @@ public final class AffineInt8Vectors implements MutableCompressedVectors<VectorF
         return growth;
     }
 
-    /** Stores an already quantized vector at {@code ordinal}. */
-    public void set(int ordinal, AffineInt8Quantization.Encoded encoded) {
+    /**
+     * Stores an already quantized vector at {@code ordinal}.
+     *
+     * @return the estimated increase in retained vector storage attributable to this invocation, in bytes,
+     *         as {@link #encodeAndSet} reports it. Returns {@code 0} when existing storage is reused.
+     */
+    public long set(int ordinal, AffineInt8Quantization.Encoded encoded) {
         if (encoded.row.length != rowBytes) {
             throw new IllegalArgumentException("row length " + encoded.row.length + " != " + rowBytes);
         }
         if (ordinal < 0) throw new IllegalArgumentException("negative ordinal " + ordinal);
         int chunk = ordinal >>> CHUNK_SHIFT;
         byte[][] c = chunks;
+        long growth = 0;
         if (chunk >= c.length || c[chunk] == null) {
-            grow(chunk);
+            growth = grow(chunk);
             c = chunks;
         }
         System.arraycopy(encoded.row, 0, c[chunk], (ordinal & CHUNK_MASK) * rowBytes, rowBytes);
         count.accumulateAndGet(ordinal + 1, Math::max);
+        return growth;
     }
 
     @Override

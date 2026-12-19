@@ -398,6 +398,64 @@ public class TestAffineInt8Vectors extends RandomizedTest {
         assertEquals(before, vectors.ramBytesUsed());
     }
 
+    /** {@link AffineInt8Vectors#set} reports the same retained growth as {@link AffineInt8Vectors#encodeAndSet}. */
+    @Test
+    public void testSetRetainedByteGrowth() {
+        int dimension = 24;
+        var data = vectors(16, dimension, 1);
+        var quantization = quantization(data, dimension, VectorSimilarityFunction.DOT_PRODUCT);
+        var vectors = new AffineInt8Vectors(quantization);
+        var rows = new AffineInt8Quantization.Encoded[8];
+        for (int i = 0; i < rows.length; i++) rows[i] = quantization.encode(data.get(i));
+
+        // A new chunk allocation is the retained byte delta, and matches encodeAndSet on a fresh store.
+        var viaEncode = new AffineInt8Vectors(quantization);
+        long before = vectors.ramBytesUsed();
+        long singleChunkGrowth = vectors.set(0, rows[0]);
+        assertTrue(singleChunkGrowth > 0);
+        assertEquals(viaEncode.encodeAndSet(0, data.get(0)), singleChunkGrowth);
+        assertEquals(vectors.ramBytesUsed() - before, singleChunkGrowth);
+        assertRow(vectors, 0, rows[0]);
+
+        // Writes into that chunk, including an overwrite, reuse its storage.
+        before = vectors.ramBytesUsed();
+        assertEquals(0, vectors.set(1, rows[1]));
+        assertEquals(0, vectors.set(1023, rows[2]));
+        assertEquals(0, vectors.set(0, rows[3]));
+        assertEquals(before, vectors.ramBytesUsed());
+        assertRow(vectors, 0, rows[3]);
+        assertRow(vectors, 1, rows[1]);
+        assertRow(vectors, 1023, rows[2]);
+
+        // The next chunk is a new allocation of the same size.
+        before = vectors.ramBytesUsed();
+        long nextChunkGrowth = vectors.set(1024, rows[4]);
+        assertEquals(singleChunkGrowth, nextChunkGrowth);
+        assertEquals(vectors.ramBytesUsed() - before, nextChunkGrowth);
+        assertRow(vectors, 1024, rows[4]);
+
+        // A sparse ordinal past the initial 16-chunk array allocates the gap and expands the array.
+        before = vectors.ramBytesUsed();
+        long sparseGrowth = vectors.set(20 * 1024, rows[5]);
+        assertTrue(sparseGrowth > 19L * singleChunkGrowth);
+        assertEquals(vectors.ramBytesUsed() - before, sparseGrowth);
+        assertRow(vectors, 20 * 1024, rows[5]);
+
+        // A chunk the sparse write already allocated, and an overwrite, add nothing.
+        before = vectors.ramBytesUsed();
+        assertEquals(0, vectors.set(10 * 1024, rows[6]));
+        assertEquals(0, vectors.set(1024, rows[7]));
+        assertEquals(before, vectors.ramBytesUsed());
+        assertRow(vectors, 10 * 1024, rows[6]);
+        assertRow(vectors, 1024, rows[7]);
+    }
+
+    private static void assertRow(AffineInt8Vectors vectors, int ordinal, AffineInt8Quantization.Encoded encoded) {
+        byte[] row = new byte[encoded.row.length];
+        vectors.getRow(ordinal, row, 0);
+        assertArrayEquals(encoded.row, row);
+    }
+
     /** Vectors added from many threads, past several chunk growths, are all stored as a single thread stores them. */
     @Test
     public void testConcurrentInserts() {

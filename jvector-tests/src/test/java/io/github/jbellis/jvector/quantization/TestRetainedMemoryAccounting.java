@@ -493,8 +493,9 @@ public class TestRetainedMemoryAccounting {
                 for (int ordinal : new int[]{0, 1, 1023, 1024, 1500, 3000, 20000, 10000, 0}) {
                     long before = vectors.ramBytesUsed();
                     if (ordinal == 1) {
-                        rows.set(ordinal, encoded);
-                        assertEquals(before, vectors.ramBytesUsed());
+                        long growth = rows.set(ordinal, encoded);
+                        assertEquals(vectors.ramBytesUsed() - before, growth);
+                        assertEquals(0, growth);
                     } else {
                         long growth = (ordinal == 1500 || ordinal == 20000)
                                 ? vectors.setZero(ordinal)

@@ -8,6 +8,12 @@ type is part of the JVM method descriptor, so binaries compiled against the old
 signatures can fail with `NoSuchMethodError`. Calls that ignore the result need
 no source changes.
 
+Recompile callers of `AffineInt8Vectors.set(int, AffineInt8Quantization.Encoded)`.
+It now returns `long` instead of `void`, the same growth `encodeAndSet` reports:
+the estimated bytes of vector storage the call added, or zero when the write
+reuses existing storage. Calls that ignore the result need no source changes.
+Binaries compiled against the old signature can fail with `NoSuchMethodError`.
+
 If you implement `MutableCompressedVectors`, update both signatures and return
 the estimated number of bytes of vector storage the call added. Return zero
 when the write reuses existing storage. Exclude temporary encoding buffers and
