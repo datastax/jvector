@@ -1507,7 +1507,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         float evictScore = Float.POSITIVE_INFINITY;
         for (int i = 0; i < farther.count; i++) {
             float s = farther.scores[i];
-            if (s < evictScore && addedSf.similarityTo(farther.nodes[i]) > VamanaDiversityProvider.diversityThreshold(s, alpha)) {
+            if (s < evictScore && addedSf.similarityTo(farther.nodes[i]) > VamanaDiversityProvider.diversityThreshold(s, alpha, scoreProvider)) {
                 evict = farther.nodes[i];
                 evictScore = s;
             }

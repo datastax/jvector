@@ -22,20 +22,37 @@ import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.BitSet;
 import io.github.jbellis.jvector.util.DocIdSetIterator;
+import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 import static java.lang.Math.min;
 
 public class VamanaDiversityProvider implements DiversityProvider {
+    /** System property enabling single-pass pruning at {@link #alpha} instead of multi-pass relaxation from 1.0. */
+    public static final String SINGLE_PASS_PROPERTY = "jvector.diversity.singlePass";
+
     /** the diversity threshold; 1.0 is equivalent to HNSW; Vamana uses 1.2 or more */
     public final float alpha;
 
     /** used to compute diversity */
     public final BuildScoreProvider scoreProvider;
 
+    private final boolean singlePass;
+    private final VectorSimilarityFunction vsf;
+    private final ByteVectorSimilarityFunction bvsf;
+
     /** Create a new diversity provider */
     public VamanaDiversityProvider(BuildScoreProvider scoreProvider, float alpha) {
+        this(scoreProvider, alpha, Boolean.getBoolean(SINGLE_PASS_PROPERTY));
+    }
+
+    /** Create a new diversity provider, optionally pruning in a single pass at {@code alpha}. */
+    public VamanaDiversityProvider(BuildScoreProvider scoreProvider, float alpha, boolean singlePass) {
         this.scoreProvider = scoreProvider;
         this.alpha = alpha;
+        this.singlePass = singlePass;
+        this.vsf = scoreProvider.similarityFunction();
+        this.bvsf = scoreProvider.byteSimilarityFunction();
     }
 
     /**
@@ -52,9 +69,9 @@ public class VamanaDiversityProvider implements DiversityProvider {
         int nSelected = diverseBefore;
         double shortEdges = Double.NaN;
         // add diverse candidates, gradually increasing alpha to the threshold
-        // (so that the nearest candidates are prioritized)
-        float currentAlpha = 1.0f;
-        while (currentAlpha <= alpha + 1E-6 && nSelected < maxDegree) {
+        // (so that the nearest candidates are prioritized), unless singlePass is set
+        float currentAlpha = singlePass ? alpha : 1.0f;
+        while (nSelected < maxDegree) {
             for (int i = diverseBefore; i < neighbors.size() && nSelected < maxDegree; i++) {
                 if (selected.get(i)) {
                     continue;
@@ -75,28 +92,67 @@ public class VamanaDiversityProvider implements DiversityProvider {
                 shortEdges = nSelected / (float) maxDegree;
             }
 
-            currentAlpha += 0.2f;
+            if (!(currentAlpha < alpha - 1e-6f)) {
+                break;
+            }
+            currentAlpha = min(alpha, currentAlpha + 0.2f);
         }
         return shortEdges;
     }
 
     /**
-     * The similarity to a selected neighbor above which a candidate scoring {@code score} is pruned. Alpha above 1
-     * always loosens the test: a score of at least 0 is multiplied by alpha, as before, and a negative one is divided
-     * by it. When the score and that similarity have the same sign this is RobustPrune; with mixed signs the
-     * candidate is pruned, at every alpha, only if its score is the negative one. Public so the compactor can share it.
+     * The similarity to a selected neighbor above which a candidate scoring {@code score} is pruned under
+     * {@link VectorSimilarityFunction#DOT_PRODUCT}. Public so tests and callers without a provider can share it.
      */
     @VisibleForTesting
     public static float diversityThreshold(float score, float alpha) {
-        return score >= 0 ? score * alpha : score / alpha;
+        return diversityThreshold(score, alpha, VectorSimilarityFunction.DOT_PRODUCT, null);
+    }
+
+    /** Metric-aware diversity threshold for float similarity {@code vsf} (defaults to {@code DOT_PRODUCT} if null). */
+    public static float diversityThreshold(float score, float alpha, VectorSimilarityFunction vsf) {
+        return diversityThreshold(score, alpha, vsf, null);
+    }
+
+    /** Metric-aware diversity threshold for {@code scoreProvider} (float or int8 similarity). */
+    public static float diversityThreshold(float score, float alpha, BuildScoreProvider scoreProvider) {
+        return diversityThreshold(score, alpha, scoreProvider.similarityFunction(), scoreProvider.byteSimilarityFunction());
+    }
+
+    private static float diversityThreshold(float score, float alpha,
+                                            VectorSimilarityFunction vsf, ByteVectorSimilarityFunction bvsf) {
+        if (!(alpha > 1.0f) || Float.isNaN(score)) {
+            return score;
+        }
+        if (vsf == VectorSimilarityFunction.EUCLIDEAN || bvsf == ByteVectorSimilarityFunction.EUCLIDEAN) {
+            return (score > 0.0f && score < 1.0f)
+                    ? score / (score + (1.0f - score) / (alpha * alpha))
+                    : score;
+        }
+        if (bvsf == ByteVectorSimilarityFunction.DOT_PRODUCT) {
+            if (score >= 1.0f) {
+                return 1.0f + (score - 1.0f) * alpha;
+            }
+            return score > 0.0f ? score / (score + (1.0f - score) / alpha) : score;
+        }
+        if (vsf == VectorSimilarityFunction.COSINE || bvsf == ByteVectorSimilarityFunction.COSINE) {
+            return score < 1.0f ? score + (1.0f - 1.0f / (alpha * alpha)) * (1.0f - score) : score;
+        }
+        // DOT_PRODUCT (or unspecified): [0, 1] maps to unit-sphere chord distance; outside [0, 1] is non-unit dot
+        if (score < 0.0f) {
+            return score / alpha;
+        }
+        return score <= 1.0f
+                ? score + (1.0f - 1.0f / (alpha * alpha)) * (1.0f - score)
+                : score * alpha;
     }
 
     // is the candidate node with the given score closer to the base node than it is to any of the
     // already-selected neighbors
-    private static boolean isDiverse(int node, float score, NodeArray others, ScoreFunction sf, BitSet selected, float alpha) {
+    private boolean isDiverse(int node, float score, NodeArray others, ScoreFunction sf, BitSet selected, float alpha) {
         assert others.size() > 0;
 
-        float threshold = diversityThreshold(score, alpha);
+        float threshold = diversityThreshold(score, alpha, vsf, bvsf);
         for (int i = selected.nextSetBit(0); i != DocIdSetIterator.NO_MORE_DOCS; i = selected.nextSetBit(i + 1)) {
             int otherNode = others.getNode(i);
             if (node == otherNode) {

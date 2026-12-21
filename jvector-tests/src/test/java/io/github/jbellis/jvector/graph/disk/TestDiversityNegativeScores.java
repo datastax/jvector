@@ -21,11 +21,13 @@ import com.carrotsearch.randomizedtesting.annotations.ThreadLeakScope;
 import io.github.jbellis.jvector.TestUtil;
 import io.github.jbellis.jvector.disk.SimpleMappedReader;
 import io.github.jbellis.jvector.graph.GraphSearcher;
+import io.github.jbellis.jvector.graph.ListRandomAccessByteVectorValues;
 import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.NodeArray;
 import io.github.jbellis.jvector.graph.diversity.VamanaDiversityProvider;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.util.FixedBitSet;
+import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -50,14 +52,13 @@ import static org.junit.Assert.assertTrue;
 /**
  * The diversity test prunes a candidate when an already-selected neighbor scores above
  * {@link VamanaDiversityProvider#diversityThreshold}. Alpha above 1 must loosen that test for negative scores
- * (DOT_PRODUCT on vectors that are not unit length) as it does for positive ones, leave it exactly as it was for
- * scores of at least 0, and the graph builder's and the compactor's providers must agree.
+ * (DOT_PRODUCT on vectors that are not unit length) as it does for positive ones, apply unit-sphere chord distance on [0, 1] while preserving score * alpha above 1, and the graph builder's and the compactor's providers must agree.
  */
 @ThreadLeakScope(ThreadLeakScope.Scope.NONE)
 public class TestDiversityNegativeScores extends RandomizedTest {
     private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
     private static final VectorSimilarityFunction DOT = VectorSimilarityFunction.DOT_PRODUCT;
-    private static final float[] ALPHAS = {1.0f, 1.2f, 1.4f, 2.0f};
+    private static final float[] ALPHAS = {1.0f, 1.2f, 1.3f, 1.4f, 2.0f};
 
     private Path testDirectory;
 
@@ -72,18 +73,24 @@ public class TestDiversityNegativeScores extends RandomizedTest {
     }
 
     @Test
-    public void thresholdIsUnchangedForNonNegativeScores() {
-        var scores = new ArrayList<>(List.of(0.0f, -0.0f, Float.MIN_VALUE, 1e-30f, 0.5f, 1.0f, 3.0f, 1e30f,
-                                             Float.MAX_VALUE, Float.POSITIVE_INFINITY));
+    public void thresholdIsUnchangedAboveUnitAndBoundedOnUnitInterval() {
+        var aboveUnit = new ArrayList<>(List.of(3.0f, 1e30f, Float.MAX_VALUE, Float.POSITIVE_INFINITY));
+        var unitScores = new ArrayList<>(List.of(0.0f, -0.0f, Float.MIN_VALUE, 1e-30f, 0.5f, 0.9f, 1.0f));
         for (int i = 0; i < 10_000; i++) {
-            scores.add(getRandom().nextFloat());
-            scores.add(getRandom().nextFloat() * 1000);
+            unitScores.add(getRandom().nextFloat());
+            aboveUnit.add(1.0001f + getRandom().nextFloat() * 1000);
         }
         for (float alpha : ALPHAS) {
-            for (float score : scores) {
+            for (float score : aboveUnit) {
+                float expected = alpha == 1.0f ? score : score * alpha;
                 assertEquals("score " + score + ", alpha " + alpha,
-                             Float.floatToRawIntBits(score * alpha),
+                             Float.floatToRawIntBits(expected),
                              Float.floatToRawIntBits(diversityThreshold(score, alpha)));
+            }
+            for (float score : unitScores) {
+                float th = diversityThreshold(score, alpha);
+                assertTrue("unit score " + score + ", alpha " + alpha + " -> " + th, th >= score && th <= 1.0f);
+                assertEquals(th, diversityThreshold(score, alpha, VectorSimilarityFunction.COSINE), 0.0f);
             }
             assertTrue(Float.isNaN(diversityThreshold(Float.NaN, alpha)));
         }
@@ -187,10 +194,10 @@ public class TestDiversityNegativeScores extends RandomizedTest {
     /**
      * Random vectors at three scales (unit length; lengths up to 3, which mixes signs; lengths 3 to 10, mostly
      * negative scores against a far base): both providers select the same neighbors, and on unit vectors the
-     * selection equals the old rule's.
+     * selection matches exact chord-distance RobustPrune.
      */
     @Test
-    public void providersAgreeAndUnitVectorsAreUnchanged() throws IOException {
+    public void providersAgreeAndUnitVectorsMatchChordRule() throws IOException {
         int n = 60;
         int dimension = 8;
         for (int scale = 0; scale < 3; scale++) {
@@ -208,7 +215,7 @@ public class TestDiversityNegativeScores extends RandomizedTest {
                             String context = "scale " + scale + ", base " + base + ", degree " + maxDegree + ", alpha " + alpha;
                             assertEquals(context, new TreeSet<>(fromBuilder), new TreeSet<>(fromCompactor));
                             if (scale == 0) {
-                                assertEquals(context, new TreeSet<>(oldRule(vectors, base, candidates, maxDegree, alpha)),
+                                assertEquals(context, new TreeSet<>(chordRule(vectors, base, candidates, maxDegree, alpha)),
                                              new TreeSet<>(fromBuilder));
                             }
                         }
@@ -270,6 +277,68 @@ public class TestDiversityNegativeScores extends RandomizedTest {
             }
         }
         return result;
+    }
+
+    /** Exact distance-domain RobustPrune on unit vectors (squared chord distance d^2 = 4(1 - s)). */
+    private static List<Integer> chordRule(List<VectorFloat<?>> vectors, int base, int[] candidates, int maxDegree, float alpha) {
+        boolean[] selected = new boolean[candidates.length];
+        var result = new ArrayList<Integer>();
+        for (float a = 1.0f; ; a = Math.min(alpha, a + 0.2f)) {
+            for (int i = 0; i < candidates.length && result.size() < maxDegree; i++) {
+                if (selected[i]) continue;
+                float score = DOT.compare(vectors.get(base), vectors.get(candidates[i]));
+                float threshold = a <= 1.0f ? score : score + (1.0f - 1.0f / (a * a)) * (1.0f - score);
+                boolean diverse = true;
+                for (int s : result) {
+                    if (DOT.compare(vectors.get(candidates[i]), vectors.get(s)) > threshold) {
+                        diverse = false;
+                        break;
+                    }
+                }
+                if (diverse) {
+                    selected[i] = true;
+                    result.add(candidates[i]);
+                }
+            }
+            if (!(a < alpha - 1e-6f) || result.size() >= maxDegree) break;
+        }
+        return result;
+    }
+
+    @Test
+    public void euclideanScaleInvarianceByteThresholdsAndSinglePass() {
+        // EUCLIDEAN threshold must match d^2(u, c) < d^2(p, c) / alpha^2 across arbitrary coordinate scales
+        for (float d2 : new float[] {1e-4f, 0.25f, 1.0f, 9.0f, 1e4f}) {
+            float s = 1.0f / (1.0f + d2);
+            float th = diversityThreshold(s, 1.2f, VectorSimilarityFunction.EUCLIDEAN);
+            float expected = 1.0f / (1.0f + d2 / 1.44f);
+            assertEquals("d2=" + d2, expected, th, 1e-6f);
+        }
+        // Byte DOT_PRODUCT: continuous at orthogonal score = 1.0 (dot = 0)
+        var byteRavv = new ListRandomAccessByteVectorValues(List.of(), 2);
+        var byteDotBsp = BuildScoreProvider.byteVectorScoreProvider(byteRavv, ByteVectorSimilarityFunction.DOT_PRODUCT);
+        assertEquals(1.0f, diversityThreshold(1.0f, 1.2f, byteDotBsp), 0.0f);
+        assertEquals(1.0f + 100.0f * 1.2f, diversityThreshold(101.0f, 1.2f, byteDotBsp), 1e-5f);
+        assertEquals(1.0f / (1.0f + 4.0f / 1.2f), diversityThreshold(0.2f, 1.2f, byteDotBsp), 1e-6f);
+
+        // Non-multiple alpha (1.3f) reaches 1.3f in multi-pass, and singlePass runs directly at alpha
+        // Let base=(0,0), c1=(0.45f, 0), c2=(2.25f, 0): d(0,2)=2.25, d(1,2)=1.80 -> ratio = 2.25/1.80 = 1.25 (between 1.2 and 1.3!)
+        var vecs = List.of(vector(0, 0), vector(0.45f, 0), vector(2.25f, 0));
+        var ravv = new ListRandomAccessVectorValues(vecs, 2);
+        var bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        var neighbors = new NodeArray(2);
+        neighbors.addInOrder(1, VectorSimilarityFunction.EUCLIDEAN.compare(vecs.get(0), vecs.get(1)));
+        neighbors.addInOrder(2, VectorSimilarityFunction.EUCLIDEAN.compare(vecs.get(0), vecs.get(2)));
+
+        for (boolean single : new boolean[] {false, true}) {
+            var s12 = new FixedBitSet(2);
+            new VamanaDiversityProvider(bsp, 1.2f, single).retainDiverse(neighbors, 2, 0, s12);
+            assertTrue(!s12.get(1)); // ratio 1.25 > 1.2 -> pruned at 1.2
+
+            var s13 = new FixedBitSet(2);
+            new VamanaDiversityProvider(bsp, 1.3f, single).retainDiverse(neighbors, 2, 0, s13);
+            assertTrue(s13.get(1)); // ratio 1.25 <= 1.3 -> kept at 1.3 (previously skipped by +0.2f step!)
+        }
     }
 
     /** The rule before this change, `sim > score * alpha`, with the same passes as the providers. */

@@ -40,13 +40,19 @@ final class CompactVamanaDiversityProvider {
      * used to compute diversity
      */
     public final VectorSimilarityFunction vsf;
+    private final boolean singlePass;
 
     /**
      * Create a new diversity provider
      */
     public CompactVamanaDiversityProvider(VectorSimilarityFunction vsf, float alpha) {
+        this(vsf, alpha, Boolean.getBoolean(VamanaDiversityProvider.SINGLE_PASS_PROPERTY));
+    }
+
+    public CompactVamanaDiversityProvider(VectorSimilarityFunction vsf, float alpha, boolean singlePass) {
         this.vsf = vsf;
         this.alpha = alpha;
+        this.singlePass = singlePass;
     }
 
     // candidates whose vector the gather step already holds (decoded wide codes)
@@ -84,8 +90,8 @@ final class CompactVamanaDiversityProvider {
 
         // add diverse candidates, gradually increasing alpha to the threshold
         // (so that the nearest candidates are prioritized)
-        float currentAlpha = 1.0f;
-        while (currentAlpha <= alpha + 1E-6 && nSelected < maxDegree) {
+        float currentAlpha = singlePass ? alpha : 1.0f;
+        while (nSelected < maxDegree) {
             for (int i = 0; i < orderSize && nSelected < maxDegree; i++) {
                 int ci = order[i];
                 int cSrc = candSrc[ci];
@@ -109,7 +115,10 @@ final class CompactVamanaDiversityProvider {
                 }
             }
 
-            currentAlpha += DIVERSITY_ALPHA_STEP;
+            if (!(currentAlpha < alpha - 1e-6f)) {
+                break;
+            }
+            currentAlpha = min(alpha, currentAlpha + DIVERSITY_ALPHA_STEP);
         }
     }
 
@@ -118,8 +127,8 @@ final class CompactVamanaDiversityProvider {
      * than to any already-selected neighbor, using {@link VamanaDiversityProvider#diversityThreshold}.
      */
     private boolean isDiverse(OnDiskGraphIndex.View cView, int cNode, VectorFloat<?> cVec, float cScore, float alpha, SelectedVecCache selectedCache) {
-        // the same sign-aware threshold as the graph builder's
-        float threshold = VamanaDiversityProvider.diversityThreshold(cScore, alpha);
+        // the same metric-aware threshold as the graph builder's
+        float threshold = VamanaDiversityProvider.diversityThreshold(cScore, alpha, vsf);
         for (int j = 0; j < selectedCache.size; j++) {
             if (selectedCache.views[j] == cView && selectedCache.nodes[j] == cNode) {
                 return false; // already selected; don't add a duplicate

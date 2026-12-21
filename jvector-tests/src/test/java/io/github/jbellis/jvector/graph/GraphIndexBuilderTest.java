@@ -915,6 +915,16 @@ public class GraphIndexBuilderTest extends LuceneTestCase {
         public void beginDiversityPrune() {
             delegate.beginDiversityPrune();
         }
+
+        @Override
+        public VectorSimilarityFunction similarityFunction() {
+            return delegate.similarityFunction();
+        }
+
+        @Override
+        public io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction byteSimilarityFunction() {
+            return delegate.byteSimilarityFunction();
+        }
     }
 
     /** Whether a walk in layer 0 from {@code start} reaches any node of {@code targets}. */

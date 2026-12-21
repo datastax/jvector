@@ -38,6 +38,7 @@ import io.github.jbellis.jvector.example.util.CompressorParameters;
 import io.github.jbellis.jvector.example.util.OnDiskGraphIndexCache;
 import io.github.jbellis.jvector.management.GraphIndexBuilderConfig;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
+import io.github.jbellis.jvector.graph.diversity.VamanaDiversityProvider;
 import io.github.jbellis.jvector.graph.GraphSearcher;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.disk.*;
@@ -247,8 +248,9 @@ public class Grid {
 
     /** A streaming build's graph and codes depend on how it started and on its insert threads; empty otherwise. */
     private static String streamingIdentity(BuildConfig build) {
-        return build.streaming ? ":streaming:cold" + Objects.requireNonNullElse(build.coldStartSize, 0)
-                + ":inserts" + GraphBuilderFactory.constructionThreads(build) : "";
+        return (build.streaming ? ":streaming:cold" + Objects.requireNonNullElse(build.coldStartSize, 0)
+                + ":inserts" + GraphBuilderFactory.constructionThreads(build) : "")
+                + (Boolean.getBoolean(VamanaDiversityProvider.SINGLE_PASS_PROPERTY) ? ":singlePass" : "");
     }
 
     private static boolean hasFusedScoring(Set<FeatureId> features) {
