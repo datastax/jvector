@@ -27,6 +27,7 @@ import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.Accountable;
 import io.github.jbellis.jvector.util.CallerBatchProcessor;
 import io.github.jbellis.jvector.util.BlasThreads;
+import io.github.jbellis.jvector.util.LinearAlgebra;
 import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
@@ -68,7 +69,7 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
     static final long TRAINING_SEED = 103;
 
     /** ITQ iterations. */
-    private static final int TRAINING_ITERS = 25;
+    static final int TRAINING_ITERS = 25;
 
     /** Default number of stored bits per projected dimension. */
     private static final int DEFAULT_BITS_PER_DIMENSION = 2;
@@ -556,12 +557,14 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
         // C=1 uses the same sample for its mean and learned projection.
         // Sample selection preserves ITQ's existing RNG sequence.
         final Random rng = new Random(TRAINING_SEED);
+        // Training matrices live in this implementation's buffers; see ASHTraining.TrainingData.
+        final LinearAlgebra linearAlgebra = LinearAlgebra.getInstance();
         VectorFloat<?>[] landmarks;
         ASHTraining.TrainingData trainingData = null;
         double meanSquaredNorm;
         if (landmarkCount == 1) {
             ASHTraining.SingleLandmarkTraining prepared = ASHTraining.prepareSingleLandmarkTraining(
-                    ravvCopy, originalDim, rng, optimizer == ITQ);
+                    linearAlgebra, ravvCopy, originalDim, rng, optimizer == ITQ);
             landmarks = new VectorFloat<?>[]{prepared.landmark};
             trainingData = prepared.trainingData;
             meanSquaredNorm = prepared.meanSquaredNorm;
@@ -590,11 +593,13 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
                 mu.copyFrom(packed, c * originalDim, 0, originalDim);
                 landmarks[c] = mu;
             }
-            if (optimizer == ITQ) trainingData = ASHTraining.prepareTrainingData(points, landmarks, originalDim, rng);
+            if (optimizer == ITQ) {
+                trainingData = ASHTraining.prepareTrainingData(linearAlgebra, points, landmarks, originalDim, rng);
+            }
         }
 
         StiefelTransform stiefelTransform = optimizer == RANDOM
-                ? ASHTraining.runWithoutTraining(originalDim, quantizedDim, rng)
+                ? ASHTraining.runWithoutTraining(linearAlgebra, originalDim, quantizedDim, rng)
                 : ASHTraining.runItqTrainer(trainingData, quantizedDim, bitsPerDimension, rng, TRAINING_ITERS);
 
         LandmarkProjections lp =

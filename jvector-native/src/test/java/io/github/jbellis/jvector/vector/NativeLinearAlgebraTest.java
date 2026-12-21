@@ -33,6 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -53,10 +54,7 @@ class NativeLinearAlgebraTest {
         return linearAlgebra;
     }
 
-    /**
-     * JVector prefers netlib's connector, which passes Java arrays in place, and uses FFM, which copies
-     * them, only where the connector does not load.
-     */
+    /** JVector prefers netlib's connector, and uses FFM only where the connector does not load. */
     @Test
     void jvectorPrefersTheConnectorAndOtherwiseUsesTheSystemLibraries() {
         nativeOrSkip();
@@ -86,7 +84,7 @@ class NativeLinearAlgebraTest {
         assertFalse(linearAlgebra.description().contains("JNI"), linearAlgebra.description());
         // The fallback still computes: 2x2 identity times B is B.
         double[] c = new double[4];
-        linearAlgebra.dgemm("N", "N", 2, 2, 2, 1.0, new double[] {1, 0, 0, 1}, 2, new double[] {1, 2, 3, 4}, 2, 0.0, c, 2);
+        dgemm(linearAlgebra, "N", "N", 2, 2, 2, 1.0, new double[] {1, 0, 0, 1}, 2, new double[] {1, 2, 3, 4}, 2, 0.0, c, 2);
         assertEquals(3.0, c[2]);
     }
 
@@ -114,38 +112,38 @@ class NativeLinearAlgebraTest {
         int m = 12, n = 9, k = 10, rank = 9;
         var out = new java.util.ArrayList<Double>();
         double[] a = doubles(random, m * k), b = doubles(random, k * n), c = doubles(random, m * n);
-        linearAlgebra.dgemm("N", "T", m, n, k, 1.0, a, m, doubles(random, n * k), n, 0.5, c, m);
-        linearAlgebra.dgemm("T", "N", m, n, k, 1.0, doubles(random, k * m), k, b, k, 1.0, c, m);
+        dgemm(linearAlgebra, "N", "T", m, n, k, 1.0, a, m, doubles(random, n * k), n, 0.5, c, m);
+        dgemm(linearAlgebra, "T", "N", m, n, k, 1.0, doubles(random, k * m), k, b, k, 1.0, c, m);
         for (double v : c) out.add(v);
         float[] fc = new float[m * n];
-        linearAlgebra.sgemm("N", "N", m, n, k, 1f, floats(random, m * k), m, floats(random, k * n), k, 0f, fc, m);
+        sgemm(linearAlgebra, "N", "N", m, n, k, 1f, floats(random, m * k), m, floats(random, k * n), k, 0f, fc, m);
         for (float v : fc) out.add((double) v);
         double[] sym = new double[n * n];
-        linearAlgebra.dsyrk("U", "T", n, m, 1.0, doubles(random, m * n), m, 0.0, sym, n);
+        dsyrk(linearAlgebra, "U", "T", n, m, 1.0, doubles(random, m * n), m, 0.0, sym, n);
         double[] y = new double[n];
-        linearAlgebra.dsymv("U", n, 1.0, sym, n, doubles(random, n), 1, 0.0, y, 1);
+        dsymv(linearAlgebra, "U", n, 1.0, sym, n, doubles(random, n), 1, 0.0, y, 1);
         for (double v : sym) out.add(v);
         for (double v : y) out.add(v);
         double[] s = new double[rank], u = new double[m * rank], vt = new double[rank * n], query = new double[1];
         int[] iwork = new int[8 * rank];
         var info = new intW(0);
         double[] input = doubles(random, m * n);
-        linearAlgebra.dgesdd("S", m, n, input.clone(), m, s, u, m, vt, rank, query, -1, iwork, info);
-        linearAlgebra.dgesdd("S", m, n, input, m, s, u, m, vt, rank, new double[(int) query[0]], (int) query[0], iwork, info);
+        dgesdd(linearAlgebra, "S", m, n, input.clone(), m, s, u, m, vt, rank, query, -1, iwork, info);
+        dgesdd(linearAlgebra, "S", m, n, input, m, s, u, m, vt, rank, new double[(int) query[0]], (int) query[0], iwork, info);
         out.add((double) info.val);
         for (double[] values : new double[][] {s, u, vt}) for (double v : values) out.add(v);
         float[] fs = new float[rank], fu = new float[m * rank], fvt = new float[rank * n], fquery = new float[1];
         float[] finput = floats(random, m * n);
-        linearAlgebra.sgesdd("S", m, n, finput.clone(), m, fs, fu, m, fvt, rank, fquery, -1, iwork, info);
-        linearAlgebra.sgesdd("S", m, n, finput, m, fs, fu, m, fvt, rank, new float[(int) fquery[0]], (int) fquery[0], iwork, info);
+        sgesdd(linearAlgebra, "S", m, n, finput.clone(), m, fs, fu, m, fvt, rank, fquery, -1, iwork, info);
+        sgesdd(linearAlgebra, "S", m, n, finput, m, fs, fu, m, fvt, rank, new float[(int) fquery[0]], (int) fquery[0], iwork, info);
         out.add((double) info.val);
         for (float[] values : new float[][] {fs, fu, fvt}) for (float v : values) out.add((double) v);
         double[] w = new double[n];
         int[] iquery = new int[1];
-        linearAlgebra.dsyevd("V", "U", n, sym.clone(), n, w, query, -1, iquery, -1, info);
+        dsyevd(linearAlgebra, "V", "U", n, sym.clone(), n, w, query, -1, iquery, -1, info);
         double[] work = new double[(int) query[0]];
         int[] iw = new int[iquery[0]];
-        linearAlgebra.dsyevd("V", "U", n, sym, n, w, work, work.length, iw, iw.length, info);
+        dsyevd(linearAlgebra, "V", "U", n, sym, n, w, work, work.length, iw, iw.length, info);
         out.add((double) info.val);
         for (double v : w) out.add(v);
         for (double v : sym) out.add(v);
@@ -163,37 +161,58 @@ class NativeLinearAlgebraTest {
                 double[] a = doubles(random, lda * (ta.equals("N") ? k : m));
                 double[] b = doubles(random, ldb * (tb.equals("N") ? n : k));
                 double[] expected = doubles(random, m * n), actual = expected.clone();
-                JAVA.dgemm(ta, tb, m, n, k, 1.5, a, lda, b, ldb, 0.5, expected, m);
-                linearAlgebra.dgemm(ta, tb, m, n, k, 1.5, a, lda, b, ldb, 0.5, actual, m);
+                dgemm(JAVA, ta, tb, m, n, k, 1.5, a, lda, b, ldb, 0.5, expected, m);
+                dgemm(linearAlgebra, ta, tb, m, n, k, 1.5, a, lda, b, ldb, 0.5, actual, m);
                 assertClose(expected, actual, 1e-12, "dgemm " + ta + tb);
             }
         }
     }
 
-    /** With beta 0 the output is not copied in, which is safe because BLAS does not read it: NaNs there vanish. */
+    /** Native buffers start zero-filled, read back what was written, and are passed to the library in place. */
     @Test
-    void outputsAreOverwrittenWhenBetaIsZero() {
+    void buffersAreNativeMemoryPassedInPlace() {
         var linearAlgebra = nativeOrSkip();
-        var random = new Random(3);
-        int m = 6, n = 4, k = 5;
-        double[] a = doubles(random, m * k), b = doubles(random, k * n), x = doubles(random, n);
-        double[] expected = new double[m * n], actual = new double[m * n];
-        java.util.Arrays.fill(actual, Double.NaN);
-        JAVA.dgemm("N", "N", m, n, k, 1.0, a, m, b, k, 0.0, expected, m);
-        linearAlgebra.dgemm("N", "N", m, n, k, 1.0, a, m, b, k, 0.0, actual, m);
-        assertClose(expected, actual, 1e-12, "dgemm, beta 0");
+        try (var buffers = linearAlgebra.buffers()) {
+            var c = buffers.doubles(4);
+            for (int i = 0; i < c.length(); i++) assertEquals(0.0, c.get(i));
+            var floats = buffers.floats(3);
+            floats.set(2, 1.5f);
+            assertEquals(1.5f, floats.get(2));
+            var ints = buffers.ints(2);
+            ints.set(1, 7);
+            assertEquals(7, ints.get(1));
+            // C = I * B, written by the library into the caller's buffer.
+            linearAlgebra.dgemm("N", "N", 2, 2, 2, 1.0, buffers.doubles(new double[] {1, 0, 0, 1}), 2,
+                    buffers.doubles(new double[] {1, 2, 3, 4}), 2, 0.0, c, 2);
+            assertArrayEquals(new double[] {1, 2, 3, 4}, c.toArray());
+            double[] part = new double[2];
+            c.get(1, part, 0, 2);
+            assertArrayEquals(new double[] {2, 3}, part);
+        }
+    }
 
-        float[] fa = floats(random, m * k), fb = floats(random, k * n), fexpected = new float[m * n], factual = new float[m * n];
-        java.util.Arrays.fill(factual, Float.NaN);
-        JAVA.sgemm("N", "N", m, n, k, 1f, fa, m, fb, k, 0f, fexpected, m);
-        linearAlgebra.sgemm("N", "N", m, n, k, 1f, fa, m, fb, k, 0f, factual, m);
-        assertClose(fexpected, factual, 1e-5f, "sgemm, beta 0");
+    /** Closing a set twice is harmless; its buffers are unusable afterwards. */
+    @Test
+    void closingBuffersFreesThem() {
+        var linearAlgebra = nativeOrSkip();
+        var buffers = linearAlgebra.buffers();
+        var values = buffers.doubles(8);
+        buffers.close();
+        buffers.close();
+        assertThrows(IllegalStateException.class, () -> values.get(0));
+    }
 
-        double[] sym = doubles(random, n * n), yExpected = new double[n], yActual = new double[n];
-        java.util.Arrays.fill(yActual, Double.NaN);
-        JAVA.dsymv("U", n, 1.0, sym, n, x, 1, 0.0, yExpected, 1);
-        linearAlgebra.dsymv("U", n, 1.0, sym, n, x, 1, 0.0, yActual, 1);
-        assertClose(yExpected, yActual, 1e-12, "dsymv, beta 0");
+    /** A routine takes only buffers of its own implementation. */
+    @Test
+    void foreignBuffersAreRejected() {
+        var linearAlgebra = nativeOrSkip();
+        try (var mine = linearAlgebra.buffers(); var java = JAVA.buffers()) {
+            var a = mine.doubles(4);
+            assertThrows(IllegalArgumentException.class, () -> linearAlgebra.dgemm("N", "N", 2, 2, 2, 1.0, a, 2,
+                    java.doubles(4), 2, 0.0, mine.doubles(4), 2));
+            assertThrows(IllegalArgumentException.class, () -> JAVA.dgemm("N", "N", 2, 2, 2, 1.0, a, 2,
+                    java.doubles(4), 2, 0.0, java.doubles(4), 2));
+        }
     }
 
     @Test
@@ -207,8 +226,8 @@ class NativeLinearAlgebraTest {
                 float[] a = floats(random, lda * (ta.equals("N") ? k : m));
                 float[] b = floats(random, ldb * (tb.equals("N") ? n : k));
                 float[] expected = floats(random, m * n), actual = expected.clone();
-                JAVA.sgemm(ta, tb, m, n, k, 1.5f, a, lda, b, ldb, 0.5f, expected, m);
-                linearAlgebra.sgemm(ta, tb, m, n, k, 1.5f, a, lda, b, ldb, 0.5f, actual, m);
+                sgemm(JAVA, ta, tb, m, n, k, 1.5f, a, lda, b, ldb, 0.5f, expected, m);
+                sgemm(linearAlgebra, ta, tb, m, n, k, 1.5f, a, lda, b, ldb, 0.5f, actual, m);
                 assertClose(expected, actual, 1e-5f, "sgemm " + ta + tb);
             }
         }
@@ -224,8 +243,8 @@ class NativeLinearAlgebraTest {
                 int lda = trans.equals("N") ? n : k;
                 double[] a = doubles(random, lda * (trans.equals("N") ? k : n));
                 double[] expected = doubles(random, n * n), actual = expected.clone();
-                JAVA.dsyrk(uplo, trans, n, k, 1.0, a, lda, 0.25, expected, n);
-                linearAlgebra.dsyrk(uplo, trans, n, k, 1.0, a, lda, 0.25, actual, n);
+                dsyrk(JAVA, uplo, trans, n, k, 1.0, a, lda, 0.25, expected, n);
+                dsyrk(linearAlgebra, uplo, trans, n, k, 1.0, a, lda, 0.25, actual, n);
                 // Both triangles: the referenced one is computed, the other must be untouched.
                 assertClose(expected, actual, 1e-12, "dsyrk " + uplo + trans);
             }
@@ -240,8 +259,8 @@ class NativeLinearAlgebraTest {
         for (String uplo : new String[] {"U", "L"}) {
             double[] a = doubles(random, n * n), x = doubles(random, n);
             double[] expected = doubles(random, n), actual = expected.clone();
-            JAVA.dsymv(uplo, n, 2.0, a, n, x, 1, 0.5, expected, 1);
-            linearAlgebra.dsymv(uplo, n, 2.0, a, n, x, 1, 0.5, actual, 1);
+            dsymv(JAVA, uplo, n, 2.0, a, n, x, 1, 0.5, expected, 1);
+            dsymv(linearAlgebra, uplo, n, 2.0, a, n, x, 1, 0.5, actual, 1);
             assertClose(expected, actual, 1e-12, "dsymv " + uplo);
         }
     }
@@ -289,10 +308,10 @@ class NativeLinearAlgebraTest {
         int[] iwork = new int[8 * rank];
         double[] query = new double[1];
         var info = new intW(0);
-        linearAlgebra.dgesdd(job, m, n, a, m, s, u, ldu, vt, ldvt, query, -1, iwork, info);
+        dgesdd(linearAlgebra, job, m, n, a, m, s, u, ldu, vt, ldvt, query, -1, iwork, info);
         assertEquals(0, info.val, "workspace query");
         double[] work = new double[(int) query[0]];
-        linearAlgebra.dgesdd(job, m, n, a, m, s, u, ldu, vt, ldvt, work, work.length, iwork, info);
+        dgesdd(linearAlgebra, job, m, n, a, m, s, u, ldu, vt, ldvt, work, work.length, iwork, info);
         assertEquals(0, info.val, "decomposition");
         if (factors != null) {
             factors[0] = u;
@@ -313,10 +332,10 @@ class NativeLinearAlgebraTest {
             float[] s = new float[rank], u = new float[m * rank], vt = new float[rank * n], query = new float[1];
             int[] iwork = new int[8 * rank];
             var info = new intW(0);
-            implementations[r].sgesdd("S", m, n, input.clone(), m, s, u, m, vt, rank, query, -1, iwork, info);
+            sgesdd(implementations[r], "S", m, n, input.clone(), m, s, u, m, vt, rank, query, -1, iwork, info);
             assertEquals(0, info.val);
             float[] work = new float[(int) query[0]];
-            implementations[r].sgesdd("S", m, n, input.clone(), m, s, u, m, vt, rank, work, work.length, iwork, info);
+            sgesdd(implementations[r], "S", m, n, input.clone(), m, s, u, m, vt, rank, work, work.length, iwork, info);
             assertEquals(0, info.val);
             results[r] = s;
         }
@@ -403,11 +422,11 @@ class NativeLinearAlgebraTest {
         double[] w = new double[n], query = new double[1];
         int[] iquery = new int[1];
         var info = new intW(0);
-        linearAlgebra.dsyevd("V", uplo, n, a, n, w, query, -1, iquery, -1, info);
+        dsyevd(linearAlgebra, "V", uplo, n, a, n, w, query, -1, iquery, -1, info);
         assertEquals(0, info.val, "workspace query");
         double[] work = new double[(int) query[0]];
         int[] iwork = new int[iquery[0]];
-        linearAlgebra.dsyevd("V", uplo, n, a, n, w, work, work.length, iwork, iwork.length, info);
+        dsyevd(linearAlgebra, "V", uplo, n, a, n, w, work, work.length, iwork, iwork.length, info);
         assertEquals(0, info.val, "decomposition");
         return w;
     }
@@ -436,5 +455,123 @@ class NativeLinearAlgebraTest {
         for (int i = 0; i < expected.length; i++) {
             assertEquals(expected[i], actual[i], tolerance * Math.max(1f, Math.abs(expected[i])), label + " [" + i + "]");
         }
+    }
+
+    // The routines with Java arrays, as the checks above are written: each array is copied into a buffer of the
+    // implementation and back. Only tests copy; training keeps its matrices in buffers.
+
+    private static void dgemm(LinearAlgebra la, String transa, String transb, int m, int n, int k, double alpha,
+                              double[] a, int lda, double[] b, int ldb, double beta, double[] c, int ldc) {
+        try (var buffers = la.buffers()) {
+            var cs = buffers.doubles(c);
+            la.dgemm(transa, transb, m, n, k, alpha, buffers.doubles(a), lda, buffers.doubles(b), ldb, beta, cs, ldc);
+            back(cs, c);
+        }
+    }
+
+    private static void sgemm(LinearAlgebra la, String transa, String transb, int m, int n, int k, float alpha,
+                              float[] a, int lda, float[] b, int ldb, float beta, float[] c, int ldc) {
+        try (var buffers = la.buffers()) {
+            var cs = floats(buffers, c);
+            la.sgemm(transa, transb, m, n, k, alpha, floats(buffers, a), lda, floats(buffers, b), ldb, beta, cs, ldc);
+            back(cs, c);
+        }
+    }
+
+    private static void dsyrk(LinearAlgebra la, String uplo, String trans, int n, int k, double alpha, double[] a,
+                              int lda, double beta, double[] c, int ldc) {
+        try (var buffers = la.buffers()) {
+            var cs = buffers.doubles(c);
+            la.dsyrk(uplo, trans, n, k, alpha, buffers.doubles(a), lda, beta, cs, ldc);
+            back(cs, c);
+        }
+    }
+
+    private static void dsymv(LinearAlgebra la, String uplo, int n, double alpha, double[] a, int lda, double[] x,
+                              int incx, double beta, double[] y, int incy) {
+        try (var buffers = la.buffers()) {
+            var ys = buffers.doubles(y);
+            la.dsymv(uplo, n, alpha, buffers.doubles(a), lda, buffers.doubles(x), incx, beta, ys, incy);
+            back(ys, y);
+        }
+    }
+
+    private static void dgesdd(LinearAlgebra la, String jobz, int m, int n, double[] a, int lda, double[] s,
+                               double[] u, int ldu, double[] vt, int ldvt, double[] work, int lwork, int[] iwork,
+                               intW info) {
+        try (var buffers = la.buffers()) {
+            var as = buffers.doubles(a);
+            var ss = buffers.doubles(s);
+            var us = buffers.doubles(u);
+            var vts = buffers.doubles(vt);
+            var works = buffers.doubles(work);
+            var iworks = ints(buffers, iwork);
+            la.dgesdd(jobz, m, n, as, lda, ss, us, ldu, vts, ldvt, works, lwork, iworks, info);
+            back(as, a);
+            back(ss, s);
+            back(us, u);
+            back(vts, vt);
+            back(works, work);
+            back(iworks, iwork);
+        }
+    }
+
+    private static void sgesdd(LinearAlgebra la, String jobz, int m, int n, float[] a, int lda, float[] s,
+                               float[] u, int ldu, float[] vt, int ldvt, float[] work, int lwork, int[] iwork,
+                               intW info) {
+        try (var buffers = la.buffers()) {
+            var as = floats(buffers, a);
+            var ss = floats(buffers, s);
+            var us = floats(buffers, u);
+            var vts = floats(buffers, vt);
+            var works = floats(buffers, work);
+            var iworks = ints(buffers, iwork);
+            la.sgesdd(jobz, m, n, as, lda, ss, us, ldu, vts, ldvt, works, lwork, iworks, info);
+            back(as, a);
+            back(ss, s);
+            back(us, u);
+            back(vts, vt);
+            back(works, work);
+            back(iworks, iwork);
+        }
+    }
+
+    private static void dsyevd(LinearAlgebra la, String jobz, String uplo, int n, double[] a, int lda, double[] w,
+                               double[] work, int lwork, int[] iwork, int liwork, intW info) {
+        try (var buffers = la.buffers()) {
+            var as = buffers.doubles(a);
+            var ws = buffers.doubles(w);
+            var works = buffers.doubles(work);
+            var iworks = ints(buffers, iwork);
+            la.dsyevd(jobz, uplo, n, as, lda, ws, works, lwork, iworks, liwork, info);
+            back(as, a);
+            back(ws, w);
+            back(works, work);
+            back(iworks, iwork);
+        }
+    }
+
+    private static LinearAlgebra.Floats floats(LinearAlgebra.Buffers buffers, float[] values) {
+        var buffer = buffers.floats(values.length);
+        for (int i = 0; i < values.length; i++) buffer.set(i, values[i]);
+        return buffer;
+    }
+
+    private static LinearAlgebra.Ints ints(LinearAlgebra.Buffers buffers, int[] values) {
+        var buffer = buffers.ints(values.length);
+        for (int i = 0; i < values.length; i++) buffer.set(i, values[i]);
+        return buffer;
+    }
+
+    private static void back(LinearAlgebra.Doubles buffer, double[] array) {
+        buffer.get(0, array, 0, array.length);
+    }
+
+    private static void back(LinearAlgebra.Floats buffer, float[] array) {
+        for (int i = 0; i < array.length; i++) array[i] = buffer.get(i);
+    }
+
+    private static void back(LinearAlgebra.Ints buffer, int[] array) {
+        for (int i = 0; i < array.length; i++) array[i] = buffer.get(i);
     }
 }

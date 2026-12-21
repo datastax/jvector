@@ -80,45 +80,176 @@ final class NetlibLinearAlgebra implements LinearAlgebra {
         return "netlib (" + blas.getClass().getSimpleName() + ", " + lapack.getClass().getSimpleName() + ")";
     }
 
+    /** Buffers backed by Java arrays, which netlib takes as they are. */
     @Override
-    public void dgemm(String transa, String transb, int m, int n, int k, double alpha, double[] a, int lda,
-                      double[] b, int ldb, double beta, double[] c, int ldc) {
-        blas.dgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+    public Buffers buffers() {
+        return ArrayBuffers.INSTANCE;
     }
 
     @Override
-    public void sgemm(String transa, String transb, int m, int n, int k, float alpha, float[] a, int lda,
-                      float[] b, int ldb, float beta, float[] c, int ldc) {
-        blas.sgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+    public void dgemm(String transa, String transb, int m, int n, int k, double alpha, Doubles a, int lda,
+                      Doubles b, int ldb, double beta, Doubles c, int ldc) {
+        blas.dgemm(transa, transb, m, n, k, alpha, array(a), lda, array(b), ldb, beta, array(c), ldc);
     }
 
     @Override
-    public void dsyrk(String uplo, String trans, int n, int k, double alpha, double[] a, int lda,
-                      double beta, double[] c, int ldc) {
-        blas.dsyrk(uplo, trans, n, k, alpha, a, lda, beta, c, ldc);
+    public void sgemm(String transa, String transb, int m, int n, int k, float alpha, Floats a, int lda,
+                      Floats b, int ldb, float beta, Floats c, int ldc) {
+        blas.sgemm(transa, transb, m, n, k, alpha, array(a), lda, array(b), ldb, beta, array(c), ldc);
     }
 
     @Override
-    public void dsymv(String uplo, int n, double alpha, double[] a, int lda, double[] x, int incx,
-                      double beta, double[] y, int incy) {
-        blas.dsymv(uplo, n, alpha, a, lda, x, incx, beta, y, incy);
+    public void dsyrk(String uplo, String trans, int n, int k, double alpha, Doubles a, int lda,
+                      double beta, Doubles c, int ldc) {
+        blas.dsyrk(uplo, trans, n, k, alpha, array(a), lda, beta, array(c), ldc);
     }
 
     @Override
-    public void dgesdd(String jobz, int m, int n, double[] a, int lda, double[] s, double[] u, int ldu,
-                       double[] vt, int ldvt, double[] work, int lwork, int[] iwork, intW info) {
-        lapack.dgesdd(jobz, m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, iwork, info);
+    public void dsymv(String uplo, int n, double alpha, Doubles a, int lda, Doubles x, int incx,
+                      double beta, Doubles y, int incy) {
+        blas.dsymv(uplo, n, alpha, array(a), lda, array(x), incx, beta, array(y), incy);
     }
 
     @Override
-    public void sgesdd(String jobz, int m, int n, float[] a, int lda, float[] s, float[] u, int ldu,
-                       float[] vt, int ldvt, float[] work, int lwork, int[] iwork, intW info) {
-        lapack.sgesdd(jobz, m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, iwork, info);
+    public void dgesdd(String jobz, int m, int n, Doubles a, int lda, Doubles s, Doubles u, int ldu,
+                       Doubles vt, int ldvt, Doubles work, int lwork, Ints iwork, intW info) {
+        lapack.dgesdd(jobz, m, n, array(a), lda, array(s), array(u), ldu, array(vt), ldvt, array(work), lwork,
+                array(iwork), info);
     }
 
     @Override
-    public void dsyevd(String jobz, String uplo, int n, double[] a, int lda, double[] w, double[] work,
-                       int lwork, int[] iwork, int liwork, intW info) {
-        lapack.dsyevd(jobz, uplo, n, a, lda, w, work, lwork, iwork, liwork, info);
+    public void sgesdd(String jobz, int m, int n, Floats a, int lda, Floats s, Floats u, int ldu,
+                       Floats vt, int ldvt, Floats work, int lwork, Ints iwork, intW info) {
+        lapack.sgesdd(jobz, m, n, array(a), lda, array(s), array(u), ldu, array(vt), ldvt, array(work), lwork,
+                array(iwork), info);
+    }
+
+    @Override
+    public void dsyevd(String jobz, String uplo, int n, Doubles a, int lda, Doubles w, Doubles work,
+                       int lwork, Ints iwork, int liwork, intW info) {
+        lapack.dsyevd(jobz, uplo, n, array(a), lda, array(w), array(work), lwork, array(iwork), liwork, info);
+    }
+
+    private static double[] array(Doubles buffer) {
+        if (buffer instanceof ArrayDoubles) return ((ArrayDoubles) buffer).array;
+        throw foreign(buffer);
+    }
+
+    private static float[] array(Floats buffer) {
+        if (buffer instanceof ArrayFloats) return ((ArrayFloats) buffer).array;
+        throw foreign(buffer);
+    }
+
+    private static int[] array(Ints buffer) {
+        if (buffer instanceof ArrayInts) return ((ArrayInts) buffer).array;
+        throw foreign(buffer);
+    }
+
+    private static IllegalArgumentException foreign(Object buffer) {
+        return new IllegalArgumentException("Not a buffer of netlib's LinearAlgebra: "
+                + (buffer == null ? "null" : buffer.getClass().getName()));
+    }
+
+    /** Arrays need no freeing, so one stateless set serves every caller. */
+    private static final class ArrayBuffers implements Buffers {
+        static final ArrayBuffers INSTANCE = new ArrayBuffers();
+
+        @Override
+        public Doubles doubles(int length) {
+            return new ArrayDoubles(new double[length]);
+        }
+
+        @Override
+        public Floats floats(int length) {
+            return new ArrayFloats(new float[length]);
+        }
+
+        @Override
+        public Ints ints(int length) {
+            return new ArrayInts(new int[length]);
+        }
+
+        @Override
+        public void close() {
+        }
+    }
+
+    private static final class ArrayDoubles implements Doubles {
+        final double[] array;
+
+        ArrayDoubles(double[] array) {
+            this.array = array;
+        }
+
+        @Override
+        public int length() {
+            return array.length;
+        }
+
+        @Override
+        public double get(int index) {
+            return array[index];
+        }
+
+        @Override
+        public void set(int index, double value) {
+            array[index] = value;
+        }
+
+        @Override
+        public void get(int index, double[] destination, int offset, int count) {
+            System.arraycopy(array, index, destination, offset, count);
+        }
+
+        @Override
+        public void set(int index, double[] source, int offset, int count) {
+            System.arraycopy(source, offset, array, index, count);
+        }
+    }
+
+    private static final class ArrayFloats implements Floats {
+        final float[] array;
+
+        ArrayFloats(float[] array) {
+            this.array = array;
+        }
+
+        @Override
+        public int length() {
+            return array.length;
+        }
+
+        @Override
+        public float get(int index) {
+            return array[index];
+        }
+
+        @Override
+        public void set(int index, float value) {
+            array[index] = value;
+        }
+    }
+
+    private static final class ArrayInts implements Ints {
+        final int[] array;
+
+        ArrayInts(int[] array) {
+            this.array = array;
+        }
+
+        @Override
+        public int length() {
+            return array.length;
+        }
+
+        @Override
+        public int get(int index) {
+            return array[index];
+        }
+
+        @Override
+        public void set(int index, int value) {
+            array[index] = value;
+        }
     }
 }

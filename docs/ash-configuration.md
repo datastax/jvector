@@ -301,10 +301,12 @@ call them once per JVM, in this order:
 2. **The system libraries through FFM**, on Java 22 and later with
    `jvector-native`, where the connector cannot load: on older distributions
    such as Ubuntu 20.04 (glibc 2.31) and 22.04 (2.35). Same routines in the same
-   libraries and bit-identical results, but every array is copied into native
-   memory and back, so training takes longer (2.1-2.5x as long as through the
-   connector, measured with OpenBLAS on 24 and 48 cores) and needs native memory
-   the size of the copied arrays.
+   libraries and bit-identical models. Training keeps its matrices in native
+   memory for their whole lifetime and passes them to the libraries in place, so
+   nothing is copied; the memory they take moves from the Java heap to native
+   memory (Native Memory Tracking's "Other" category). The largest is the
+   training sample, rows x dimensions doubles (20 x D rows, so 8 x 20 x D^2
+   bytes: about 1.5 GB for 3072 dimensions), freed once it is projected.
 3. **netlib's pure-Java implementation**, when the system libraries are missing.
 
 | Runtime | glibc 2.34+, system libraries found | Older glibc, system libraries found | System libraries not found |
