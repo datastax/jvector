@@ -16,7 +16,9 @@
 package io.github.jbellis.jvector.util;
 
 import dev.ludovic.netlib.blas.BLAS;
+import dev.ludovic.netlib.blas.JavaBLAS;
 import dev.ludovic.netlib.blas.NativeBLAS;
+import dev.ludovic.netlib.lapack.JavaLAPACK;
 import dev.ludovic.netlib.lapack.LAPACK;
 import dev.ludovic.netlib.lapack.NativeLAPACK;
 import org.netlib.util.intW;
@@ -46,17 +48,34 @@ final class NetlibLinearAlgebra implements LinearAlgebra {
      * libraries in place. Otherwise jvector-native's implementation when it provides one, which reaches
      * the same libraries through FFM where the connector's prebuilt binary cannot load (it needs
      * glibc 2.34); it returns null when native access is denied, and netlib's pure-Java implementation when the system
-     * libraries are missing. Otherwise netlib chooses, as before.
+     * libraries are missing. Otherwise netlib chooses, as before. A native library is used only if it
+     * passes {@link LinearAlgebraSelfCheck}; one that does not is replaced by netlib's pure-Java
+     * implementation.
      */
     private static LinearAlgebra choose() {
         LinearAlgebra chosen = connector();
+        boolean library = chosen != null;
         if (chosen == null) {
             try {
                 chosen = (LinearAlgebra) Class.forName(NATIVE).getMethod("create").invoke(null);
+                library = chosen != null && chosen.getClass().getName().equals(NATIVE);
             } catch (ClassNotFoundException e) {
                 // Before Java 22, or without jvector-native on the class path.
             } catch (ReflectiveOperationException | LinkageError e) {
                 LOG.warning("Native BLAS and LAPACK through FFM are unavailable: " + e);
+            }
+        }
+        if (library) {
+            long start = System.nanoTime();
+            String failure = LinearAlgebraSelfCheck.failure(chosen);
+            LOG.fine("BLAS self-check of " + chosen.description() + " took "
+                    + (System.nanoTime() - start) / 1_000_000 + " ms");
+            if (failure != null) {
+                LOG.warning("ASH training will not use " + chosen.description() + ": a multithreaded matrix product "
+                        + "returned a wrong result in JVector's self-check (" + failure + "). Using netlib's "
+                        + "pure-Java implementation, which is slower. OpenBLAS 0.3.8, as Ubuntu 20.04 ships it, has "
+                        + "been seen to do this; a newer OpenBLAS, or MKL, avoids it.");
+                chosen = new NetlibLinearAlgebra(JavaBLAS.getInstance(), JavaLAPACK.getInstance());
             }
         }
         if (chosen == null) {

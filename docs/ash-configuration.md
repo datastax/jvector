@@ -309,6 +309,17 @@ call them once per JVM, in this order:
    bytes: about 1.5 GB for 3072 dimensions), freed once it is projected.
 3. **netlib's pure-Java implementation**, when the system libraries are missing.
 
+Before using a native library, JVector checks it once per JVM: it multiplies
+192 x 192 matrices on as many threads as training uses (`dgemm` and `sgemm`,
+plain and transposed, three times each) and compares every element with a
+product computed in Java. This takes about 100 ms. A library that returns a
+wrong product is not used: JVector logs a warning naming the failed product and
+trains with netlib's pure-Java implementation instead. Some library builds
+return wrong results only when they split a product across threads, and a
+wrong result that is finite would otherwise produce a wrong model without any
+error. OpenBLAS 0.3.8, the version Ubuntu 20.04 ships, has been seen to do this;
+a newer OpenBLAS, or MKL, avoids it.
+
 | Runtime | glibc 2.34+, system libraries found | Older glibc, system libraries found | System libraries not found |
 | --- | --- | --- | --- |
 | Java 22+ with `jvector-native` | netlib's JNI connector | The system libraries through FFM | netlib's pure-Java implementation |
