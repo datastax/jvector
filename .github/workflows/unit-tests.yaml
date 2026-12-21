@@ -134,7 +134,7 @@ jobs:
           path: "**/target/surefire-reports/**"
 
   # ASH training calls the system libblas.so.3 and liblapack.so.3 through netlib's JNI connector, or on
-  # Java 22 and later, where the connector cannot load, through libjvector's JNI entry points (else FFM).
+  # Java 22 and later, where the connector cannot load, through FFM.
   # The jobs above have neither library, so they test netlib's Java fallback; this job runs the suite
   # with the native provider against each supported native library.
   blas-backends:
@@ -188,9 +188,8 @@ jobs:
           expected=$([ "${{ matrix.blas }}" = openblas-pthread ] && echo 0 || echo 1)
           echo "NativeBlasThreadsTest skipped $skipped, expected $expected"
           [ "$skipped" = "$expected" ]
-          # Training uses netlib's connector here, which loads on this runner's glibc; libjvector's JNI
-          # and FFM paths, used where it cannot load, must each have been compared with Java and bit for
-          # bit with it.
+          # Training uses netlib's connector here, which loads on this runner's glibc; the FFM path, used
+          # where it cannot load, must have been compared with Java and bit for bit with it.
           report=jvector-native/target/surefire-reports/TEST-io.github.jbellis.jvector.vector.NativeLinearAlgebraTest.xml
           skipped=$(grep -c '<skipped' "$report" || true)
           echo "NativeLinearAlgebraTest skipped $skipped, expected 0"

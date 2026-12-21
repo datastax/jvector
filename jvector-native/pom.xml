@@ -216,10 +216,6 @@
                                         <argument>${native.crossarch}</argument>
                                         <argument>${native.onednn}</argument>
                                     </arguments>
-                                    <environmentVariables>
-                                        <!-- The JDK running Maven provides jni.h for the BLAS and LAPACK JNI entry points. -->
-                                        <JVECTOR_JAVA_HOME>${java.home}</JVECTOR_JAVA_HOME>
-                                    </environmentVariables>
                                     <skip>false</skip>
                                     <workingDirectory>${project.basedir}/src/main/native/src/</workingDirectory>
                                 </configuration>

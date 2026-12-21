@@ -43,9 +43,6 @@ fi
 
 REQUIRED_SYMBOLS=(
   jvector_supports_abi
-  Java_io_github_jbellis_jvector_vector_NativeBlasJni_version
-  Java_io_github_jbellis_jvector_vector_NativeBlasJni_dgemm
-  Java_io_github_jbellis_jvector_vector_NativeBlasJni_dgesdd
   jvector_simd_get_active_isa
   jvector_simd_get_max_isa_env
   dot_product_f32

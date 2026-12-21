@@ -298,22 +298,18 @@ call them once per JVM, in this order:
 
 1. **netlib's JNI connector**, when both its BLAS and its LAPACK load. Its
    prebuilt binaries need glibc 2.34 or later.
-2. **libjvector's JNI entry points**, on Java 22 and later with `jvector-native`,
-   where the connector cannot load: on older distributions such as Ubuntu 20.04
-   (glibc 2.31) and 22.04 (2.35). They call the same Fortran routines in the same
-   libraries the same way, with the Java arrays passed in place, so training is
-   as fast as through the connector and produces bit-identical results.
-   libjvector needs only glibc 2.17.
-3. **The system libraries through FFM**, where libjvector does not load either
-   (for example on a platform it is not built for). Same routines and results,
-   but every array is copied into native memory and back, so training takes
-   longer (1.7-2.1x as long, measured on 48 cores with OpenBLAS) and needs native
-   memory the size of the copied arrays.
-4. **netlib's pure-Java implementation**, when the system libraries are missing.
+2. **The system libraries through FFM**, on Java 22 and later with
+   `jvector-native`, where the connector cannot load: on older distributions
+   such as Ubuntu 20.04 (glibc 2.31) and 22.04 (2.35). Same routines in the same
+   libraries and bit-identical results, but every array is copied into native
+   memory and back, so training takes longer (2.1-2.5x as long as through the
+   connector, measured with OpenBLAS on 24 and 48 cores) and needs native memory
+   the size of the copied arrays.
+3. **netlib's pure-Java implementation**, when the system libraries are missing.
 
 | Runtime | glibc 2.34+, system libraries found | Older glibc, system libraries found | System libraries not found |
 | --- | --- | --- | --- |
-| Java 22+ with `jvector-native` | netlib's JNI connector | libjvector's JNI entry points | netlib's pure-Java implementation |
+| Java 22+ with `jvector-native` | netlib's JNI connector | The system libraries through FFM | netlib's pure-Java implementation |
 | Java 11-21, or Java 22+ without `jvector-native` or with native access denied | netlib's JNI connector | netlib's pure-Java implementation | netlib's pure-Java implementation |
 
 Where the connector cannot load, netlib logs `Failed to load implementation

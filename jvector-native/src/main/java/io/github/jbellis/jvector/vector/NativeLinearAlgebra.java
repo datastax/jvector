@@ -44,20 +44,14 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  * connector does not load. The libraries are opened and the routines found through FFM, which needs no
  * particular glibc.
  *
- * <p>Where libjvector loads, the routines are called through its JNI entry points ({@link NativeBlasJni}),
- * as the connector calls them: each Java array is pinned with {@code GetPrimitiveArrayCritical} and passed
- * in place, with no copy, while the thread stays in native code, so safepoints do not wait for the call.
- * FFM has no equivalent: it passes Java arrays in place only in a critical downcall, which keeps the
- * thread in Java and holds up every safepoint, and every thread stopped for one, until the routine
- * returns, which for a large product or decomposition takes seconds.</p>
- *
- * <p>Where libjvector does not load (an unsupported platform, or a library from an older JVector release),
- * the routines are called through ordinary FFM downcalls, which take native memory: each call copies the
- * arrays the routine reads into a confined arena and copies back the ones it writes. Arrays a routine
- * only writes, workspaces, C and y when beta is 0, and every matrix in a workspace query are allocated
- * without being copied. The copies run on the calling thread while the library computes on all of its
- * threads: measured on 48 cores with OpenBLAS, ASH training took 1.7-2.1x as long as with the arrays
- * passed in place, and peak native memory rose from about 40 MB to as much as 2.3 GB.</p>
+ * <p>The routines are called through ordinary FFM downcalls, which take native memory. FFM passes Java arrays
+ * in place only in a critical downcall, which keeps the thread in Java and holds up every safepoint, and every
+ * thread stopped for one, until the routine returns, which for a large product or decomposition takes seconds.
+ * So each call copies the arrays the routine reads into a confined arena and copies back the ones it writes.
+ * Arrays a routine only writes, workspaces, C and y when beta is 0, and every matrix in a workspace query are
+ * allocated without being copied. The copies run on the calling thread while the library computes on all of
+ * its threads: measured with OpenBLAS on openai-3072-1m, ASH training took 2.1x (48 cores) to 2.5x (24 cores)
+ * as long as through the connector, and peak native memory rose from about 20-40 MB to 2.2-2.3 GB.</p>
  *
  * <p>Unlike the connector, each option letter is followed by its hidden length, which gfortran's
  * calling convention requires.</p>
@@ -69,22 +63,10 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     private static final String[] ROUTINES = {"dgemm_", "sgemm_", "dsyrk_", "dsymv_", "dgesdd_", "sgesdd_", "dsyevd_"};
 
     private final String description;
-    // Through libjvector's JNI entry points, with the Java arrays in place; otherwise through FFM, with copies.
-    private final boolean jni;
-    // The routines' addresses, for the JNI entry points, in ROUTINES order.
-    private final long dgemmAt, sgemmAt, dsyrkAt, dsymvAt, dgesddAt, sgesddAt, dsyevdAt;
     private final MethodHandle dgemm, sgemm, dsyrk, dsymv, dgesdd, sgesdd, dsyevd;
 
-    private NativeLinearAlgebra(String description, boolean jni, MemorySegment[] symbols, MethodHandle[] handles) {
+    private NativeLinearAlgebra(String description, MethodHandle[] handles) {
         this.description = description;
-        this.jni = jni;
-        dgemmAt = symbols[0].address();
-        sgemmAt = symbols[1].address();
-        dsyrkAt = symbols[2].address();
-        dsymvAt = symbols[3].address();
-        dgesddAt = symbols[4].address();
-        sgesddAt = symbols[5].address();
-        dsyevdAt = symbols[6].address();
         dgemm = handles[0];
         sgemm = handles[1];
         dsyrk = handles[2];
@@ -107,15 +89,6 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     }
 
     static LinearAlgebra create(String blasLibrary, String lapackLibrary) {
-        return create(blasLibrary, lapackLibrary, NativeBlasJni.available());
-    }
-
-    /**
-     * As {@link #create()}, calling through libjvector's JNI entry points when {@code jni} is set and libjvector
-     * provides them, else through FFM.
-     */
-    static LinearAlgebra create(String blasLibrary, String lapackLibrary, boolean jni) {
-        jni = jni && NativeBlasJni.available(); // loads libjvector, which binds the entry points
         try {
             var blas = SymbolLookup.libraryLookup(blasLibrary, Arena.global());
             var lapack = SymbolLookup.libraryLookup(lapackLibrary, Arena.global());
@@ -135,7 +108,7 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
                     downcall(symbols[6], 11, 2),
             };
             String name = blasLibrary.equals(lapackLibrary) ? blasLibrary : blasLibrary + " and " + lapackLibrary;
-            return new NativeLinearAlgebra((jni ? "libjvector JNI (" : "FFM (") + name + ")", jni, symbols, handles);
+            return new NativeLinearAlgebra("FFM (" + name + ")", handles);
         } catch (IllegalCallerException e) {
             // Native access is denied (--illegal-native-access=deny, or a named module not granted it).
             LOG.fine("Native access is denied (" + e.getMessage() + "); BLAS and LAPACK go through netlib.");
@@ -183,10 +156,6 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     @Override
     public void dgemm(String transa, String transb, int m, int n, int k, double alpha, double[] a, int lda,
                       double[] b, int ldb, double beta, double[] c, int ldc) {
-        if (jni) {
-            NativeBlasJni.dgemm(dgemmAt, letter(transa), letter(transb), m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
-            return;
-        }
         try (var arena = Arena.ofConfined()) {
             var cs = beta == 0 ? uncopied(arena, c) : in(arena, c); // BLAS does not read C when beta is 0
             dgemm.invokeExact(letter(arena, transa), letter(arena, transb), of(arena, m), of(arena, n), of(arena, k),
@@ -201,10 +170,6 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     @Override
     public void sgemm(String transa, String transb, int m, int n, int k, float alpha, float[] a, int lda,
                       float[] b, int ldb, float beta, float[] c, int ldc) {
-        if (jni) {
-            NativeBlasJni.sgemm(sgemmAt, letter(transa), letter(transb), m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
-            return;
-        }
         try (var arena = Arena.ofConfined()) {
             var cs = beta == 0 ? uncopied(arena, c) : in(arena, c); // BLAS does not read C when beta is 0
             sgemm.invokeExact(letter(arena, transa), letter(arena, transb), of(arena, m), of(arena, n), of(arena, k),
@@ -219,10 +184,6 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     @Override
     public void dsyrk(String uplo, String trans, int n, int k, double alpha, double[] a, int lda,
                       double beta, double[] c, int ldc) {
-        if (jni) {
-            NativeBlasJni.dsyrk(dsyrkAt, letter(uplo), letter(trans), n, k, alpha, a, lda, beta, c, ldc);
-            return;
-        }
         try (var arena = Arena.ofConfined()) {
             // C is copied in whatever beta is: the triangle the routine does not reference must come back unchanged.
             var cs = in(arena, c);
@@ -237,10 +198,6 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     @Override
     public void dsymv(String uplo, int n, double alpha, double[] a, int lda, double[] x, int incx,
                       double beta, double[] y, int incy) {
-        if (jni) {
-            NativeBlasJni.dsymv(dsymvAt, letter(uplo), n, alpha, a, lda, x, incx, beta, y, incy);
-            return;
-        }
         try (var arena = Arena.ofConfined()) {
             var ys = beta == 0 ? uncopied(arena, y) : in(arena, y); // BLAS does not read y when beta is 0
             dsymv.invokeExact(letter(arena, uplo), of(arena, n), of(arena, alpha), in(arena, a), of(arena, lda),
@@ -254,10 +211,6 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     @Override
     public void dgesdd(String jobz, int m, int n, double[] a, int lda, double[] s, double[] u, int ldu,
                        double[] vt, int ldvt, double[] work, int lwork, int[] iwork, intW info) {
-        if (jni) {
-            info.val = NativeBlasJni.dgesdd(dgesddAt, letter(jobz), m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, iwork);
-            return;
-        }
         try (var arena = Arena.ofConfined()) {
             // A workspace query reads no matrix, so it gets placeholders. Otherwise S, U and VT are outputs only, and
             // A comes back only when JOBZ = 'O' stores U or VT in it; for other jobs LAPACK leaves it undefined.
@@ -287,10 +240,6 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     @Override
     public void sgesdd(String jobz, int m, int n, float[] a, int lda, float[] s, float[] u, int ldu,
                        float[] vt, int ldvt, float[] work, int lwork, int[] iwork, intW info) {
-        if (jni) {
-            info.val = NativeBlasJni.sgesdd(sgesddAt, letter(jobz), m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, iwork);
-            return;
-        }
         try (var arena = Arena.ofConfined()) {
             // A workspace query reads no matrix, so it gets placeholders. Otherwise S, U and VT are outputs only, and
             // A comes back only when JOBZ = 'O' stores U or VT in it; for other jobs LAPACK leaves it undefined.
@@ -320,10 +269,6 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     @Override
     public void dsyevd(String jobz, String uplo, int n, double[] a, int lda, double[] w, double[] work,
                        int lwork, int[] iwork, int liwork, intW info) {
-        if (jni) {
-            info.val = NativeBlasJni.dsyevd(dsyevdAt, letter(jobz), letter(uplo), n, a, lda, w, work, lwork, iwork, liwork);
-            return;
-        }
         try (var arena = Arena.ofConfined()) {
             // A workspace query reads no matrix, so it gets placeholders. Otherwise W is an output only, and A, read
             // and overwritten, comes back holding the eigenvectors.
@@ -346,13 +291,9 @@ public final class NativeLinearAlgebra implements LinearAlgebra {
     }
 
     /** A Fortran option letter: one character, no terminator; its length is passed separately. */
-    private static byte letter(String option) {
-        if (option.length() != 1) throw new IllegalArgumentException("Expected one option letter, got \"" + option + "\"");
-        return (byte) option.charAt(0);
-    }
-
     private static MemorySegment letter(Arena arena, String option) {
-        return arena.allocateFrom(JAVA_BYTE, letter(option));
+        if (option.length() != 1) throw new IllegalArgumentException("Expected one option letter, got \"" + option + "\"");
+        return arena.allocateFrom(JAVA_BYTE, (byte) option.charAt(0));
     }
 
     private static MemorySegment of(Arena arena, int value) {

@@ -44,9 +44,8 @@ final class NetlibLinearAlgebra implements LinearAlgebra {
     /**
      * netlib's JNI connector when both its BLAS and LAPACK load: it passes Java arrays to the system
      * libraries in place. Otherwise jvector-native's implementation when it provides one, which reaches
-     * the same libraries where the connector's prebuilt binary cannot load (it needs glibc 2.34),
-     * through libjvector's JNI entry points (arrays in place) or else FFM (arrays copied); it returns
-     * null when native access is denied, and netlib's pure-Java implementation when the system
+     * the same libraries through FFM where the connector's prebuilt binary cannot load (it needs
+     * glibc 2.34); it returns null when native access is denied, and netlib's pure-Java implementation when the system
      * libraries are missing. Otherwise netlib chooses, as before.
      */
     private static LinearAlgebra choose() {

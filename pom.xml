@@ -209,8 +209,7 @@
         </dependency>
         <!-- BLAS and LAPACK for ASH training: netlib's JNI connector to the system library, and its pure-Java
              implementation. On Java 22 and later, where the connector cannot load (glibc older than 2.34),
-             jvector-native calls the system library itself (LinearAlgebra): through libjvector's JNI entry
-             points, else through FFM. -->
+             jvector-native calls the system library through FFM (LinearAlgebra). -->
         <dependency>
             <groupId>dev.ludovic.netlib</groupId>
             <artifactId>blas</artifactId>

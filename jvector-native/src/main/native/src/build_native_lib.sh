@@ -84,18 +84,6 @@ MODULE_ROOT="${REPO_ROOT}/jvector-native"
 # up from there instead of from src/main/resources/.
 RESOURCES_DIR="${MODULE_ROOT}/target/meson-build"
 
-# The JDK whose include/ directory provides jni.h for the BLAS and LAPACK JNI entry points. Maven passes the JDK
-# running the build as JVECTOR_JAVA_HOME; otherwise JAVA_HOME, else the JDK that javac on PATH belongs to.
-JDK_HOME="${JVECTOR_JAVA_HOME:-${JAVA_HOME:-}}"
-if [ -z "${JDK_HOME}" ] && command -v javac &> /dev/null; then
-  JDK_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
-fi
-if [ ! -f "${JDK_HOME}/include/jni.h" ]; then
-  echo "ERROR: no JDK with include/jni.h found (JVECTOR_JAVA_HOME='${JVECTOR_JAVA_HOME:-}', JAVA_HOME='${JAVA_HOME:-}');"
-  echo "       set JAVA_HOME to a JDK."
-  exit 1
-fi
-
 if [ "$1" == "--auto-install-deps" ] ; then AUTO_INSTALL_DEPS=true ; shift ; fi
 info "AUTO_INSTALL_DEPS=%s\n" "${AUTO_INSTALL_DEPS}"
 
@@ -218,7 +206,7 @@ build_native() {
 
   announce_start "${BUILD_DIR}" "the native library for ${ARCH}" "a few minutes"
   local started=${SECONDS}
-  setup_if_needed "${BUILD_DIR}" "${NATIVE_DIR}" "${cross_options[@]}" --buildtype="${BUILDTYPE}" -Djdk_home="${JDK_HOME}"
+  setup_if_needed "${BUILD_DIR}" "${NATIVE_DIR}" "${cross_options[@]}" --buildtype="${BUILDTYPE}"
   run_step "${BUILD_DIR}.compile.log" meson compile -C "${BUILD_DIR}"
 
   # The versioned .so (e.g. libjvector.so.0.1.0) is the real file; symlinks point to it.
