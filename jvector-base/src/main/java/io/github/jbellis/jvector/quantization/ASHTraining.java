@@ -18,6 +18,7 @@ package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.util.BlasThreads;
+import io.github.jbellis.jvector.util.LinearAlgebra;
 import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorUtilSupport;
@@ -26,8 +27,6 @@ import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
-import dev.ludovic.netlib.blas.BLAS;
-import dev.ludovic.netlib.lapack.LAPACK;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Random;
@@ -69,46 +68,69 @@ final class ASHTraining {
      * @throws IllegalArgumentException if {@code d <= 0 or d > D}
      * @throws RuntimeException if the native SVD fails
      */
-    static AsymmetricHashing.StiefelTransform runWithoutTraining(int D, int d, Random rng) {
+    static AsymmetricHashing.StiefelTransform runWithoutTraining(LinearAlgebra linearAlgebra, int D, int d, Random rng) {
         try (var blas = BlasThreads.singleUnlessLimited()) {
-            return randomTransform(D, d, rng);
+            return randomTransform(linearAlgebra, D, d, rng);
         }
     }
 
-    static AsymmetricHashing.StiefelTransform randomTransform(int D, int d, Random rng) {
+    static AsymmetricHashing.StiefelTransform randomTransform(LinearAlgebra linearAlgebra, int D, int d, Random rng) {
         if (d <= 0 || d > D) {
             throw new IllegalArgumentException("Invalid d=" + d + " for D=" + D);
         }
 
-        // gData is interpreted as a [D x d] column-major matrix by LAPACK.
-        double[] gData = new double[D * d];
-        for (int i = 0; i < gData.length; i++) {
-            gData[i] = rng.nextGaussian();
-        }
+        try (var buffers = linearAlgebra.buffers()) {
+            // gData is interpreted as a [D x d] column-major matrix by LAPACK.
+            LinearAlgebra.Doubles gData = buffers.doubles(Math.multiplyExact(D, d));
+            for (int i = 0; i < gData.length(); i++) {
+                gData.set(i, rng.nextGaussian());
+            }
 
-        double[] wData = orthogonalize(gData, D, d);
-        RealMatrix W = new Array2DRowRealMatrix(deserializeColumnMajor(wData, D, d), false);
-        return new AsymmetricHashing.StiefelTransform(W);
+            LinearAlgebra.Doubles wData = orthogonalize(linearAlgebra, buffers, gData, D, d);
+            RealMatrix W = new Array2DRowRealMatrix(deserializeColumnMajor(wData, D, d), false);
+            return new AsymmetricHashing.StiefelTransform(W);
+        }
     }
 
     // ---------------------------------------------------------------------
     // Training of projection matrix
     // ---------------------------------------------------------------------
 
-    /** Sampled, normalized residuals in the column-major layout consumed by LAPACK. */
-    static final class TrainingData {
-        final double[] xCol;
+    /**
+     * Sampled, normalized residuals in the column-major layout consumed by LAPACK, in a buffer of the
+     * {@link LinearAlgebra} that trains on them. The ITQ trainer frees it as soon as it has projected it;
+     * closing it again has no effect.
+     */
+    static final class TrainingData implements AutoCloseable {
+        final LinearAlgebra linearAlgebra;
+        final LinearAlgebra.Doubles xCol;
         final int rows;
         final int columns;
+        private final LinearAlgebra.Buffers buffers;
 
-        TrainingData(double[] xCol, int rows, int columns) {
-            this.xCol = xCol;
+        /** A zero-filled [rows x columns] matrix. */
+        TrainingData(LinearAlgebra linearAlgebra, int rows, int columns) {
+            this.linearAlgebra = Objects.requireNonNull(linearAlgebra, "linearAlgebra");
             this.rows = rows;
             this.columns = columns;
+            buffers = linearAlgebra.buffers();
+            try {
+                xCol = buffers.doubles(Math.multiplyExact(rows, columns));
+            } catch (RuntimeException | Error e) {
+                buffers.close();
+                throw e;
+            }
         }
 
-        TrainingData(double[][] rows) {
-            this(serializeColumnMajor(rows), rows.length, rows[0].length);
+        /** The column-major copy of row-major {@code rows}. */
+        TrainingData(LinearAlgebra linearAlgebra, double[][] rows) {
+            this(linearAlgebra, rows.length, rows[0].length);
+            serializeColumnMajor(rows, xCol);
+        }
+
+        @Override
+        public void close() {
+            buffers.close();
         }
     }
 
@@ -140,7 +162,7 @@ final class ASHTraining {
      * Vectors are not scaled to unit length first.
      */
     static SingleLandmarkTraining prepareSingleLandmarkTraining(
-            RandomAccessVectorValues source, int dimensions, Random rng, boolean learn) {
+            LinearAlgebra linearAlgebra, RandomAccessVectorValues source, int dimensions, Random rng, boolean learn) {
         final int count = source.size();
         if (count <= 0 || dimensions <= 0) {
             throw new IllegalArgumentException("ASH training requires positive size and dimension");
@@ -209,8 +231,8 @@ final class ASHTraining {
         for (int d = 0; d < dimensions; d++) mean.set(d, (float) (accumulator[d] * invCount));
         double meanSquaredNorm = squaredNorms * invCount;
         if (!learn) return new SingleLandmarkTraining(mean, null, meanSquaredNorm);
-        return new SingleLandmarkTraining(mean, centerTrainingSample(sample, sampleSize, dimensions, mean),
-                meanSquaredNorm);
+        return new SingleLandmarkTraining(mean,
+                centerTrainingSample(linearAlgebra, sample, sampleSize, dimensions, mean), meanSquaredNorm);
     }
 
     /**
@@ -219,11 +241,13 @@ final class ASHTraining {
      * strided, element-at-a-time whole-matrix conversion is needed. Tile width
      * bounds scratch only; it does not change arithmetic or sample boundaries.
      */
-    static TrainingData centerTrainingSample(float[] sample, int rows, int dimensions,
+    static TrainingData centerTrainingSample(LinearAlgebra linearAlgebra, float[] sample, int rows, int dimensions,
                                                      VectorFloat<?> mean) {
         final int tileRows = Math.min(TRAINING_TRANSPOSE_TILE_ROWS, rows);
         double[] tile = new double[Math.multiplyExact(tileRows, dimensions)];
-        double[] columnMajor = new double[Math.multiplyExact(rows, dimensions)];
+        double[] column = new double[tileRows];
+        TrainingData trainingData = new TrainingData(linearAlgebra, rows, dimensions);
+        LinearAlgebra.Doubles columnMajor = trainingData.xCol;
         float[] center = new float[dimensions];
         for (int d = 0; d < dimensions; d++) center[d] = mean.get(d);
         for (int first = 0; first < rows; first += tileRows) {
@@ -241,13 +265,13 @@ final class ASHTraining {
                 for (int d = 0; d < dimensions; d++) tile[tileOffset + d] *= inverse;
             }
             for (int d = 0; d < dimensions; d++) {
-                int columnOffset = d * rows + first;
                 for (int row = 0; row < rowsInTile; row++) {
-                    columnMajor[columnOffset + row] = tile[row * dimensions + d];
+                    column[row] = tile[row * dimensions + d];
                 }
+                columnMajor.set(d * rows + first, column, 0, rowsInTile);
             }
         }
-        return new TrainingData(columnMajor, rows, dimensions);
+        return trainingData;
     }
 
     /**
@@ -261,6 +285,7 @@ final class ASHTraining {
      *      store r_hat into xTrainNorm
      */
     static TrainingData prepareTrainingData(
+            LinearAlgebra linearAlgebra,
             VectorFloat<?>[] points,
             VectorFloat<?>[] landmarks,
             int originalDim,
@@ -320,7 +345,7 @@ final class ASHTraining {
             throw new IllegalStateException("Training sample fill mismatch: got " + row + ", expected " + nTrain);
         }
 
-        return new TrainingData(xTrainNorm);
+        return new TrainingData(linearAlgebra, xTrainNorm);
     }
 
     /**
@@ -352,7 +377,7 @@ final class ASHTraining {
      *  - W = P @ R
      */
     static AsymmetricHashing.StiefelTransform runItqTrainer(
-            TrainingData trainingData, // [N x D] normalized residuals, column-major
+            TrainingData trainingData, // [N x D] normalized residuals, column-major; freed once projected
             int latentDim,            // projected dimensions, d
             int bitsPerDimension,
             Random rng,
@@ -370,66 +395,75 @@ final class ASHTraining {
             throw new IllegalArgumentException("Invalid latentDim=" + d + " for D=" + D);
         }
 
-        // X is [N x D], flat column-major for BLAS/LAPACK.
-        double[] xCol = trainingData.xCol;
+        // Every matrix lives in buffers of the training data's LinearAlgebra for its whole lifetime, so no
+        // BLAS or LAPACK call copies one.
+        final LinearAlgebra linearAlgebra = trainingData.linearAlgebra;
+        try (var buffers = linearAlgebra.buffers();
+             var orthogonalizer = new ASHFloatOrthogonalizer(linearAlgebra, d, d);
+             var finalOrthogonalizer = new ASHOrthogonalizer(linearAlgebra, d, d)) {
+            // X is [N x D], flat column-major for BLAS/LAPACK.
+            LinearAlgebra.Doubles xCol = trainingData.xCol;
 
-        LOG.debug("ASH ITQ: PCA started");
-        double[] pCol = computePcaBasis(xCol, N, D, d);
-        LOG.debug("ASH ITQ: PCA finished");
+            LOG.debug("ASH ITQ: PCA started");
+            LinearAlgebra.Doubles pCol = computePcaBasis(linearAlgebra, buffers, xCol, N, D, d);
+            LOG.debug("ASH ITQ: PCA finished");
 
-        // Xld = X @ P, shape [N x d].
-        double[] xldCol = nativeMultiply(xCol, N, D, pCol, d);
+            // Xld = X @ P, shape [N x d]. X is not needed after this.
+            LinearAlgebra.Doubles xldCol = nativeMultiply(linearAlgebra, buffers, xCol, N, D, pCol, d);
+            trainingData.close();
 
-        // Initial random update matrix M, shape [d x d].
-        double[] mCol = gaussianMatrix(d, d, rng);
+            // Initial random update matrix M, shape [d x d].
+            LinearAlgebra.Doubles mCol = gaussianMatrix(buffers, d, d, rng);
 
-        // Each projected vector is contiguous. Quantization replaces it in place:
-        // the loss uses the update matrix, so unquantized rows need not be retained.
-        double[] projectedRows = new double[Math.multiplyExact(N, d)];
+            // Each projected vector is contiguous. Quantization replaces it in place:
+            // the loss uses the update matrix, so unquantized rows need not be retained.
+            LinearAlgebra.Doubles projectedRows = buffers.doubles(Math.multiplyExact(N, d));
 
-        LOG.debug("ASH ITQ: training iterations started");
-        long startTime = System.nanoTime();
-        // Repeated polar steps need FP32 accuracy; the accumulated update,
-        // projection products and loss retain FP64. Final W uses a FP64 polar
-        // factor so the stored transform keeps its orthogonality contract.
-        ASHFloatOrthogonalizer orthogonalizer = new ASHFloatOrthogonalizer(d, d);
-        double[] rCol = new double[Math.multiplyExact(d, d)];
-        TrainingDirectionEncoder encoder = new TrainingDirectionEncoder(N, d, bitsPerDimension);
+            LOG.debug("ASH ITQ: training iterations started");
+            long startTime = System.nanoTime();
+            // Repeated polar steps need FP32 accuracy; the accumulated update,
+            // projection products and loss retain FP64. Final W uses a FP64 polar
+            // factor so the stored transform keeps its orthogonality contract.
+            LinearAlgebra.Doubles rCol = buffers.doubles(Math.multiplyExact(d, d));
+            TrainingDirectionEncoder encoder = new TrainingDirectionEncoder(N, d, bitsPerDimension);
 
-        double[] recentLosses = new double[3];
-        for (int epoch = 0; epoch < nTrainingIterations; epoch++) {
-            orthogonalizer.orthogonalize(mCol, rCol);
+            double[] recentLosses = new double[3];
+            for (int epoch = 0; epoch < nTrainingIterations; epoch++) {
+                orthogonalizer.orthogonalize(mCol, rCol);
 
-            projectTrainingRows(xldCol, N, d, rCol, projectedRows);
-            encoder.encodeInPlace(projectedRows);
+                projectTrainingRows(linearAlgebra, xldCol, N, d, rCol, projectedRows);
+                encoder.encodeInPlace(projectedRows);
 
-            // ITQ update: M = Xld^T @ Xenc. Reuse the initial Gaussian buffer.
-            updateTrainingMatrix(xldCol, N, d, projectedRows, mCol);
+                // ITQ update: M = Xld^T @ Xenc. Reuse the initial Gaussian buffer.
+                updateTrainingMatrix(linearAlgebra, xldCol, N, d, projectedRows, mCol);
 
-            // C++-style cheap loss: trace(R^T M) / N.
-            ProjectionTrainingLoss loss = computeTrainingLossFromUpdateMatrix(rCol, mCol, N);
-            printTrainingLoss(epoch, loss);
-            if (epoch >= 8 && recentLosses[(epoch - 3) % 3] - loss.loss <= 0.01 * loss.loss) {
-                LOG.info("ASH ITQ training converged at epoch {}", epoch);
-                break;
+                // C++-style cheap loss: trace(R^T M) / N.
+                ProjectionTrainingLoss loss = computeTrainingLossFromUpdateMatrix(rCol, mCol, N);
+                printTrainingLoss(epoch, loss);
+                if (epoch >= 8 && recentLosses[(epoch - 3) % 3] - loss.loss <= 0.01 * loss.loss) {
+                    LOG.info("ASH ITQ training converged at epoch {}", epoch);
+                    break;
+                }
+                recentLosses[epoch % 3] = loss.loss;
             }
-            recentLosses[epoch % 3] = loss.loss;
+
+            // Recompute from the final update, in FP64, rather than retaining the
+            // previous epoch's rotation or widening a FP32 polar factor.
+            finalOrthogonalizer.orthogonalize(mCol, rCol);
+
+            double loopTime = (System.nanoTime() - startTime) / 1e9;
+            if (LOG.isInfoEnabled()) {
+                LOG.info("ASH ITQ training finished in {} s", String.format(java.util.Locale.ROOT, "%.1f", loopTime));
+            }
+
+            // W = P @ R, shape [D x d].
+            LinearAlgebra.Doubles wCol = nativeMultiply(linearAlgebra, buffers, pCol, D, d, rCol, d);
+
+            RealMatrix W = new Array2DRowRealMatrix(deserializeColumnMajor(wCol, D, d), false);
+            return new AsymmetricHashing.StiefelTransform(W);
+        } finally {
+            trainingData.close();
         }
-
-        // Recompute from the final update, in FP64, rather than retaining the
-        // previous epoch's rotation or widening a FP32 polar factor.
-        new ASHOrthogonalizer(d, d).orthogonalize(mCol, rCol);
-
-        double loopTime = (System.nanoTime() - startTime) / 1e9;
-        if (LOG.isInfoEnabled()) {
-            LOG.info("ASH ITQ training finished in {} s", String.format(java.util.Locale.ROOT, "%.1f", loopTime));
-        }
-
-        // W = P @ R, shape [D x d].
-        double[] wCol = nativeMultiply(pCol, D, d, rCol, d);
-
-        RealMatrix W = new Array2DRowRealMatrix(deserializeColumnMajor(wCol, D, d), false);
-        return new AsymmetricHashing.StiefelTransform(W);
     }
 
     static final class ProjectionTrainingLoss {
@@ -448,13 +482,13 @@ final class ASHTraining {
      * R and M are [d x d] column-major.
      */
     static ProjectionTrainingLoss computeTrainingLossFromUpdateMatrix(
-            double[] rCol,
-            double[] mCol,
+            LinearAlgebra.Doubles rCol,
+            LinearAlgebra.Doubles mCol,
             int rows
     ) {
         double ipSum = 0.0;
-        for (int i = 0; i < rCol.length; i++) {
-            ipSum += rCol[i] * mCol[i];
+        for (int i = 0; i < rCol.length(); i++) {
+            ipSum += rCol.get(i) * mCol.get(i);
         }
 
         double ip = ipSum / rows;
@@ -473,41 +507,38 @@ final class ASHTraining {
      *
      * Values are assigned in row-major logical order.
      */
-    static double[] gaussianMatrix(int rows, int cols, Random rng) {
-        double[] data = new double[rows * cols];
+    static LinearAlgebra.Doubles gaussianMatrix(LinearAlgebra.Buffers buffers, int rows, int cols, Random rng) {
+        LinearAlgebra.Doubles data = buffers.doubles(Math.multiplyExact(rows, cols));
         for (int r = 0; r < rows; r++) {
             int dst = r;
             for (int c = 0; c < cols; c++, dst += rows) {
-                data[dst] = rng.nextGaussian();
+                data.set(dst, rng.nextGaussian());
             }
         }
         return data;
     }
 
-    /** Converts a row-major double[][] to a flat column-major array for BLAS/LAPACK. */
-    static double[] serializeColumnMajor(double[][] matrix) {
+    /** Writes a row-major double[][] into a flat column-major buffer for BLAS/LAPACK. */
+    static void serializeColumnMajor(double[][] matrix, LinearAlgebra.Doubles data) {
         int rows = matrix.length;
         int cols = matrix[0].length;
-        double[] data = new double[rows * cols];
-
-        for (int r = 0; r < rows; r++) {
-            double[] row = matrix[r];
-            int dst = r;
-            for (int c = 0; c < cols; c++, dst += rows) {
-                data[dst] = row[c];
+        double[] column = new double[rows];
+        for (int c = 0; c < cols; c++) {
+            for (int r = 0; r < rows; r++) {
+                column[r] = matrix[r][c];
             }
+            data.set(c * rows, column, 0, rows);
         }
-        return data;
     }
 
-    /** Converts a flat column-major array back into a row-major double[][] for Commons Math. */
-    static double[][] deserializeColumnMajor(double[] data, int rows, int cols) {
+    /** Converts a flat column-major buffer back into a row-major double[][] for Commons Math. */
+    static double[][] deserializeColumnMajor(LinearAlgebra.Doubles data, int rows, int cols) {
         double[][] matrix = new double[rows][cols];
-        for (int r = 0; r < rows; r++) {
-            double[] row = matrix[r];
-            int src = r;
-            for (int c = 0; c < cols; c++, src += rows) {
-                row[c] = data[src];
+        double[] column = new double[rows];
+        for (int c = 0; c < cols; c++) {
+            data.get(c * rows, column, 0, rows);
+            for (int r = 0; r < rows; r++) {
+                matrix[r][c] = column[r];
             }
         }
         return matrix;
@@ -517,25 +548,28 @@ final class ASHTraining {
      * Extracts M = V[:, :d] from VT, where VT is [dim x dim] in flat column-major layout.
      * Returns M as [dim x d], also in flat column-major layout.
      */
-    static double[] extractPcaBasis(double[] vtCol, int dim, int d) {
-        double[] mCol = new double[dim * d];
+    static LinearAlgebra.Doubles extractPcaBasis(LinearAlgebra.Buffers out, LinearAlgebra.Doubles vtCol,
+                                                 int dim, int d) {
+        LinearAlgebra.Doubles mCol = out.doubles(Math.multiplyExact(dim, d));
 
         for (int col = 0; col < d; col++) {
             int dstOffset = col * dim;
             for (int row = 0; row < dim; row++) {
                 // M(row, col) = V(row, col) = VT(col, row)
-                mCol[dstOffset + row] = vtCol[col + row * dim];
+                mCol.set(dstOffset + row, vtCol.get(col + row * dim));
             }
         }
 
         return mCol;
     }
 
-    /** Native DGEMM for flat column-major matrices: C = A @ B. */
-    static double[] nativeMultiply(double[] aCol, int m, int k, double[] bCol, int n) {
-        double[] cCol = new double[m * n];
+    /** Native DGEMM for flat column-major matrices: C = A @ B, allocated from {@code out}. */
+    static LinearAlgebra.Doubles nativeMultiply(LinearAlgebra linearAlgebra, LinearAlgebra.Buffers out,
+                                                LinearAlgebra.Doubles aCol, int m, int k,
+                                                LinearAlgebra.Doubles bCol, int n) {
+        LinearAlgebra.Doubles cCol = out.doubles(Math.multiplyExact(m, n));
 
-        BLAS.getInstance().dgemm(
+        linearAlgebra.dgemm(
                 "N", "N",
                 m, n, k,
                 1.0,
@@ -553,13 +587,13 @@ final class ASHTraining {
      * Xld is [rows x dims] column-major; output rows are its product with R,
      * stored as [dims x rows] column-major: output = R^T * Xld^T.
      */
-    static void projectTrainingRows(double[] xldCol, int rows, int dims,
-                                            double[] rCol, double[] outRows) {
+    static void projectTrainingRows(LinearAlgebra linearAlgebra, LinearAlgebra.Doubles xldCol, int rows, int dims,
+                                    LinearAlgebra.Doubles rCol, LinearAlgebra.Doubles outRows) {
         checkTrainingProduct(xldCol, rows, dims, rCol, outRows);
         if (outRows == xldCol || outRows == rCol) {
             throw new IllegalArgumentException("ITQ projection output must not alias an input");
         }
-        BLAS.getInstance().dgemm("T", "T", dims, rows, dims, 1.0,
+        linearAlgebra.dgemm("T", "T", dims, rows, dims, 1.0,
                 rCol, dims, xldCol, rows, 0.0, outRows, dims);
     }
 
@@ -567,32 +601,33 @@ final class ASHTraining {
      * Recomputes M = Xld^T * Xenc into an existing square matrix. Encoded rows
      * are viewed as [dims x rows] column-major, hence the second transpose.
      */
-    static void updateTrainingMatrix(double[] xldCol, int rows, int dims,
-                                             double[] encodedRows, double[] mCol) {
+    static void updateTrainingMatrix(LinearAlgebra linearAlgebra, LinearAlgebra.Doubles xldCol, int rows, int dims,
+                                     LinearAlgebra.Doubles encodedRows, LinearAlgebra.Doubles mCol) {
         checkTrainingProduct(xldCol, rows, dims, mCol, encodedRows);
         if (mCol == xldCol || mCol == encodedRows) {
             throw new IllegalArgumentException("ITQ update output must not alias an input");
         }
-        BLAS.getInstance().dgemm("T", "T", dims, dims, rows, 1.0,
+        linearAlgebra.dgemm("T", "T", dims, dims, rows, 1.0,
                 xldCol, rows, encodedRows, dims, 0.0, mCol, dims);
     }
 
-    static void checkTrainingProduct(double[] xldCol, int rows, int dims,
-                                              double[] square, double[] rowMajor) {
+    static void checkTrainingProduct(LinearAlgebra.Doubles xldCol, int rows, int dims,
+                                     LinearAlgebra.Doubles square, LinearAlgebra.Doubles rowMajor) {
         Objects.requireNonNull(xldCol, "xldCol");
         Objects.requireNonNull(square, "square");
         Objects.requireNonNull(rowMajor, "rowMajor");
         if (rows <= 0 || dims <= 0 || (long) rows * dims > Integer.MAX_VALUE
                 || (long) dims * dims > Integer.MAX_VALUE
-                || xldCol.length != rows * dims || rowMajor.length != rows * dims
-                || square.length != dims * dims) {
+                || xldCol.length() != rows * dims || rowMajor.length() != rows * dims
+                || square.length() != dims * dims) {
             throw new IllegalArgumentException("Invalid ITQ matrix dimensions");
         }
     }
 
     /**
      * Computes all right singular vectors with the divide-and-conquer LAPACK driver.
-     * Input X is [rows x cols] in column-major order; the returned VT is [cols x cols].
+     * Input X is [rows x cols] in column-major order; the returned VT is [cols x cols],
+     * allocated from {@code out}.
      *
      * <p>For tall matrices, overwrite the scratch input with the unused left singular
      * vectors instead of allocating another rows-by-cols array. Wide matrices need
@@ -603,79 +638,111 @@ final class ASHTraining {
      * can return success with an inaccurate decomposition; its status alone does not
      * establish that the PCA input was decomposed correctly.</p>
      */
-    static double[] computeNativeVt(double[] xCol, int rows, int cols) {
-        if (rows <= 0 || cols <= 0 || xCol.length != Math.multiplyExact(rows, cols)) {
+    static LinearAlgebra.Doubles computeNativeVt(LinearAlgebra linearAlgebra, LinearAlgebra.Buffers out,
+                                                 LinearAlgebra.Doubles xCol, int rows, int cols) {
+        if (rows <= 0 || cols <= 0 || xCol.length() != Math.multiplyExact(rows, cols)) {
             throw new IllegalArgumentException("Invalid PCA matrix dimensions");
         }
-        double inputEnergy = 0.0;
-        for (double value : xCol) {
-            if (!Double.isFinite(value)) {
-                throw new IllegalArgumentException("PCA training input contains a non-finite value");
-            }
-            inputEnergy += value * value;
-        }
+        double inputEnergy = finiteEnergy(xCol, "PCA training input contains a non-finite value");
 
         int k = Math.min(rows, cols);
         boolean tall = rows >= cols;
         String job = tall ? "O" : "A";
         int ldu = tall ? 1 : rows;
-        double[] u = new double[tall ? 1 : Math.multiplyExact(rows, rows)];
-        double[] s = new double[k];
-        double[] vt = new double[Math.multiplyExact(cols, cols)];
-        int[] iwork = new int[Math.multiplyExact(8, k)];
-        intW info = new intW(0);
-        double[] workQuery = new double[1];
-        // LAPACK's workspace query does not modify input matrix values.
-        LAPACK.getInstance().dgesdd(job, rows, cols, xCol, rows, s, u, ldu,
-                vt, cols, workQuery, -1, iwork, info);
-        if (info.val != 0) {
-            throw new IllegalStateException("PCA SVD workspace query failed with info=" + info.val);
-        }
-        if (!Double.isFinite(workQuery[0]) || workQuery[0] < 1 || workQuery[0] > Integer.MAX_VALUE) {
-            throw new IllegalStateException("Invalid PCA SVD workspace size: " + workQuery[0]);
-        }
-        double[] work = new double[(int) Math.ceil(workQuery[0])];
-        double[] a = xCol.clone(); // The actual decomposition overwrites its input.
-        LAPACK.getInstance().dgesdd(job, rows, cols, a, rows, s, u, ldu,
-                vt, cols, work, work.length, iwork, info);
-        if (info.val != 0) {
-            throw new IllegalStateException("PCA SVD failed with info=" + info.val);
-        }
-
-        double singularEnergy = 0.0;
-        for (double value : s) {
-            if (!Double.isFinite(value) || value < 0.0) {
-                throw new IllegalStateException("PCA SVD returned an invalid singular value");
+        try (var scratch = linearAlgebra.buffers()) {
+            LinearAlgebra.Doubles u = scratch.doubles(tall ? 1 : Math.multiplyExact(rows, rows));
+            LinearAlgebra.Doubles s = scratch.doubles(k);
+            LinearAlgebra.Doubles vt = out.doubles(Math.multiplyExact(cols, cols));
+            LinearAlgebra.Ints iwork = scratch.ints(Math.multiplyExact(8, k));
+            intW info = new intW(0);
+            LinearAlgebra.Doubles workQuery = scratch.doubles(1);
+            // LAPACK's workspace query does not modify input matrix values.
+            linearAlgebra.dgesdd(job, rows, cols, xCol, rows, s, u, ldu,
+                    vt, cols, workQuery, -1, iwork, info);
+            if (info.val != 0) {
+                throw new IllegalStateException("PCA SVD workspace query failed with info=" + info.val);
             }
-            singularEnergy += value * value;
+            double size = workQuery.get(0);
+            if (!Double.isFinite(size) || size < 1 || size > Integer.MAX_VALUE) {
+                throw new IllegalStateException("Invalid PCA SVD workspace size: " + size);
+            }
+            LinearAlgebra.Doubles work = scratch.doubles((int) Math.ceil(size));
+            LinearAlgebra.Doubles a = scratch.doubles(xCol.length()); // The actual decomposition overwrites its input.
+            copy(xCol, a);
+            linearAlgebra.dgesdd(job, rows, cols, a, rows, s, u, ldu,
+                    vt, cols, work, work.length(), iwork, info);
+            if (info.val != 0) {
+                throw new IllegalStateException("PCA SVD failed with info=" + info.val);
+            }
+
+            double singularEnergy = 0.0;
+            for (int i = 0; i < k; i++) {
+                double value = s.get(i);
+                if (!Double.isFinite(value) || value < 0.0) {
+                    throw new IllegalStateException("PCA SVD returned an invalid singular value");
+                }
+                singularEnergy += value * value;
+            }
+            // Training residuals are normalized; allow accumulation roundoff while rejecting
+            // materially incorrect decompositions, including ones reported as successful.
+            double tolerance = 1e-8 * Math.max(1.0, inputEnergy);
+            if (!Double.isFinite(singularEnergy) || Math.abs(singularEnergy - inputEnergy) > tolerance) {
+                throw new IllegalStateException("PCA SVD failed its energy check: input=" + inputEnergy
+                        + ", singular values=" + singularEnergy);
+            }
+            return vt;
         }
-        // Training residuals are normalized; allow accumulation roundoff while rejecting
-        // materially incorrect decompositions, including ones reported as successful.
-        double tolerance = 1e-8 * Math.max(1.0, inputEnergy);
-        if (!Double.isFinite(singularEnergy) || Math.abs(singularEnergy - inputEnergy) > tolerance) {
-            throw new IllegalStateException("PCA SVD failed its energy check: input=" + inputEnergy
-                    + ", singular values=" + singularEnergy);
-        }
-        return vt;
     }
 
-    /** Prefer checked covariance PCA; preserve direct SVD for uncertain subspaces. */
-    static double[] computePcaBasis(double[] xCol, int rows, int dims, int latent) {
-        double[] basis = ASHCovariancePCA.projection(xCol, rows, dims, latent);
+    /** Prefer checked covariance PCA; preserve direct SVD for uncertain subspaces. Allocated from {@code out}. */
+    static LinearAlgebra.Doubles computePcaBasis(LinearAlgebra linearAlgebra, LinearAlgebra.Buffers out,
+                                                 LinearAlgebra.Doubles xCol, int rows, int dims, int latent) {
+        LinearAlgebra.Doubles basis = ASHCovariancePCA.projection(linearAlgebra, out, xCol, rows, dims, latent);
         if (basis != null) {
             LOG.debug("ASH ITQ: PCA used FP64 covariance eigendecomposition");
             return basis;
         }
         LOG.debug("ASH ITQ: PCA used guarded direct SVD");
-        return extractPcaBasis(computeNativeVt(xCol, rows, dims), dims, latent);
+        try (var scratch = linearAlgebra.buffers()) {
+            return extractPcaBasis(out, computeNativeVt(linearAlgebra, scratch, xCol, rows, dims), dims, latent);
+        }
     }
 
-    /** Single-use convenience path for random projection initialization. */
-    static double[] orthogonalize(double[] mCol, int rows, int cols) {
-        ASHOrthogonalizer workspace = new ASHOrthogonalizer(rows, cols);
-        double[] result = new double[Math.multiplyExact(rows, cols)];
-        workspace.orthogonalize(mCol, result);
-        return result;
+    /** Single-use convenience path for random projection initialization. Allocated from {@code out}. */
+    static LinearAlgebra.Doubles orthogonalize(LinearAlgebra linearAlgebra, LinearAlgebra.Buffers out,
+                                               LinearAlgebra.Doubles mCol, int rows, int cols) {
+        try (ASHOrthogonalizer workspace = new ASHOrthogonalizer(linearAlgebra, rows, cols)) {
+            LinearAlgebra.Doubles result = out.doubles(Math.multiplyExact(rows, cols));
+            workspace.orthogonalize(mCol, result);
+            return result;
+        }
+    }
+
+    /**
+     * The sum of squares of every value, in index order, after checking that each one is finite.
+     *
+     * @throws IllegalArgumentException with {@code message} for a non-finite value
+     */
+    static double finiteEnergy(LinearAlgebra.Doubles values, String message) {
+        double energy = 0.0;
+        for (int i = 0, length = values.length(); i < length; i++) {
+            double value = values.get(i);
+            if (!Double.isFinite(value)) {
+                throw new IllegalArgumentException(message);
+            }
+            energy += value * value;
+        }
+        return energy;
+    }
+
+    /** Copies every value of {@code source} into {@code destination}, which is at least as long. */
+    static void copy(LinearAlgebra.Doubles source, LinearAlgebra.Doubles destination) {
+        double[] chunk = new double[Math.min(source.length(), 1 << 14)];
+        for (int i = 0; i < source.length(); i += chunk.length) {
+            int count = Math.min(chunk.length, source.length() - i);
+            source.get(i, chunk, 0, count);
+            destination.set(i, chunk, 0, count);
+        }
     }
 
     /**
@@ -706,15 +773,15 @@ final class ASHTraining {
             for (int i = 0; i < count; i++) workers[i] = new DirectionScratch(dims);
         }
 
-        void encodeInPlace(double[] vectors) {
+        void encodeInPlace(LinearAlgebra.Doubles vectors) {
             Objects.requireNonNull(vectors, "vectors");
-            if (vectors.length != elements) {
+            if (vectors.length() != elements) {
                 throw new IllegalArgumentException("Invalid ITQ direction buffer length");
             }
             if (bits == 1) {
                 double inverse = 1.0 / Math.sqrt(dims);
                 for (int i = 0; i < elements; i++) {
-                    vectors[i] = vectors[i] >= 0.0 ? inverse : -inverse;
+                    vectors.set(i, vectors.get(i) >= 0.0 ? inverse : -inverse);
                 }
                 return;
             }
@@ -733,19 +800,20 @@ final class ASHTraining {
             }
         }
 
-        private void encodeRows(double[] vectors, DirectionScratch scratch, int first, int end, int maxCode) {
+        private void encodeRows(LinearAlgebra.Doubles vectors, DirectionScratch scratch, int first, int end,
+                                int maxCode) {
             double[] absNorm = scratch.absNorm;
             double[] mag = scratch.mag;
             for (int r = first; r < end; r++) {
                 int offset = r * dims;
                 double norm2 = 0.0;
                 for (int j = 0; j < dims; j++) {
-                    double value = vectors[offset + j];
+                    double value = vectors.get(offset + j);
                     norm2 += value * value;
                 }
                 double inverse = 1.0 / Math.sqrt(Math.max(norm2, 1e-20));
                 for (int j = 0; j < dims; j++) {
-                    absNorm[j] = Math.abs(vectors[offset + j]) * inverse;
+                    absNorm[j] = Math.abs(vectors.get(offset + j)) * inverse;
                 }
                 double scale = AsymmetricHashing.computeOptimalScalingFactor(absNorm, dims, bits);
                 double encodedNorm2 = 0.0;
@@ -757,8 +825,8 @@ final class ASHTraining {
                 }
                 double encodedInverse = 1.0 / Math.sqrt(Math.max(encodedNorm2, 1e-20));
                 for (int j = 0; j < dims; j++) {
-                    double signed = vectors[offset + j] < 0.0 ? -mag[j] : mag[j];
-                    vectors[offset + j] = signed * encodedInverse;
+                    double signed = vectors.get(offset + j) < 0.0 ? -mag[j] : mag[j];
+                    vectors.set(offset + j, signed * encodedInverse);
                 }
             }
         }

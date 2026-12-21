@@ -16,11 +16,10 @@
 
 package io.github.jbellis.jvector.quantization;
 
-import dev.ludovic.netlib.blas.BLAS;
-import dev.ludovic.netlib.lapack.LAPACK;
 import org.netlib.util.intW;
 
 import io.github.jbellis.jvector.util.BlasThreads;
+import io.github.jbellis.jvector.util.LinearAlgebra;
 
 import java.util.Objects;
 
@@ -34,111 +33,118 @@ final class ASHCovariancePCA {
 
     /**
      * Returns the leading {@code latent} PCA directions, largest eigenvalue
-     * first, as a column-major {@code [dims, latent]} matrix. The input is
-     * column-major {@code [rows, dims]} and remains unchanged.
+     * first, as a column-major {@code [dims, latent]} matrix allocated from
+     * {@code out}. The input is column-major {@code [rows, dims]} and remains
+     * unchanged; scratch is freed before returning.
      *
      * <p>Returns {@code null} when direct SVD is needed: underdetermined input,
      * unresolved retained directions or cutoff, nonconvergence, or a failed
      * numerical check. Invalid input and native argument/workspace errors are
      * reported rather than hidden by the fallback.</p>
      */
-    static double[] projection(double[] x, int rows, int dims, int latent) {
-        try (var blas = BlasThreads.singleUnlessLimited()) {
-            return computeProjection(x, rows, dims, latent);
+    static LinearAlgebra.Doubles projection(LinearAlgebra linearAlgebra, LinearAlgebra.Buffers out,
+                                            LinearAlgebra.Doubles x, int rows, int dims, int latent) {
+        try (var blas = BlasThreads.singleUnlessLimited(); var scratch = linearAlgebra.buffers()) {
+            return computeProjection(linearAlgebra, out, scratch, x, rows, dims, latent);
         }
     }
 
-    private static double[] computeProjection(double[] x, int rows, int dims, int latent) {
+    private static LinearAlgebra.Doubles computeProjection(LinearAlgebra linearAlgebra, LinearAlgebra.Buffers out,
+                                                           LinearAlgebra.Buffers scratch, LinearAlgebra.Doubles x,
+                                                           int rows, int dims, int latent) {
         Objects.requireNonNull(x, "x");
         if (rows <= 0 || dims <= 0 || latent <= 0 || latent > dims
                 || (long) rows * dims > Integer.MAX_VALUE || (long) dims * dims > Integer.MAX_VALUE
-                || x.length != rows * dims) {
+                || x.length() != rows * dims) {
             throw new IllegalArgumentException("Invalid PCA matrix dimensions");
         }
-        double energy = 0;
-        for (double value : x) {
-            if (!Double.isFinite(value)) throw new IllegalArgumentException("Non-finite PCA input");
-            energy += value * value;
-        }
+        double energy = ASHTraining.finiteEnergy(x, "Non-finite PCA input");
         if (!Double.isFinite(energy)) throw new IllegalArgumentException("PCA input energy overflows FP64");
         // Preserve direct SVD's full null-space basis for underdetermined inputs.
         if (rows < dims || energy == 0) return null;
-        BLAS blas = BLAS.getInstance();
-        double[] covariance = new double[dims * dims];
-        blas.dsyrk("U", "T", dims, rows, 1.0, x, rows, 0.0, covariance, dims);
+        LinearAlgebra.Doubles covariance = scratch.doubles(dims * dims);
+        linearAlgebra.dsyrk("U", "T", dims, rows, 1.0, x, rows, 0.0, covariance, dims);
         double trace = 0;
         for (int col = 0; col < dims; col++) {
             for (int row = 0; row <= col; row++) {
-                if (!Double.isFinite(covariance[row + col * dims])) return null;
+                if (!Double.isFinite(covariance.get(row + col * dims))) return null;
             }
-            trace += covariance[col + col * dims];
+            trace += covariance.get(col + col * dims);
         }
         double energyTolerance = 1e-8 * Math.max(1.0, energy);
         if (!Double.isFinite(trace) || Math.abs(trace - energy) > energyTolerance) return null;
 
         // Retain just the small covariance for independent eigenpair checks.
         // Workspace queries do not need another input copy.
-        double[] eigenvectors = covariance.clone();
-        double[] values = new double[dims], query = new double[1];
-        int[] integerQuery = new int[1];
+        LinearAlgebra.Doubles eigenvectors = scratch.doubles(dims * dims);
+        ASHTraining.copy(covariance, eigenvectors);
+        LinearAlgebra.Doubles values = scratch.doubles(dims), query = scratch.doubles(1);
+        LinearAlgebra.Ints integerQuery = scratch.ints(1);
         intW info = new intW(0);
-        LAPACK lapack = LAPACK.getInstance();
-        lapack.dsyevd("V", "U", dims, eigenvectors, dims, values, query, -1, integerQuery, -1, info);
+        linearAlgebra.dsyevd("V", "U", dims, eigenvectors, dims, values, query, -1, integerQuery, -1, info);
         if (info.val != 0) throw new IllegalStateException("PCA eigen workspace query failed: " + info.val);
-        if (!Double.isFinite(query[0]) || query[0] < 1 || query[0] > Integer.MAX_VALUE || integerQuery[0] < 1) {
+        double size = query.get(0);
+        if (!Double.isFinite(size) || size < 1 || size > Integer.MAX_VALUE || integerQuery.get(0) < 1) {
             throw new IllegalStateException("Invalid PCA eigen workspace size");
         }
-        double[] work = new double[(int) Math.ceil(query[0])];
-        int[] integerWork = new int[integerQuery[0]];
+        LinearAlgebra.Doubles work = scratch.doubles((int) Math.ceil(size));
+        LinearAlgebra.Ints integerWork = scratch.ints(integerQuery.get(0));
         info.val = 0;
-        lapack.dsyevd("V", "U", dims, eigenvectors, dims, values, work, work.length,
-                integerWork, integerWork.length, info);
+        linearAlgebra.dsyevd("V", "U", dims, eigenvectors, dims, values, work, work.length(),
+                integerWork, integerWork.length(), info);
         if (info.val < 0) throw new IllegalStateException("Invalid native PCA eigen argument: " + info.val);
         if (info.val > 0) return null;
         double sum = 0;
         double previous = Double.NEGATIVE_INFINITY;
-        for (double value : values) {
+        for (int i = 0; i < dims; i++) {
+            double value = values.get(i);
             if (!Double.isFinite(value)) return null;
             if (value < previous) return null;
             previous = value;
             sum += value;
         }
         if (Math.abs(sum - energy) > energyTolerance) return null;
-        double largest = values[dims - 1];
+        double largest = values.get(dims - 1);
         // Covariance squares conditioning. Reject a retained tail or boundary
         // gap at the scale of accumulated FP64 error, including rank deficiency.
         double uncertainty = 128.0 * dims * Math.ulp(1.0) * Math.max(1.0, largest);
         int cutoff = dims - latent;
-        if (!(largest > 0) || values[0] < -uncertainty || values[cutoff] <= uncertainty
-                || (cutoff > 0 && values[cutoff] - values[cutoff - 1] <= uncertainty)) {
+        if (!(largest > 0) || values.get(0) < -uncertainty || values.get(cutoff) <= uncertainty
+                || (cutoff > 0 && values.get(cutoff) - values.get(cutoff - 1) <= uncertainty)) {
             return null;
         }
 
-        double[] vector = new double[dims], product = new double[dims];
+        LinearAlgebra.Doubles vector = scratch.doubles(dims), product = scratch.doubles(dims);
+        double[] column = new double[dims];
         int[] probes = {dims - 1, dims - 1 - latent / 2, cutoff};
         for (int p = 0; p < probes.length; p++) {
-            int column = probes[p];
-            if ((p > 0 && column == probes[0]) || (p > 1 && column == probes[1])) continue;
-            System.arraycopy(eigenvectors, column * dims, vector, 0, dims);
-            blas.dsymv("U", dims, 1.0, covariance, dims, vector, 1, 0.0, product, 1);
+            int probe = probes[p];
+            if ((p > 0 && probe == probes[0]) || (p > 1 && probe == probes[1])) continue;
+            eigenvectors.get(probe * dims, column, 0, dims);
+            vector.set(0, column, 0, dims);
+            linearAlgebra.dsymv("U", dims, 1.0, covariance, dims, vector, 1, 0.0, product, 1);
             double residual = 0;
             for (int i = 0; i < dims; i++) {
-                double difference = product[i] - values[column] * vector[i];
+                double difference = product.get(i) - values.get(probe) * column[i];
                 residual += difference * difference;
             }
             if (!Double.isFinite(residual) || Math.sqrt(residual) > 1e-8 * Math.max(1.0, largest)) return null;
         }
-        double[] basis = new double[dims * latent];
+        // Check every retained direction before allocating the basis, which outlives this call.
         for (int col = 0; col < latent; col++) {
-            int source = (dims - 1 - col) * dims;
+            eigenvectors.get((dims - 1 - col) * dims, column, 0, dims);
             double norm = 0;
             for (int row = 0; row < dims; row++) {
-                double value = eigenvectors[source + row];
+                double value = column[row];
                 if (!Double.isFinite(value)) return null;
-                basis[col * dims + row] = value;
                 norm += value * value;
             }
             if (Math.abs(norm - 1.0) > 1e-8) return null;
+        }
+        LinearAlgebra.Doubles basis = out.doubles(dims * latent);
+        for (int col = 0; col < latent; col++) {
+            eigenvectors.get((dims - 1 - col) * dims, column, 0, dims);
+            basis.set(col * dims, column, 0, dims);
         }
         return basis;
     }

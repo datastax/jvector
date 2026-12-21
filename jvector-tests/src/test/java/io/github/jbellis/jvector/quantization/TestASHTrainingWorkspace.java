@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.quantization;
 
+import io.github.jbellis.jvector.util.LinearAlgebra;
 import org.apache.commons.math3.linear.Array2DRowRealMatrix;
 import org.apache.commons.math3.linear.SingularValueDecomposition;
 import org.junit.Test;
@@ -128,7 +129,7 @@ public class TestASHTrainingWorkspace {
         Random random = new Random(77);
         for (int[] shape : new int[][] {{1, 1}, {5, 3}, {3, 5}, {4, 4}}) {
             int rows = shape[0], cols = shape[1];
-            ASHOrthogonalizer workspace = new ASHOrthogonalizer(rows, cols);
+            ASHOrthogonalizer workspace = new ASHOrthogonalizer(ASHTestBuffers.LINEAR_ALGEBRA, rows, cols);
             double[] destination = new double[rows * cols];
             for (int repeat = 0; repeat < 4; repeat++) {
                 double[] input = randomArray(rows * cols, random);
@@ -138,7 +139,7 @@ public class TestASHTrainingWorkspace {
                 var svd = new SingularValueDecomposition(new Array2DRowRealMatrix(matrix, false));
                 var expected = svd.getU().multiply(svd.getVT());
                 Arrays.fill(destination, Double.NaN);
-                workspace.orthogonalize(input, destination);
+                orthogonalize(workspace, input, destination);
                 assertArrayEquals(copy, input, 0);
                 for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++) assertEquals(expected.getEntry(r, c), destination[r + c * rows], 1e-11);
                 assertPartialIsometry(destination, rows, cols);
@@ -146,29 +147,29 @@ public class TestASHTrainingWorkspace {
             // The polar completion is not unique for rank-deficient inputs.
             double[] deficient = new double[rows * cols];
             for (int r = 0; r < rows; r++) deficient[r] = r + 1;
-            workspace.orthogonalize(deficient, destination);
+            orthogonalize(workspace, deficient, destination);
             assertPartialIsometry(destination, rows, cols);
-            workspace.orthogonalize(new double[rows * cols], destination);
+            orthogonalize(workspace, new double[rows * cols], destination);
             assertPartialIsometry(destination, rows, cols);
         }
     }
 
     @Test
     public void polarWorkspaceRejectsInvalidBuffersAndRecoversAfterFailure() {
-        assertThrows(IllegalArgumentException.class, () -> new ASHOrthogonalizer(0, 1));
-        assertThrows(IllegalArgumentException.class, () -> new ASHOrthogonalizer(1, -1));
-        assertThrows(IllegalArgumentException.class, () -> new ASHOrthogonalizer(50000, 50000));
-        ASHOrthogonalizer workspace = new ASHOrthogonalizer(2, 2);
+        assertThrows(IllegalArgumentException.class, () -> new ASHOrthogonalizer(ASHTestBuffers.LINEAR_ALGEBRA, 0, 1));
+        assertThrows(IllegalArgumentException.class, () -> new ASHOrthogonalizer(ASHTestBuffers.LINEAR_ALGEBRA, 1, -1));
+        assertThrows(IllegalArgumentException.class, () -> new ASHOrthogonalizer(ASHTestBuffers.LINEAR_ALGEBRA, 50000, 50000));
+        ASHOrthogonalizer workspace = new ASHOrthogonalizer(ASHTestBuffers.LINEAR_ALGEBRA, 2, 2);
         double[] input = {1, 0, 0, 1}, output = new double[4];
-        assertThrows(NullPointerException.class, () -> workspace.orthogonalize(null, output));
-        assertThrows(NullPointerException.class, () -> workspace.orthogonalize(input, null));
-        assertThrows(IllegalArgumentException.class, () -> workspace.orthogonalize(new double[3], output));
-        assertThrows(IllegalArgumentException.class, () -> workspace.orthogonalize(input, new double[3]));
-        assertThrows(IllegalArgumentException.class, () -> workspace.orthogonalize(input, input));
+        assertThrows(NullPointerException.class, () -> orthogonalize(workspace, null, output));
+        assertThrows(NullPointerException.class, () -> orthogonalize(workspace, input, null));
+        assertThrows(IllegalArgumentException.class, () -> orthogonalize(workspace, new double[3], output));
+        assertThrows(IllegalArgumentException.class, () -> orthogonalize(workspace, input, new double[3]));
+        assertThrows(IllegalArgumentException.class, () -> orthogonalize(workspace, input, input));
         for (double invalid : new double[] {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
             double[] bad = {1, invalid, 0, 1};
-            assertThrows(IllegalArgumentException.class, () -> workspace.orthogonalize(bad, output));
-            workspace.orthogonalize(input, output);
+            assertThrows(IllegalArgumentException.class, () -> orthogonalize(workspace, bad, output));
+            orthogonalize(workspace, input, output);
             assertArrayEquals(input, output, 1e-12);
         }
     }
@@ -197,7 +198,10 @@ public class TestASHTrainingWorkspace {
         for (int[] shape : new int[][] {{7, 3}, {2, 5}, {1, 1}}) {
             double[] input = randomArray(shape[0] * shape[1], random);
             double[] copy = input.clone();
-            call(method(ASHTraining.class, "computeNativeVt", double[].class, int.class, int.class), null, input, shape[0], shape[1]);
+            try (var buffers = new ASHTestBuffers()) {
+                ASHTraining.computeNativeVt(ASHTestBuffers.LINEAR_ALGEBRA, buffers.buffers(), buffers.of(input),
+                        shape[0], shape[1]);
+            }
             assertArrayEquals(copy, input, 0);
         }
     }
@@ -235,7 +239,17 @@ public class TestASHTrainingWorkspace {
     }
 
     private static void product(String name, double[] x, int rows, int dims, double[] other, double[] output) throws Exception {
-        call(method(ASHTraining.class, name, double[].class, int.class, int.class, double[].class, double[].class), null, x, rows, dims, other, output);
+        try (var buffers = new ASHTestBuffers()) {
+            call(method(ASHTraining.class, name, LinearAlgebra.class, LinearAlgebra.Doubles.class, int.class, int.class,
+                    LinearAlgebra.Doubles.class, LinearAlgebra.Doubles.class), null, ASHTestBuffers.LINEAR_ALGEBRA,
+                    buffers.of(x), rows, dims, buffers.of(other), buffers.of(output));
+        }
+    }
+
+    private static void orthogonalize(ASHOrthogonalizer workspace, double[] source, double[] destination) {
+        try (var buffers = new ASHTestBuffers()) {
+            workspace.orthogonalize(buffers.of(source), buffers.of(destination));
+        }
     }
 
     private static Object encoder(int rows, int dims, int bits) throws Exception {
@@ -250,9 +264,11 @@ public class TestASHTrainingWorkspace {
     }
 
     private static void encode(Object encoder, double[] input) throws Exception {
-        Method method = encoder.getClass().getDeclaredMethod("encodeInPlace", double[].class);
+        Method method = encoder.getClass().getDeclaredMethod("encodeInPlace", LinearAlgebra.Doubles.class);
         method.setAccessible(true);
-        call(method, encoder, (Object) input);
+        try (var buffers = new ASHTestBuffers()) {
+            call(method, encoder, buffers.of(input));
+        }
     }
 
     private static double scale(double[] values, int dims, int bits) {

@@ -290,9 +290,61 @@ change. Compute-bound search runs best with one worker per physical core. Search
 that waits on storage needs more queries in flight than cores; see
 [Building and serving larger-than-memory indexes](larger-than-memory-indexes.md#serving-queries).
 
+### BLAS and LAPACK libraries
+
+ASH training is the only BLAS and LAPACK user, through seven routines (`dgemm`,
+`sgemm`, `dsyrk`, `dsymv`, `dgesdd`, `sgesdd`, `dsyevd`). JVector chooses how to
+call them once per JVM, in this order:
+
+1. **netlib's JNI connector**, when both its BLAS and its LAPACK load. Its
+   prebuilt binaries need glibc 2.34 or later.
+2. **The system libraries through FFM**, on Java 22 and later with
+   `jvector-native`, where the connector cannot load: on older distributions
+   such as Ubuntu 20.04 (glibc 2.31) and 22.04 (2.35). Same routines in the same
+   libraries and bit-identical models. Training keeps its matrices in native
+   memory for their whole lifetime and passes them to the libraries in place, so
+   nothing is copied; the memory they take moves from the Java heap to native
+   memory (Native Memory Tracking's "Other" category). The largest is the
+   training sample, rows x dimensions doubles (20 x D rows, so 8 x 20 x D^2
+   bytes: about 1.5 GB for 3072 dimensions), freed once it is projected.
+3. **netlib's pure-Java implementation**, when the system libraries are missing.
+
+Before using a native library, JVector checks it once per JVM: it multiplies
+192 x 192 matrices on as many threads as training uses (`dgemm` and `sgemm`,
+plain and transposed, three times each) and compares every element with a
+product computed in Java. This takes about 100 ms. A library that returns a
+wrong product is not used: JVector logs a warning naming the failed product and
+trains with netlib's pure-Java implementation instead. Some library builds
+return wrong results only when they split a product across threads, and a
+wrong result that is finite would otherwise produce a wrong model without any
+error. OpenBLAS 0.3.8, the version Ubuntu 20.04 ships, has been seen to do this;
+a newer OpenBLAS, or MKL, avoids it.
+
+| Runtime | glibc 2.34+, system libraries found | Older glibc, system libraries found | System libraries not found |
+| --- | --- | --- | --- |
+| Java 22+ with `jvector-native` | netlib's JNI connector | The system libraries through FFM | netlib's pure-Java implementation |
+| Java 11-21, or Java 22+ without `jvector-native` or with native access denied | netlib's JNI connector | netlib's pure-Java implementation | netlib's pure-Java implementation |
+
+Where the connector cannot load, netlib logs `Failed to load implementation
+from: dev.ludovic.netlib.blas.JNIBLAS` before JVector moves on; that warning is
+expected.
+
+As with the native vectorization provider, `--enable-native-access` is not
+required: without it the JVM allows the calls and prints its native-access
+warning. Only when native access is denied (`--illegal-native-access=deny`, or
+a named module not granted it) does netlib choose, as on older Java versions.
+
+The libraries are `libblas.so.3` and `liblapack.so.3`, or the files named by
+netlib's `dev.ludovic.netlib.blas.nativeLibPath` / `nativeLib` and
+`dev.ludovic.netlib.lapack.nativeLibPath` / `nativeLib` properties; every path
+above reads the same properties. JVector's own paths need both libraries and all
+seven routines; if either library is missing, all seven use pure Java, so
+install the LAPACK package alongside BLAS. JVector logs the choice once, at the
+first training: `ASH training uses BLAS and LAPACK through ...`.
+
 ### BLAS threads
 
-ASH training is the only BLAS and LAPACK user. JVector sets the native BLAS
+JVector sets the native BLAS
 thread count for its own calls, so a host does not need to configure MKL or
 OpenBLAS: training uses one BLAS thread, or as many as the executor passed to
 `AsymmetricHashing.initialize(..., ForkJoinPool executor)`. Queries never call

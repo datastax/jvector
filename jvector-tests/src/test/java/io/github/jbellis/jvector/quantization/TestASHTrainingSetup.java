@@ -18,6 +18,7 @@ package io.github.jbellis.jvector.quantization;
 
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
+import io.github.jbellis.jvector.util.LinearAlgebra;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -71,13 +72,20 @@ public class TestASHTrainingSetup {
 
     private static Object prepare(Values source, int dimensions, Random random, boolean learn) throws Exception {
         var method = ASHTraining.class.getDeclaredMethod("prepareSingleLandmarkTraining",
-                RandomAccessVectorValues.class, int.class, Random.class, boolean.class);
+                LinearAlgebra.class, RandomAccessVectorValues.class, int.class, Random.class, boolean.class);
         method.setAccessible(true);
-        try { return method.invoke(null, source, dimensions, random, learn); }
+        try { return method.invoke(null, ASHTestBuffers.LINEAR_ALGEBRA, source, dimensions, random, learn); }
         catch (InvocationTargetException failure) {
             if (failure.getCause() instanceof Exception) throw (Exception) failure.getCause();
             throw (Error) failure.getCause();
         }
+    }
+
+    /** The training matrix, as an array; frees the training data, which nothing else reads afterwards. */
+    private static double[] xCol(Object training) throws Exception {
+        double[] values = ((LinearAlgebra.Doubles) field(training, "xCol")).toArray();
+        ((AutoCloseable) training).close();
+        return values;
     }
 
     private static Object field(Object owner, String name) throws Exception {
@@ -198,7 +206,7 @@ public class TestASHTrainingSetup {
                 if (learn) {
                     assertEquals(expected.rows, field(training, "rows"));
                     assertEquals(dimensions, field(training, "columns"));
-                    double[] observed = (double[]) field(training, "xCol");
+                    double[] observed = xCol(training);
                     assertEquals(expected.xCol.length, observed.length);
                     for (int i = 0; i < observed.length; i++)
                         assertEquals(Double.doubleToRawLongBits(expected.xCol[i]), Double.doubleToRawLongBits(observed[i]));
@@ -357,7 +365,7 @@ public class TestASHTrainingSetup {
             }
             Object prepared = prepare(new Values(input, 3, true), 3, new Random(103), true);
             Object training = field(prepared, "trainingData");
-            for (double value : (double[]) field(training, "xCol")) assertEquals(0.0, value, 0.0);
+            for (double value : xCol(training)) assertEquals(0.0, value, 0.0);
             Values source = new Values(input, 3, true);
             var model = AsymmetricHashing.initialize(source, VectorSimilarityFunction.DOT_PRODUCT, AsymmetricHashing.ITQ,
                     AsymmetricHashing.HEADER_BITS + 4, 1, 2);
@@ -421,7 +429,7 @@ public class TestASHTrainingSetup {
             for (int d = 0; d < dimensions; d++)
                 assertEquals(earlier.mean.get(d), mean.get(d), earlier.meanTolerance[d]);
             if (!learn) continue;
-            double[] observed = (double[]) field(field(actual, "trainingData"), "xCol");
+            double[] observed = xCol(field(actual, "trainingData"));
             for (int i = 0; i < observed.length; i++)
                 assertEquals(earlier.xCol[i], observed[i], earlier.xColTolerance[i]);
         }

@@ -65,6 +65,9 @@ libjvector never depends on it.
 | CMake (oneDNN add-on only) | 3.13+ | `sudo apt install cmake`; needed in addition to Meson and Ninja |
 | JDK (native ASH) | 22+ | Final FFM API; build and run the native provider with supported native-access settings |
 
+libjvector must load with glibc 2.17, so its code must not call functions whose glibc symbol version is newer
+(such as `dlopen`, `dlsym`, which moved into libc in 2.34): `verify_native_lib.sh` fails a library that needs more.
+
 Meson fetches Google Highway at the revision pinned in `subprojects/highway.wrap`
 on the first `meson setup`; no Git submodule is needed. Offline builds can
 populate `subprojects/highway` with that revision beforehand.
