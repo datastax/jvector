@@ -38,8 +38,10 @@ import io.github.jbellis.jvector.graph.disk.feature.SeparatedByteVectors;
 import io.github.jbellis.jvector.graph.disk.feature.SeparatedFeature;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.Accountable;
+import org.agrona.collections.Hashing;
 import org.agrona.collections.Int2ObjectHashMap;
 import java.util.ArrayList;
+import java.util.Arrays;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
@@ -255,7 +257,8 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
 
         for (int lvl = 1; lvl < layerInfo.size(); lvl++) {
             CommonHeader.LayerInfo info = layerInfo.get(lvl);
-            Int2ObjectHashMap<int[]> edges = new Int2ObjectHashMap<>();
+            // false: no shared iterator, so that getNodes(level) may be called concurrently
+            Int2ObjectHashMap<int[]> edges = new Int2ObjectHashMap<>(0, Hashing.DEFAULT_LOAD_FACTOR, false);
 
             for (int i = 0; i < info.size; i++) {
                 int nodeId = in.readInt();
@@ -275,10 +278,9 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
                 bytes += RamUsageEstimator.sizeOf(neighbors);
                 if (previous != null) bytes -= RamUsageEstimator.sizeOf(previous);
             }
-            // getNodes(level) retains this view and its reusable iterator. Prepare them now.
+            // getNodes(level) retains this view. Prepare it now.
             var keys = edges.keySet();
-            bytes += mapStorageBytes(edges) + RamUsageEstimator.shallowSizeOf(keys)
-                    + RamUsageEstimator.shallowSizeOf(keys.iterator());
+            bytes += mapStorageBytes(edges) + RamUsageEstimator.shallowSizeOf(keys);
             imn.add(edges);
         }
         return new LoadedCache<>(imn, bytes);
@@ -532,11 +534,12 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
         try (var reader = readerSupplier.get()) {
             if (level > 0) {
                 var imn = inMemoryNeighbors;
-                var validIntegerNodes = imn.get(level).keySet().stream().sorted().toArray(Integer[]::new);
-                var validNodes = new int[validIntegerNodes.length];
+                var nodes = imn.get(level).keySet().iterator();
+                var validNodes = new int[nodes.remaining()];
                 for (int i = 0; i < validNodes.length; i++) {
-                    validNodes[i] = validIntegerNodes[i];
+                    validNodes[i] = nodes.nextInt();
                 }
+                Arrays.sort(validNodes);
                 return new NodesIterator.ArrayNodesIterator(validNodes, size);
             }
 
