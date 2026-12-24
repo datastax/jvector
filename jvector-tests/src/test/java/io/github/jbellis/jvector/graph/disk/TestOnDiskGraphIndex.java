@@ -60,6 +60,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static io.github.jbellis.jvector.TestUtil.getNeighborNodes;
@@ -515,6 +518,51 @@ public class TestOnDiskGraphIndex extends RandomizedTest {
             var results2 = GraphSearcher.search(q, 10, ravv, VectorSimilarityFunction.EUCLIDEAN, onDiskGraph, Bits.ALL);
             assertEquals(results1, results2);
         }
+    }
+
+    /** A graph may be shared between threads, so each caller of getNodes gets every node of the layer, in ascending order. */
+    @Test
+    public void testConcurrentGetNodes() throws Exception {
+        int threads = 8, rounds = 200;
+        var layerInfo = List.of(new CommonHeader.LayerInfo(2000, 4), new CommonHeader.LayerInfo(500, 4));
+        var graph = new TestUtil.RandomlyConnectedGraphIndex(layerInfo, getRandom());
+        var outputPath = testDirectory.resolve("concurrent_get_nodes");
+        TestUtil.writeGraph(graph, new TestVectorGraph.CircularFloatVectorValues(graph.size(0)), outputPath);
+
+        try (var readerSupplier = new SimpleMappedReader.Supplier(outputPath);
+             var onDiskGraph = OnDiskGraphIndex.load(readerSupplier))
+        {
+            int[][] expected = new int[2][];
+            for (int level = 0; level < 2; level++) {
+                expected[level] = nodesOf(graph, level);
+                Arrays.sort(expected[level]);
+            }
+            var pool = Executors.newFixedThreadPool(threads);
+            try {
+                var start = new CyclicBarrier(threads);
+                List<Callable<Void>> callers = new ArrayList<>();
+                for (int t = 0; t < threads; t++) {
+                    callers.add(() -> {
+                        start.await();
+                        for (int i = 0; i < rounds; i++) {
+                            assertArrayEquals(expected[i % 2], nodesOf(onDiskGraph, i % 2));
+                        }
+                        return null;
+                    });
+                }
+                for (var caller : pool.invokeAll(callers)) caller.get();
+            } finally {
+                pool.shutdown();
+            }
+        }
+    }
+
+    private static int[] nodesOf(ImmutableGraphIndex graph, int level) {
+        var it = graph.getNodes(level);
+        int[] nodes = new int[it.size()];
+        for (int i = 0; i < nodes.length; i++) nodes[i] = it.nextInt();
+        assertFalse(it.hasNext());
+        return nodes;
     }
 
     @Test
