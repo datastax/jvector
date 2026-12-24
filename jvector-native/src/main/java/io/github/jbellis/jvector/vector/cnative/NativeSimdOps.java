@@ -4934,5 +4934,71 @@ public class NativeSimdOps {
         }
     }
 
-}
+    private static class nearest_aint8 {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.ofVoid(
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER
+        );
 
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("nearest_aint8");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * void nearest_aint8(const int8_t *rows, size_t stride, size_t dimension, const int32_t *queries, size_t query_count, size_t first, size_t count, const float *bars, int32_t *hit_counts, int32_t *hit_rows, float *hit_distances)
+     * }
+     */
+    public static FunctionDescriptor nearest_aint8$descriptor() {
+        return nearest_aint8.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * void nearest_aint8(const int8_t *rows, size_t stride, size_t dimension, const int32_t *queries, size_t query_count, size_t first, size_t count, const float *bars, int32_t *hit_counts, int32_t *hit_rows, float *hit_distances)
+     * }
+     */
+    public static MethodHandle nearest_aint8$handle() {
+        return nearest_aint8.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * void nearest_aint8(const int8_t *rows, size_t stride, size_t dimension, const int32_t *queries, size_t query_count, size_t first, size_t count, const float *bars, int32_t *hit_counts, int32_t *hit_rows, float *hit_distances)
+     * }
+     */
+    public static MemorySegment nearest_aint8$address() {
+        return nearest_aint8.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * void nearest_aint8(const int8_t *rows, size_t stride, size_t dimension, const int32_t *queries, size_t query_count, size_t first, size_t count, const float *bars, int32_t *hit_counts, int32_t *hit_rows, float *hit_distances)
+     * }
+     */
+    public static void nearest_aint8(MemorySegment rows, long stride, long dimension, MemorySegment queries, long query_count, long first, long count, MemorySegment bars, MemorySegment hit_counts, MemorySegment hit_rows, MemorySegment hit_distances) {
+        var mh$ = nearest_aint8.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("nearest_aint8", rows, stride, dimension, queries, query_count, first, count, bars, hit_counts, hit_rows, hit_distances);
+            }
+            mh$.invokeExact(rows, stride, dimension, queries, query_count, first, count, bars, hit_counts, hit_rows, hit_distances);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+}

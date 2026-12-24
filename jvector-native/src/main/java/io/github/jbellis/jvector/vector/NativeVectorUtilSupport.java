@@ -292,6 +292,16 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
     }
 
     @Override
+    public void nearestAffineInt8(byte[] rows, int stride, int dimension, int[] queries, int queryCount, int first, int count,
+                                  float[] bars, int[] hitCounts, int[] hitRows, float[] hitDistances) {
+        VectorUtilSupport.checkNearestAffineInt8(rows, stride, dimension, queries, queryCount, first, count, bars, hitCounts, hitRows, hitDistances);
+        if (queryCount == 0 || count == 0) return;
+        NativeSimdOps.nearest_aint8(MemorySegment.ofArray(rows), stride, dimension, MemorySegment.ofArray(queries), queryCount,
+                                    first, count, MemorySegment.ofArray(bars), MemorySegment.ofArray(hitCounts),
+                                    MemorySegment.ofArray(hitRows), MemorySegment.ofArray(hitDistances));
+    }
+
+    @Override
     public float squareDistance(ByteSequence<?> a, ByteSequence<?> b) {
         return NativeSimdOps.euclidean_i8(
                 ((MemorySegmentByteSequence) a).get(), (long) a.offset(),

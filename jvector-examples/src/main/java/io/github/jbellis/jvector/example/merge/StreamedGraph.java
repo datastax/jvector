@@ -1,0 +1,116 @@
+/*
+ * Copyright DataStax, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.github.jbellis.jvector.example.merge;
+
+import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
+import io.github.jbellis.jvector.graph.NodesIterator;
+import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.util.Bits;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+
+/**
+ * Presents the merged graph, its base layer sorted by id on disk and the layers above in memory, so that JVector's parallel index writer
+ * can write it without the base layer ever being in memory. Each view reads ahead from the node last asked for, so a view should
+ * be asked for nodes in order.
+ */
+final class StreamedGraph implements ImmutableGraphIndex {
+    private static final int WINDOW = 4096;
+
+    private final MergeLayout layout;
+    private final int dimension, entry;
+    private final VectorSimilarityFunction similarity;
+    private final ExternalSorter adjacency;
+    private final UpperLayers.Layer[] upper;
+
+    StreamedGraph(MergeLayout layout, int dimension, int entry, VectorSimilarityFunction similarity, ExternalSorter adjacency, UpperLayers.Layer[] upper) {
+        this.layout = layout;
+        this.dimension = dimension;
+        this.entry = entry;
+        this.similarity = similarity;
+        this.adjacency = adjacency;
+        this.upper = upper;
+    }
+
+    private final class StreamedView implements View {
+        private final ExternalSorter.Segments segments = adjacency.new Segments();
+        private ExternalSorter.Cursor cursor;
+        private final int[] neighbors = new int[layout.degree];
+        private int next = -1;
+
+        @Override
+        public NodesIterator getNeighborsIterator(int level, int node) {
+            if (level > 0) {
+                var layer = upper[level - 1];
+                int i = Arrays.binarySearch(layer.ids, node);
+                return new NodesIterator.ArrayNodesIterator(Arrays.copyOfRange(layer.edges, i * layer.degree, i * layer.degree + layer.counts[i]));
+            }
+            if (node != next || !cursor.hasNext()) {
+                int end = Math.min(layout.nodes, node + WINDOW);
+                try {
+                    segments.load(node, end);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+                cursor = segments.cursor(node, end);
+            }
+            if (!cursor.hasNext() || cursor.key() != node) throw new IllegalStateException("no edges for node " + node);
+            int at = cursor.offset(), n = MergeLayout.getInt(segments.data(), at + MergeLayout.FINAL_DEGREE);
+            MergeLayout.getInts(segments.data(), at + MergeLayout.FINAL_ADJACENCY, neighbors, 0, n);
+            cursor.advance();
+            next = node + 1;
+            return new NodesIterator.ArrayNodesIterator(neighbors, n);
+        }
+
+        @Override public void processNeighbors(int level, int node, ScoreFunction f, IntMarker visited, NeighborProcessor p) {
+            throw new UnsupportedOperationException();
+        }
+        @Override public int size() { return layout.nodes; }
+        @Override public NodeAtLevel entryNode() { return new NodeAtLevel(upper.length, entry); }
+        @Override public Bits liveNodes() { return Bits.ALL; }
+        @Override public boolean contains(int level, int node) {
+            return level == 0 ? node >= 0 && node < layout.nodes : level <= upper.length && upper[level - 1].contains(node);
+        }
+        @Override public void close() { }
+    }
+
+    @Override public View getView() { return new StreamedView(); }
+    @Override public NodesIterator getNodes(int level) {
+        if (level == 0) throw new UnsupportedOperationException();
+        return new NodesIterator.ArrayNodesIterator(upper[level - 1].ids);
+    }
+    @Override public int maxDegree() { return maxDegrees().stream().mapToInt(d -> d).max().getAsInt(); }
+    @Override public List<Integer> maxDegrees() {
+        return IntStream.rangeClosed(0, upper.length).mapToObj(this::getDegree).collect(Collectors.toList());
+    }
+    @Override public int getDimension() { return dimension; }
+    @Override public VectorSimilarityFunction similarityFunction() { return similarity; }
+    @Override public int getIdUpperBound() { return layout.nodes; }
+    @Override public boolean isHierarchical() { return upper.length > 0; }
+    @Override public int getMaxLevel() { return upper.length; }
+    @Override public int getDegree(int level) { return level == 0 ? layout.degree : upper[level - 1].degree; }
+    @Override public double getAverageDegree(int level) { throw new UnsupportedOperationException(); }
+    @Override public int size(int level) { return level == 0 ? layout.nodes : upper[level - 1].ids.length; }
+    @Override public long ramBytesUsed() { return 0; }
+    @Override public void close() { }
+}

@@ -91,3 +91,4 @@ void dot_product_i8(void) {}
 void euclidean_i8(void) {}
 void cosine_i8(void) {}
 void dot_rows_i8(void) {}
+void nearest_aint8(void) {}

@@ -2323,6 +2323,23 @@ HWY_INLINE int32_t DotProductI8(const int8_t *HWY_RESTRICT a, const int8_t *HWY_
     const hn::Repartition<int16_t, decltype(d32)>     d16; // int16
     const size_t lanes8 = hn::Lanes(d8);
 
+#if JV_ARCH_AARCH64 && HWY_HAVE_SCALABLE
+    // SVE multiplies four pairs of i8 into each i32 lane in one instruction (SDOT), without widening first.
+    auto sum0 = hn::Zero(d32), sum1 = hn::Zero(d32), sum2 = hn::Zero(d32), sum3 = hn::Zero(d32);
+    size_t at = 0;
+    for (; at + 4 * lanes8 <= length; at += 4 * lanes8) {
+        sum0 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(d8, a + at), hn::LoadU(d8, b + at), sum0);
+        sum1 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(d8, a + at + lanes8), hn::LoadU(d8, b + at + lanes8), sum1);
+        sum2 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(d8, a + at + 2 * lanes8), hn::LoadU(d8, b + at + 2 * lanes8), sum2);
+        sum3 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(d8, a + at + 3 * lanes8), hn::LoadU(d8, b + at + 3 * lanes8), sum3);
+    }
+    for (; at + lanes8 <= length; at += lanes8) {
+        sum0 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(d8, a + at), hn::LoadU(d8, b + at), sum0);
+    }
+    int32_t total = hn::ReduceSum(d32, hn::Add(hn::Add(sum0, sum1), hn::Add(sum2, sum3)));
+    for (; at < length; at++) total += (int32_t)a[at] * (int32_t)b[at];
+    return total;
+#else
     // Four independent accumulators hide the multi-cycle MADD latency.
     auto acc0 = hn::Zero(d32), acc1 = hn::Zero(d32);
     auto acc2 = hn::Zero(d32), acc3 = hn::Zero(d32);
@@ -2366,6 +2383,7 @@ HWY_INLINE int32_t DotProductI8(const int8_t *HWY_RESTRICT a, const int8_t *HWY_
     int32_t result = hn::ReduceSum(d32, acc);
     for (; i < length; i++) result += (int32_t)a[i] * (int32_t)b[i];
     return result;
+#endif
 }
 
 HWY_FLATTEN float dot_product_i8(const int8_t *HWY_RESTRICT a, size_t aoffset,
@@ -2381,8 +2399,158 @@ HWY_FLATTEN void dot_rows_i8(const int8_t *HWY_RESTRICT q, size_t qoffset, const
                              size_t stride, size_t count, size_t length, int32_t *HWY_RESTRICT out)
 {
     q += qoffset;
-    for (size_t r = 0; r < count; ++r) {
+    size_t r = 0;
+#if JV_ARCH_AARCH64 && HWY_HAVE_SCALABLE
+    // Four rows at a time share the loads of the query.
+    const hn::ScalableTag<int8_t>               d8;
+    const hn::RepartitionToWideX2<decltype(d8)> d32;
+    const size_t lanes8 = hn::Lanes(d8);
+    for (; r + 4 <= count; r += 4) {
+        const int8_t *r0 = rows + r * stride, *r1 = r0 + stride, *r2 = r1 + stride, *r3 = r2 + stride;
+        auto sum0 = hn::Zero(d32), sum1 = hn::Zero(d32), sum2 = hn::Zero(d32), sum3 = hn::Zero(d32);
+        size_t i = 0;
+        for (; i + lanes8 <= length; i += lanes8) {
+            const auto vq = hn::LoadU(d8, q + i);
+            sum0 = hn::SumOfMulQuadAccumulate(d32, vq, hn::LoadU(d8, r0 + i), sum0);
+            sum1 = hn::SumOfMulQuadAccumulate(d32, vq, hn::LoadU(d8, r1 + i), sum1);
+            sum2 = hn::SumOfMulQuadAccumulate(d32, vq, hn::LoadU(d8, r2 + i), sum2);
+            sum3 = hn::SumOfMulQuadAccumulate(d32, vq, hn::LoadU(d8, r3 + i), sum3);
+        }
+        int32_t t0 = hn::ReduceSum(d32, sum0), t1 = hn::ReduceSum(d32, sum1);
+        int32_t t2 = hn::ReduceSum(d32, sum2), t3 = hn::ReduceSum(d32, sum3);
+        for (; i < length; i++) {
+            t0 += (int32_t)q[i] * r0[i];
+            t1 += (int32_t)q[i] * r1[i];
+            t2 += (int32_t)q[i] * r2[i];
+            t3 += (int32_t)q[i] * r3[i];
+        }
+        out[r] = t0;
+        out[r + 1] = t1;
+        out[r + 2] = t2;
+        out[r + 3] = t3;
+    }
+#endif
+    for (; r < count; ++r) {
         out[r] = DotProductI8(q, rows + r * stride, length);
+    }
+}
+
+// The dot products of four queries with two rows.
+HWY_INLINE void DotProducts4x2I8(const int8_t *HWY_RESTRICT q0, const int8_t *HWY_RESTRICT q1,
+                                 const int8_t *HWY_RESTRICT q2, const int8_t *HWY_RESTRICT q3,
+                                 const int8_t *HWY_RESTRICT r0, const int8_t *HWY_RESTRICT r1,
+                                 size_t length, int32_t *HWY_RESTRICT d0, int32_t *HWY_RESTRICT d1,
+                                 int32_t *HWY_RESTRICT d2, int32_t *HWY_RESTRICT d3)
+{
+#if JV_ARCH_AARCH64 && HWY_HAVE_SCALABLE
+    const hn::ScalableTag<int8_t>               d8;
+    const hn::RepartitionToWideX2<decltype(d8)> d32;
+    const size_t lanes8 = hn::Lanes(d8);
+    auto s00 = hn::Zero(d32), s01 = hn::Zero(d32), s10 = hn::Zero(d32), s11 = hn::Zero(d32);
+    auto s20 = hn::Zero(d32), s21 = hn::Zero(d32), s30 = hn::Zero(d32), s31 = hn::Zero(d32);
+    size_t i = 0;
+    for (; i + lanes8 <= length; i += lanes8) {
+        const auto v0 = hn::LoadU(d8, r0 + i), v1 = hn::LoadU(d8, r1 + i);
+        const auto a0 = hn::LoadU(d8, q0 + i), a1 = hn::LoadU(d8, q1 + i);
+        const auto a2 = hn::LoadU(d8, q2 + i), a3 = hn::LoadU(d8, q3 + i);
+        s00 = hn::SumOfMulQuadAccumulate(d32, a0, v0, s00);
+        s01 = hn::SumOfMulQuadAccumulate(d32, a0, v1, s01);
+        s10 = hn::SumOfMulQuadAccumulate(d32, a1, v0, s10);
+        s11 = hn::SumOfMulQuadAccumulate(d32, a1, v1, s11);
+        s20 = hn::SumOfMulQuadAccumulate(d32, a2, v0, s20);
+        s21 = hn::SumOfMulQuadAccumulate(d32, a2, v1, s21);
+        s30 = hn::SumOfMulQuadAccumulate(d32, a3, v0, s30);
+        s31 = hn::SumOfMulQuadAccumulate(d32, a3, v1, s31);
+    }
+    d0[0] = hn::ReduceSum(d32, s00); d0[1] = hn::ReduceSum(d32, s01);
+    d1[0] = hn::ReduceSum(d32, s10); d1[1] = hn::ReduceSum(d32, s11);
+    d2[0] = hn::ReduceSum(d32, s20); d2[1] = hn::ReduceSum(d32, s21);
+    d3[0] = hn::ReduceSum(d32, s30); d3[1] = hn::ReduceSum(d32, s31);
+    for (; i < length; i++) {
+        d0[0] += (int32_t)q0[i] * r0[i]; d0[1] += (int32_t)q0[i] * r1[i];
+        d1[0] += (int32_t)q1[i] * r0[i]; d1[1] += (int32_t)q1[i] * r1[i];
+        d2[0] += (int32_t)q2[i] * r0[i]; d2[1] += (int32_t)q2[i] * r1[i];
+        d3[0] += (int32_t)q3[i] * r0[i]; d3[1] += (int32_t)q3[i] * r1[i];
+    }
+#else
+    d0[0] = DotProductI8(q0, r0, length); d0[1] = DotProductI8(q0, r1, length);
+    d1[0] = DotProductI8(q1, r0, length); d1[1] = DotProductI8(q1, r1, length);
+    d2[0] = DotProductI8(q2, r0, length); d2[1] = DotProductI8(q2, r1, length);
+    d3[0] = DotProductI8(q3, r0, length); d3[1] = DotProductI8(q3, r1, length);
+#endif
+}
+
+// Compares several AINT8 vectors with a block of others and reports only those nearer than each one's bar.
+//
+// `rows` holds vectors `stride` bytes apart, each `dimension` codes followed by four floats: scale t, offset o, t times
+// the code sum w, and squared length l (AffineInt8Quantization's rows for EUCLIDEAN). The squared distance of a and b is
+// l_a + l_b - 2 (D o_a o_b + o_a w_b + o_b w_a + t_a t_b (q_a . q_b)). Rows queries[0, query_count) are compared with
+// rows [first, first + count), count <= 64. Query i's hits, those with a distance below bars[i], are left in row order
+// at hit_rows[i * count] and hit_distances[i * count], and their number in hit_counts[i].
+HWY_FLATTEN void nearest_aint8(const int8_t *HWY_RESTRICT rows, size_t stride, size_t dimension,
+                               const int32_t *HWY_RESTRICT queries, size_t query_count, size_t first, size_t count,
+                               const float *HWY_RESTRICT bars, int32_t *HWY_RESTRICT hit_counts,
+                               int32_t *HWY_RESTRICT hit_rows, float *HWY_RESTRICT hit_distances)
+{
+    constexpr size_t kMaxRows = 64;
+    const int8_t *block = rows + first * stride;
+    // The block's terms, one kind at a time
+    float t[kMaxRows], o[kMaxRows], w[kMaxRows], l[kMaxRows];
+    for (size_t r = 0; r < count; r++) {
+        float terms[4];
+        memcpy(terms, block + r * stride + dimension, sizeof(terms));
+        t[r] = terms[0]; o[r] = terms[1]; w[r] = terms[2]; l[r] = terms[3];
+    }
+    const hn::ScalableTag<float>                df;
+    const hn::RebindToSigned<decltype(df)>      di;
+    const size_t lanes = hn::Lanes(df);
+    const auto two = hn::Set(df, 2.0f);
+    int32_t dots[4][kMaxRows];
+    for (size_t i = 0; i < query_count; i += 4) {
+        const size_t group = HWY_MIN(size_t{4}, query_count - i);
+        const int8_t *q[4];
+        for (size_t g = 0; g < 4; g++) q[g] = rows + (size_t)queries[i + (g < group ? g : 0)] * stride;
+        size_t r = 0;
+        if (group == 4) {
+            for (; r + 2 <= count; r += 2) {
+                DotProducts4x2I8(q[0], q[1], q[2], q[3], block + r * stride, block + (r + 1) * stride, dimension,
+                                 dots[0] + r, dots[1] + r, dots[2] + r, dots[3] + r);
+            }
+        }
+        for (size_t g = 0; g < group; g++) {
+            for (size_t s = r; s < count; s++) dots[g][s] = DotProductI8(q[g], block + s * stride, dimension);
+        }
+        for (size_t g = 0; g < group; g++) {
+            float terms[4];
+            memcpy(terms, q[g] + dimension, sizeof(terms));
+            const float qt = terms[0], qo = terms[1], ql = terms[3], bar = bars[i + g];
+            const float base = (float)dimension * qo + terms[2];
+            int32_t *hr = hit_rows + (i + g) * count;
+            float *hd = hit_distances + (i + g) * count;
+            size_t hits = 0, s = 0;
+            const auto vqt = hn::Set(df, qt), vqo = hn::Set(df, qo), vql = hn::Set(df, ql);
+            const auto vbase = hn::Set(df, base), vbar = hn::Set(df, bar);
+            for (; s + lanes <= count; s += lanes) {
+                const auto dot = hn::ConvertTo(df, hn::LoadU(di, dots[g] + s));
+                const auto product = hn::Add(hn::Add(hn::Mul(hn::LoadU(df, o + s), vbase), hn::Mul(vqo, hn::LoadU(df, w + s))),
+                                             hn::Mul(hn::Mul(vqt, hn::LoadU(df, t + s)), dot));
+                const auto d = hn::Max(hn::Zero(df), hn::Sub(hn::Add(vql, hn::LoadU(df, l + s)), hn::Mul(two, product)));
+                const auto near = hn::Lt(d, vbar);
+                // A whole vector may be written, but hits <= s, so it ends within this query's part of the output.
+                hn::CompressStore(hn::Iota(di, (int32_t)(first + s)), hn::RebindMask(di, near), di, hr + hits);
+                hits += hn::CompressStore(d, near, df, hd + hits);
+            }
+            for (; s < count; s++) {
+                const float product = o[s] * base + qo * w[s] + qt * t[s] * (float)dots[g][s];
+                float d = ql + l[s] - 2.0f * product;
+                if (!(d > 0.0f)) d = 0.0f;
+                if (d < bar) {
+                    hr[hits] = (int32_t)(first + s);
+                    hd[hits++] = d;
+                }
+            }
+            hit_counts[i + g] = (int32_t)hits;
+        }
     }
 }
 

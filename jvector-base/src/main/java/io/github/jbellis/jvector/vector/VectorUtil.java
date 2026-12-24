@@ -509,6 +509,12 @@ public final class VectorUtil {
     impl.int8DotProducts(query, queryOffset, rows, stride, count, length, out);
   }
 
+  /** See {@link VectorUtilSupport#nearestAffineInt8}. */
+  public static void nearestAffineInt8(byte[] rows, int stride, int dimension, int[] queries, int queryCount, int first, int count,
+                                       float[] bars, int[] hitCounts, int[] hitRows, float[] hitDistances) {
+    impl.nearestAffineInt8(rows, stride, dimension, queries, queryCount, first, count, bars, hitCounts, hitRows, hitDistances);
+  }
+
   /**
    * Returns the dot product of two signed int8 byte vectors.
    *
