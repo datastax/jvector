@@ -193,8 +193,8 @@ final class TilePruner implements DiversitySelector.Pool {
         for (int b = start; b < stop; b += CELL_BLOCK) {
             int n = Math.min(CELL_BLOCK, stop - b);
             for (int q = 0; q < queries; q++) bars[q] = nearestBar[queryNodes[q]];
-            VectorUtil.nearestAffineInt8(interval.codes, layout.codeBytes, tile.dimension, queryRows, queries, b - interval.lo, n,
-                                         bars, hitCounts, hitRows, hitD2);
+            VectorUtil.nearestAffineInt8(interval.codes, layout.codeBytes, queryRows, queries, interval.codes, layout.codeBytes,
+                                         tile.dimension, b - interval.lo, n, bars, hitCounts, hitRows, hitD2);
             for (int q = 0; q < queries; q++) {
                 int t = queryNodes[q];
                 for (int h = q * n; h < q * n + hitCounts[q]; h++) {

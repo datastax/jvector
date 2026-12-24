@@ -292,12 +292,12 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
     }
 
     @Override
-    public void nearestAffineInt8(byte[] rows, int stride, int dimension, int[] queries, int queryCount, int first, int count,
-                                  float[] bars, int[] hitCounts, int[] hitRows, float[] hitDistances) {
-        VectorUtilSupport.checkNearestAffineInt8(rows, stride, dimension, queries, queryCount, first, count, bars, hitCounts, hitRows, hitDistances);
+    public void nearestAffineInt8(byte[] vectors, int vectorStride, int[] queries, int queryCount, byte[] rows, int stride,
+                                  int dimension, int first, int count, float[] bars, int[] hitCounts, int[] hitRows, float[] hitDistances) {
+        VectorUtilSupport.checkNearestAffineInt8(vectors, vectorStride, queries, queryCount, rows, stride, dimension, first, count, bars, hitCounts, hitRows, hitDistances);
         if (queryCount == 0 || count == 0) return;
-        NativeSimdOps.nearest_aint8(MemorySegment.ofArray(rows), stride, dimension, MemorySegment.ofArray(queries), queryCount,
-                                    first, count, MemorySegment.ofArray(bars), MemorySegment.ofArray(hitCounts),
+        NativeSimdOps.nearest_aint8(MemorySegment.ofArray(vectors), vectorStride, MemorySegment.ofArray(queries), queryCount,
+                                    MemorySegment.ofArray(rows), stride, dimension, first, count, MemorySegment.ofArray(bars), MemorySegment.ofArray(hitCounts),
                                     MemorySegment.ofArray(hitRows), MemorySegment.ofArray(hitDistances));
     }
 

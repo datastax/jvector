@@ -510,9 +510,9 @@ public final class VectorUtil {
   }
 
   /** See {@link VectorUtilSupport#nearestAffineInt8}. */
-  public static void nearestAffineInt8(byte[] rows, int stride, int dimension, int[] queries, int queryCount, int first, int count,
-                                       float[] bars, int[] hitCounts, int[] hitRows, float[] hitDistances) {
-    impl.nearestAffineInt8(rows, stride, dimension, queries, queryCount, first, count, bars, hitCounts, hitRows, hitDistances);
+  public static void nearestAffineInt8(byte[] vectors, int vectorStride, int[] queries, int queryCount, byte[] rows, int stride,
+                                       int dimension, int first, int count, float[] bars, int[] hitCounts, int[] hitRows, float[] hitDistances) {
+    impl.nearestAffineInt8(vectors, vectorStride, queries, queryCount, rows, stride, dimension, first, count, bars, hitCounts, hitRows, hitDistances);
   }
 
   /**

@@ -23,6 +23,15 @@
 #include "hwy/highway.h"
 #include "assert_hwy_targets.h"
 
+#if JV_ARCH_AARCH64 && HWY_HAVE_SCALABLE && defined(__linux__)
+#include <arm_neon.h>
+#include <arm_sve.h>
+#include <sys/auxv.h>
+#define JV_SVE_I8MM 1
+#else
+#define JV_SVE_I8MM 0
+#endif
+
 // =============================================================================
 // Highway macro usage in this file
 // =============================================================================
@@ -2480,17 +2489,104 @@ HWY_INLINE void DotProducts4x2I8(const int8_t *HWY_RESTRICT q0, const int8_t *HW
 #endif
 }
 
+#if JV_SVE_I8MM
+// The int8 matrix-multiply instruction (SMMLA) gives the four dot products of two vectors with two others, 8 bytes of
+// each per 128 bits, so it does twice the multiplications of SDOT. It wants the two vectors of a pair interleaved, 8
+// bytes at a time. The SVE tiers are compiled without the extension: these functions enable it, and are only called
+// after the check below.
+#define JV_I8MM __attribute__((target("+i8mm")))
+
+static bool HaveSveI8mm()
+{
+    static const bool have = (getauxval(AT_HWCAP2) & (1UL << 9)) != 0; // HWCAP2_SVEI8MM
+    return have;
+}
+
+// Interleaves a and b into 2 * (length rounded up to a vector) bytes, the last vectors padded with zeros.
+JV_I8MM static void PackPairI8(const int8_t *a, const int8_t *b, size_t length, int8_t *HWY_RESTRICT out)
+{
+    const size_t vl = svcntb();
+    const svbool_t all = svptrue_b8();
+    for (size_t i = 0; i < length; i += vl, out += 2 * vl) {
+        const svbool_t some = svwhilelt_b8_u64(i, length);
+        const svint64_t va = svreinterpret_s64_s8(svld1_s8(some, a + i));
+        const svint64_t vb = svreinterpret_s64_s8(svld1_s8(some, b + i));
+        svst1_s8(all, out, svreinterpret_s8_s64(svzip1_s64(va, vb)));
+        svst1_s8(all, out + vl, svreinterpret_s8_s64(svzip2_s64(va, vb)));
+    }
+}
+
+// Adds up the 128-bit parts, each (a.r0, a.r1, b.r0, b.r1), and stores a's two dot products and b's.
+JV_I8MM static inline void StoreDotPair(svint32_t sum, int32_t *a, int32_t *b)
+{
+    int32_t parts[64]; // the longest SVE vector
+    svst1_s32(svptrue_b32(), parts, sum);
+    int32x4_t total = vld1q_s32(parts);
+    for (size_t k = 4; k < svcntw(); k += 4) total = vaddq_s32(total, vld1q_s32(parts + k));
+    vst1_s32(a, vget_low_s32(total));
+    vst1_s32(b, vget_high_s32(total));
+}
+
+// The dot products of two packed pairs of queries with `pairs` packed pairs of rows, each `bytes` long: dots[g][r].
+JV_I8MM __attribute__((noinline)) static void DotPairsI8(const int8_t *q01, const int8_t *q23, const int8_t *rows,
+                                                         size_t pairs, size_t bytes, int32_t *const dots[4])
+{
+    const size_t vl = svcntb();
+    const svbool_t all = svptrue_b8();
+    size_t p = 0;
+    for (; p + 4 <= pairs; p += 4) {
+        const int8_t *r0 = rows + p * bytes, *r1 = r0 + bytes, *r2 = r1 + bytes, *r3 = r2 + bytes;
+        svint32_t a0 = svdup_n_s32(0), a1 = a0, a2 = a0, a3 = a0, b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+        for (size_t i = 0; i < bytes; i += vl) {
+            const svint8_t qa = svld1_s8(all, q01 + i), qb = svld1_s8(all, q23 + i);
+            const svint8_t v0 = svld1_s8(all, r0 + i), v1 = svld1_s8(all, r1 + i);
+            const svint8_t v2 = svld1_s8(all, r2 + i), v3 = svld1_s8(all, r3 + i);
+            a0 = svmmla_s32(a0, qa, v0);
+            a1 = svmmla_s32(a1, qa, v1);
+            a2 = svmmla_s32(a2, qa, v2);
+            a3 = svmmla_s32(a3, qa, v3);
+            b0 = svmmla_s32(b0, qb, v0);
+            b1 = svmmla_s32(b1, qb, v1);
+            b2 = svmmla_s32(b2, qb, v2);
+            b3 = svmmla_s32(b3, qb, v3);
+        }
+        StoreDotPair(a0, dots[0] + 2 * p, dots[1] + 2 * p);
+        StoreDotPair(a1, dots[0] + 2 * p + 2, dots[1] + 2 * p + 2);
+        StoreDotPair(a2, dots[0] + 2 * p + 4, dots[1] + 2 * p + 4);
+        StoreDotPair(a3, dots[0] + 2 * p + 6, dots[1] + 2 * p + 6);
+        StoreDotPair(b0, dots[2] + 2 * p, dots[3] + 2 * p);
+        StoreDotPair(b1, dots[2] + 2 * p + 2, dots[3] + 2 * p + 2);
+        StoreDotPair(b2, dots[2] + 2 * p + 4, dots[3] + 2 * p + 4);
+        StoreDotPair(b3, dots[2] + 2 * p + 6, dots[3] + 2 * p + 6);
+    }
+    for (; p < pairs; p++) {
+        const int8_t *r0 = rows + p * bytes;
+        svint32_t a0 = svdup_n_s32(0), b0 = a0;
+        for (size_t i = 0; i < bytes; i += vl) {
+            const svint8_t v0 = svld1_s8(all, r0 + i);
+            a0 = svmmla_s32(a0, svld1_s8(all, q01 + i), v0);
+            b0 = svmmla_s32(b0, svld1_s8(all, q23 + i), v0);
+        }
+        StoreDotPair(a0, dots[0] + 2 * p, dots[1] + 2 * p);
+        StoreDotPair(b0, dots[2] + 2 * p, dots[3] + 2 * p);
+    }
+}
+#endif // JV_SVE_I8MM
+
 // Compares several AINT8 vectors with a block of others and reports only those nearer than each one's bar.
 //
-// `rows` holds vectors `stride` bytes apart, each `dimension` codes followed by four floats: scale t, offset o, t times
-// the code sum w, and squared length l (AffineInt8Quantization's rows for EUCLIDEAN). The squared distance of a and b is
-// l_a + l_b - 2 (D o_a o_b + o_a w_b + o_b w_a + t_a t_b (q_a . q_b)). Rows queries[0, query_count) are compared with
-// rows [first, first + count), count <= 64. Query i's hits, those with a distance below bars[i], are left in row order
-// at hit_rows[i * count] and hit_distances[i * count], and their number in hit_counts[i].
-HWY_FLATTEN void nearest_aint8(const int8_t *HWY_RESTRICT rows, size_t stride, size_t dimension,
-                               const int32_t *HWY_RESTRICT queries, size_t query_count, size_t first, size_t count,
-                               const float *HWY_RESTRICT bars, int32_t *HWY_RESTRICT hit_counts,
-                               int32_t *HWY_RESTRICT hit_rows, float *HWY_RESTRICT hit_distances)
+// `vectors` and `rows`, which may be the same array, hold vectors `vector_stride` and `stride` bytes apart, each
+// `dimension` codes followed by four floats: scale t, offset o, t times the code sum w, and squared length l
+// (AffineInt8Quantization's rows for EUCLIDEAN). The squared distance of a and b is
+// l_a + l_b - 2 (D o_a o_b + o_a w_b + o_b w_a + t_a t_b (q_a . q_b)). The vectors queries[0, query_count) are compared
+// with rows [first, first + count), count <= 64. Query i's hits, those with a distance below bars[i], are left in row
+// order at hit_rows[i * count] and hit_distances[i * count], and their number in hit_counts[i].
+HWY_FLATTEN void nearest_aint8(const int8_t *HWY_RESTRICT vectors, size_t vector_stride,
+                               const int32_t *HWY_RESTRICT queries, size_t query_count,
+                               const int8_t *HWY_RESTRICT rows, size_t stride, size_t dimension,
+                               size_t first, size_t count, const float *HWY_RESTRICT bars,
+                               int32_t *HWY_RESTRICT hit_counts, int32_t *HWY_RESTRICT hit_rows,
+                               float *HWY_RESTRICT hit_distances)
 {
     constexpr size_t kMaxRows = 64;
     const int8_t *block = rows + first * stride;
@@ -2505,12 +2601,37 @@ HWY_FLATTEN void nearest_aint8(const int8_t *HWY_RESTRICT rows, size_t stride, s
     const hn::RebindToSigned<decltype(df)>      di;
     const size_t lanes = hn::Lanes(df);
     const auto two = hn::Set(df, 2.0f);
-    int32_t dots[4][kMaxRows];
+    int32_t dots[4][kMaxRows + 1]; // an odd last row is paired with itself
+
+#if JV_SVE_I8MM
+    // The block is packed once for all queries, if they are enough to pay for that. 64 rows fit up to 2048 dimensions.
+    constexpr size_t kPackedBytes = 128 << 10, kMinQueries = 8;
+    const size_t vl = svcntb(), padded = (dimension + vl - 1) / vl * vl, pairs = (count + 1) / 2;
+    const bool packed = query_count >= kMinQueries && 2 * pairs * padded <= kPackedBytes
+                        && 2 * padded <= kPackedBytes / 4 && HaveSveI8mm();
+    alignas(64) int8_t packed_rows[kPackedBytes];
+    alignas(64) int8_t packed_queries[2][kPackedBytes / 4];
+    if (packed) {
+        for (size_t p = 0; p < pairs; p++) {
+            const int8_t *a = block + 2 * p * stride;
+            PackPairI8(a, 2 * p + 1 < count ? a + stride : a, dimension, packed_rows + 2 * p * padded);
+        }
+    }
+#endif
     for (size_t i = 0; i < query_count; i += 4) {
         const size_t group = HWY_MIN(size_t{4}, query_count - i);
         const int8_t *q[4];
-        for (size_t g = 0; g < 4; g++) q[g] = rows + (size_t)queries[i + (g < group ? g : 0)] * stride;
+        for (size_t g = 0; g < 4; g++) q[g] = vectors + (size_t)queries[i + (g < group ? g : 0)] * vector_stride;
         size_t r = 0;
+#if JV_SVE_I8MM
+        if (packed) {
+            PackPairI8(q[0], q[1], dimension, packed_queries[0]);
+            PackPairI8(q[2], q[3], dimension, packed_queries[1]);
+            int32_t *const out[4] = {dots[0], dots[1], dots[2], dots[3]};
+            DotPairsI8(packed_queries[0], packed_queries[1], packed_rows, pairs, 2 * padded, out);
+            r = count;
+        }
+#endif
         if (group == 4) {
             for (; r + 2 <= count; r += 2) {
                 DotProducts4x2I8(q[0], q[1], q[2], q[3], block + r * stride, block + (r + 1) * stride, dimension,
@@ -2536,6 +2657,7 @@ HWY_FLATTEN void nearest_aint8(const int8_t *HWY_RESTRICT rows, size_t stride, s
                                              hn::Mul(hn::Mul(vqt, hn::LoadU(df, t + s)), dot));
                 const auto d = hn::Max(hn::Zero(df), hn::Sub(hn::Add(vql, hn::LoadU(df, l + s)), hn::Mul(two, product)));
                 const auto near = hn::Lt(d, vbar);
+                if (hn::AllFalse(df, near)) continue; // the usual case once the bar is low
                 // A whole vector may be written, but hits <= s, so it ends within this query's part of the output.
                 hn::CompressStore(hn::Iota(di, (int32_t)(first + s)), hn::RebindMask(di, near), di, hr + hits);
                 hits += hn::CompressStore(d, near, df, hd + hits);

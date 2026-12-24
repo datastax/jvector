@@ -652,29 +652,30 @@ public interface VectorUtilSupport {
 
   /**
    * Compares several affine-int8 vectors with a block of others, and reports only those nearer than each one's bar.
-   * The vectors are {@code stride} bytes apart in {@code rows}, as
-   * {@link io.github.jbellis.jvector.quantization.AffineInt8Quantization} makes them for EUCLIDEAN: their codes, then
+   * The vectors are {@code vectorStride} bytes apart in {@code vectors} and {@code stride} in {@code rows}, which may be
+   * the same array, as {@link io.github.jbellis.jvector.quantization.AffineInt8Quantization} makes them for EUCLIDEAN: their codes, then
    * four little-endian floats, scale, offset, scale times code sum, and squared length. A distance is the squared
    * Euclidean distance of the dequantized vectors.
    *
-   * @param queries      the indexes in {@code rows} of the {@code queryCount} vectors to compare
+   * @param queries      the indexes in {@code vectors} of the {@code queryCount} vectors to compare
    * @param first        the first of the {@code count} rows, at most {@link #NEAREST_AFFINE_INT8_ROWS}, to compare them with
    * @param bars         per query, the distance a hit must be below
    * @param hitCounts    receives each query's number of hits
    * @param hitRows      receives query i's hits, as indexes in {@code rows} in ascending order, from {@code i * count}
    * @param hitDistances receives their distances, in the same places
    */
-  default void nearestAffineInt8(byte[] rows, int stride, int dimension, int[] queries, int queryCount, int first, int count,
-                                 float[] bars, int[] hitCounts, int[] hitRows, float[] hitDistances) {
-    checkNearestAffineInt8(rows, stride, dimension, queries, queryCount, first, count, bars, hitCounts, hitRows, hitDistances);
+  default void nearestAffineInt8(byte[] vectors, int vectorStride, int[] queries, int queryCount, byte[] rows, int stride,
+                                 int dimension, int first, int count, float[] bars, int[] hitCounts, int[] hitRows, float[] hitDistances) {
+    checkNearestAffineInt8(vectors, vectorStride, queries, queryCount, rows, stride, dimension, first, count, bars, hitCounts, hitRows, hitDistances);
+    var own = java.nio.ByteBuffer.wrap(vectors).order(java.nio.ByteOrder.LITTLE_ENDIAN);
     var terms = java.nio.ByteBuffer.wrap(rows).order(java.nio.ByteOrder.LITTLE_ENDIAN);
     for (int i = 0; i < queryCount; i++) {
-      int q = queries[i] * stride, at = q + dimension, hits = i * count;
-      float t = terms.getFloat(at), o = terms.getFloat(at + 4), w = terms.getFloat(at + 8), l = terms.getFloat(at + 12);
+      int q = queries[i] * vectorStride, at = q + dimension, hits = i * count;
+      float t = own.getFloat(at), o = own.getFloat(at + 4), w = own.getFloat(at + 8), l = own.getFloat(at + 12);
       float base = dimension * o + w;
       for (int r = first; r < first + count; r++) {
         int row = r * stride, rt = row + dimension;
-        float product = terms.getFloat(rt + 4) * base + o * terms.getFloat(rt + 8) + t * terms.getFloat(rt) * int8DotProduct(rows, q, rows, row, dimension);
+        float product = terms.getFloat(rt + 4) * base + o * terms.getFloat(rt + 8) + t * terms.getFloat(rt) * int8DotProduct(vectors, q, rows, row, dimension);
         float distance = Math.max(0f, l + terms.getFloat(rt + 12) - 2 * product);
         if (distance < bars[i]) {
           hitRows[hits] = r;
@@ -686,14 +687,14 @@ public interface VectorUtilSupport {
   }
 
   /** Checks the arguments of {@link #nearestAffineInt8}. */
-  static void checkNearestAffineInt8(byte[] rows, int stride, int dimension, int[] queries, int queryCount, int first, int count,
-                                     float[] bars, int[] hitCounts, int[] hitRows, float[] hitDistances) {
-    int stored = rows.length / Math.max(1, stride);
-    boolean valid = dimension > 0 && stride >= dimension + 4 * Float.BYTES && count >= 0 && count <= NEAREST_AFFINE_INT8_ROWS
+  static void checkNearestAffineInt8(byte[] vectors, int vectorStride, int[] queries, int queryCount, byte[] rows, int stride,
+                                     int dimension, int first, int count, float[] bars, int[] hitCounts, int[] hitRows, float[] hitDistances) {
+    int stored = rows.length / Math.max(1, stride), own = vectors.length / Math.max(1, vectorStride);
+    boolean valid = dimension > 0 && Math.min(stride, vectorStride) >= dimension + 4 * Float.BYTES && count >= 0 && count <= NEAREST_AFFINE_INT8_ROWS
         && first >= 0 && first <= stored - count && queryCount >= 0 && queryCount <= queries.length && queryCount <= bars.length
         && queryCount <= hitCounts.length && (long) queryCount * count <= Math.min(hitRows.length, hitDistances.length);
-    for (int i = 0; valid && i < queryCount; i++) valid = queries[i] >= 0 && queries[i] < stored;
-    if (!valid) throw new IndexOutOfBoundsException("affine int8 rows: " + queryCount + " queries, rows " + first + " to " + ((long) first + count) + " of " + stored);
+    for (int i = 0; valid && i < queryCount; i++) valid = queries[i] >= 0 && queries[i] < own;
+    if (!valid) throw new IndexOutOfBoundsException("affine int8 rows: " + queryCount + " queries of " + own + ", rows " + first + " to " + ((long) first + count) + " of " + stored);
   }
 
   /** Checks the arguments of {@link #int8DotProducts}. */

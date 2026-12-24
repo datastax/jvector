@@ -79,8 +79,7 @@ final class SourceScan {
                 }
                 for (int first = from; first < to; first += Clusters.BATCH) {
                     int n = Math.min(Clusters.BATCH, to - first);
-                    for (int i = 0; i < n; i++) s.rows.set(i, s.records, (first + i - from) * layout.scanBytes);
-                    training.clusters.nearest(s.rows, n, s.cells);
+                    training.clusters.nearest(s.records, layout.scanBytes, first - from, n, s.cells);
                     for (int i = 0; i < n; i++) {
                         int id = first + i, mine = i * layout.probes;
                         order.keys[id] = Clusters.key(s.cells.cells[mine], sources.source(id));
@@ -110,7 +109,6 @@ final class SourceScan {
     private static final class Scratch {
         final MergeSources.Reader reader;
         final VectorFloat<?> vector;
-        final Int8Rows rows;
         final Clusters.Scratch cells;
         final byte[] records;
         final int[] neighbors;
@@ -121,7 +119,6 @@ final class SourceScan {
             reader.window(BLOCK);
             vector = vts.createFloatVector(sources.dimension);
             records = new byte[BLOCK * layout.scanBytes];
-            rows = new Int8Rows(Clusters.BATCH, sources.dimension);
             cells = new Clusters.Scratch(layout.probes);
             neighbors = new int[layout.degree];
         }

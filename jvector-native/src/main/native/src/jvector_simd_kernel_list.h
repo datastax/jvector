@@ -142,7 +142,7 @@
     KERNEL_ENTRY(float, cosine_i8, (const int8_t *a, size_t aoffset, const int8_t *b, size_t boffset, size_t length), (a, aoffset, b, boffset, length)) \
     /* Exact int8 dot products of q[qoffset..) with count rows stride bytes apart: a gathered batch in one call. */ \
     KERNEL_ENTRY(void, dot_rows_i8, (const int8_t *q, size_t qoffset, const int8_t *rows, size_t stride, size_t count, size_t length, int32_t *out), (q, qoffset, rows, stride, count, length, out)) \
-    KERNEL_ENTRY(void, nearest_aint8, (const int8_t *rows, size_t stride, size_t dimension, const int32_t *queries, size_t query_count, size_t first, size_t count, const float *bars, int32_t *hit_counts, int32_t *hit_rows, float *hit_distances), (rows, stride, dimension, queries, query_count, first, count, bars, hit_counts, hit_rows, hit_distances))
+    KERNEL_ENTRY(void, nearest_aint8, (const int8_t *vectors, size_t vector_stride, const int32_t *queries, size_t query_count, const int8_t *rows, size_t stride, size_t dimension, size_t first, size_t count, const float *bars, int32_t *hit_counts, int32_t *hit_rows, float *hit_distances), (vectors, vector_stride, queries, query_count, rows, stride, dimension, first, count, bars, hit_counts, hit_rows, hit_distances))
     /* ── ADD NEW KERNEL_ENTRY LINES ABOVE THIS LINE ── */
 // clang-format on
 

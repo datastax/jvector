@@ -67,10 +67,10 @@ final class Int8Rows {
         length[row] = from.length[r];
     }
 
-    /** Adds a row's dequantized values, which are relative to the quantization's mean, to {@code sum}. */
-    void addTo(int row, float[] sum) {
-        float t = scale[row], o = offset[row];
-        for (int d = 0, at = row * dimension; d < dimension; d++, at++) sum[d] += o + t * codes[at];
+    /** Adds the dequantized values, which are relative to the quantization's mean, of the vector stored at {@code from[at]} to {@code sum}. */
+    static void addTo(byte[] from, int at, int dimension, float[] sum) {
+        float t = MergeLayout.getFloat(from, at + dimension), o = MergeLayout.getFloat(from, at + dimension + 4);
+        for (int d = 0; d < dimension; d++) sum[d] += o + t * from[at + d];
     }
 
     /** The smallest of {@link #distances}, for n &gt; 0. */

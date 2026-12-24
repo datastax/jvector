@@ -58,11 +58,12 @@ final class Training {
         var mean = AffineInt8Quantization.meanOf(new ListRandomAccessVectorValues(Arrays.asList(vectors), sources.dimension),
                                                  IntStream.range(0, n).toArray(), VectorSimilarityFunction.EUCLIDEAN);
         var quantization = new AffineInt8Quantization(sources.dimension, VectorSimilarityFunction.EUCLIDEAN, mean);
-        var rows = new Int8Rows[(n + Clusters.BATCH - 1) / Clusters.BATCH];
+        int stride = Int8Rows.storedBytes(sources.dimension);
+        var rows = new byte[(n + Clusters.BATCH - 1) / Clusters.BATCH][];
         workers.forEachBlock(0, n, Clusters.BATCH, w -> null, (none, from, to) -> {
-            var batch = rows[from / Clusters.BATCH] = new Int8Rows(Clusters.BATCH, sources.dimension);
+            var batch = rows[from / Clusters.BATCH] = new byte[Clusters.BATCH * stride];
             for (int i = from; i < to; i++) {
-                batch.set(i - from, quantization.encode(vectors[i]).row, 0);
+                System.arraycopy(quantization.encode(vectors[i]).row, 0, batch, (i - from) * stride, stride);
                 vectors[i] = null;
             }
         });
