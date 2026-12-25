@@ -133,6 +133,16 @@ public final class TreeSafeOrphanReconnect {
             return entryNode();
         }
 
+        /** The score with a node already chosen above which the diversity rule drops a candidate that scores {@code score}. */
+        default float diversityThreshold(float score, float alpha) {
+            return VamanaDiversityProvider.diversityThreshold(score, alpha);
+        }
+
+        /** The alpha of the diversity rule's round after the one for {@code alpha}; 0 after the last; NaN to choose as {@link VamanaDiversityProvider} does. */
+        default float nextAlpha(float alpha) {
+            return Float.NaN;
+        }
+
         /** Told of a node that nothing at hand could link, while the node is still at hand. */
         default void setAside(int level, int node) {
         }
@@ -443,9 +453,35 @@ public final class TreeSafeOrphanReconnect {
     private FixedBitSet selectDiverse(int level, NodeArray candidates, VamanaDiversityProvider diversity) {
         var selected = new FixedBitSet(Math.max(1, candidates.size()));
         if (candidates.size() > 0) {
-            diversity.retainDiverse(candidates, graph.getDegree(level), 0, selected);
+            if (Float.isNaN(graph.nextAlpha(1))) {
+                diversity.retainDiverse(candidates, graph.getDegree(level), 0, selected);
+            } else {
+                retainDiverse(candidates, graph.getDegree(level), selected);
+            }
         }
         return selected;
+    }
+
+    /** Selects as {@link VamanaDiversityProvider#retainDiverse} does, by the graph's own rule. */
+    private void retainDiverse(NodeArray candidates, int maxDegree, FixedBitSet selected) {
+        int count = 0;
+        for (float a = 1; a > 0 && count < maxDegree; a = graph.nextAlpha(a)) {
+            for (int i = 0; i < candidates.size() && count < maxDegree; i++) {
+                if (selected.get(i)) {
+                    continue;
+                }
+                float threshold = graph.diversityThreshold(candidates.getScore(i), a);
+                var score = scoreProvider.diversityScoreFunctionFor(candidates.getNode(i));
+                boolean diverse = true;
+                for (int j = 0; j < candidates.size() && diverse; j++) {
+                    diverse = !selected.get(j) || !(score.similarityTo(candidates.getNode(j)) > threshold);
+                }
+                if (diverse) {
+                    selected.set(i);
+                    count++;
+                }
+            }
+        }
     }
 
     /**
@@ -749,7 +785,7 @@ public final class TreeSafeOrphanReconnect {
         float evictScore = Float.POSITIVE_INFINITY;
         for (int i = 0; i < farther.count; i++) {
             float s = farther.scores[i];
-            if (s < evictScore && addedSf.similarityTo(farther.nodes[i]) > VamanaDiversityProvider.diversityThreshold(s, alpha)) {
+            if (s < evictScore && addedSf.similarityTo(farther.nodes[i]) > graph.diversityThreshold(s, alpha)) {
                 evict = farther.nodes[i];
                 evictScore = s;
             }

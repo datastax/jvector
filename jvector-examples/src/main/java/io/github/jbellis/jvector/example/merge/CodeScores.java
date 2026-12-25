@@ -21,7 +21,7 @@ import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
-/** Scores nodes by their {@link WorkingCodes}, on the scale {@link DiversitySelector} uses. A score function is for one thread. */
+/** Scores nodes by their {@link WorkingCodes}, as the index's similarity does. A score function is for one thread. */
 final class CodeScores implements BuildScoreProvider {
     interface Codes {
         /** The array that holds the code of {@code node}, which must be in memory. */
@@ -41,7 +41,7 @@ final class CodeScores implements BuildScoreProvider {
     ScoreFunction.ExactScoreFunction scoreFunctionFor(int node) {
         var one = working.rows(1);
         one.set(0, codes.array(node), codes.offset(node));
-        return other -> DiversitySelector.similarity(one.distance(0, codes.array(other), codes.offset(other)));
+        return other -> working.score(one.distance(0, codes.array(other), codes.offset(other)));
     }
 
     @Override

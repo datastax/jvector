@@ -26,6 +26,7 @@ final class Reconciler implements DiversitySelector.Pool {
     private final MergeLayout layout;
     private final MergeOptions options;
     private final DiversitySelector selector;
+    private final int poolLimit;
 
     private final WorkingCodes.Rows node, pool, all, chosenRows;
     private final float[] chosenD2;
@@ -38,16 +39,17 @@ final class Reconciler implements DiversitySelector.Pool {
 
     long offered, dropped, untouched;
 
-    Reconciler(MergeLayout layout, MergeOptions options, WorkingCodes codes) {
+    Reconciler(MergeLayout layout, MergeOptions options, EdgeRule rule) {
         this.layout = layout;
         this.options = options;
-        selector = new DiversitySelector(layout.degree, options.poolSize, options.alpha);
-        node = codes.rows(1);
-        pool = codes.rows(options.poolSize);
-        all = codes.rows(options.maxOffers);
-        chosenRows = codes.rows(layout.degree);
+        poolLimit = options.poolSize(layout.degree);
+        selector = new DiversitySelector(layout.degree, poolLimit, rule);
+        node = rule.codes.rows(1);
+        pool = rule.codes.rows(poolLimit);
+        all = rule.codes.rows(options.maxOffers);
+        chosenRows = rule.codes.rows(layout.degree);
         chosenD2 = new float[layout.degree];
-        positions = new int[Math.max(options.poolSize, options.maxOffers)];
+        positions = new int[Math.max(poolLimit, options.maxOffers)];
         d2 = new float[positions.length];
         order = new long[options.maxOffers];
         edges = new int[layout.degree];
@@ -56,7 +58,7 @@ final class Reconciler implements DiversitySelector.Pool {
 
     /** What one reconciler takes. */
     static long bytes(MergeLayout layout, MergeOptions options) {
-        return (1L + 2 * options.poolSize + options.maxOffers + 2 * layout.degree) * (layout.codeBytes + 48L);
+        return (1L + 2 * options.poolSize(layout.degree) + options.maxOffers + 2 * layout.degree) * (layout.codeBytes + 48L);
     }
 
     /**
@@ -88,7 +90,7 @@ final class Reconciler implements DiversitySelector.Pool {
 
         node.set(0, interval.codes, (position - interval.lo) * layout.codeBytes);
         all.distances(node, 0, offers, d2);
-        int kept = Math.min(offers, options.poolSize - m);
+        int kept = Math.min(offers, poolLimit - m);
         for (int o = 0; o < offers; o++) order[o] = (long) Float.floatToRawIntBits(d2[o]) << 32 | o;
         if (kept < offers) DiversitySelector.smallestFirst(order, offers, kept); // the nearest that fit
 

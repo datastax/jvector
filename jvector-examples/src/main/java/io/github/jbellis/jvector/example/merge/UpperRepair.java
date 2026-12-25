@@ -53,8 +53,8 @@ final class UpperRepair extends RepairGraph implements CodeScores.Codes {
         return positionOf[Arrays.binarySearch(ids, id)];
     }
 
-    void run(WorkingCodes working, float alpha, ForkJoinPool pool) throws Exception {
-        repair(working, alpha, pool, new AtomicFixedBitSet(ids.length), new int[ids.length]);
+    void run(EdgeRule rule, ForkJoinPool pool) throws Exception {
+        repair(rule, pool, new AtomicFixedBitSet(ids.length), new int[ids.length]);
     }
 
     /** Where {@code node}'s list is in its layer. */

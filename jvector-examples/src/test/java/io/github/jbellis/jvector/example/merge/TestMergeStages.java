@@ -278,8 +278,8 @@ public class TestMergeStages {
         for (float alpha : new float[] {1f, 1.2f}) {
             for (int c : order) {
                 if (edges.size() == degree || edges.contains(c)) continue;
-                float limit = (1 - distance(u, c) / 4) * alpha;
-                if (edges.stream().allMatch(j -> 1 - distance(c, j) / 4 <= limit)) edges.add(c);
+                float limit = distance(u, c) / (alpha * alpha);
+                if (edges.stream().allMatch(j -> !(distance(c, j) < limit))) edges.add(c);
             }
         }
         return edges;

@@ -59,7 +59,8 @@ import java.util.function.IntPredicate;
  *          {@link #reconnect}        link the nodes that no path from the entry node reaches
  * Phase 4  {@link #write}            write the edges, sorted back to id order, beside the full-precision vectors as a JVector index
  * </pre>
- * Distances are Euclidean, so DOT_PRODUCT and COSINE need unit-length vectors. The output's
+ * It works for every similarity, degree, alpha and set of layers that a graph can be built with, and for vectors of any
+ * length: see {@link WorkingCodes} for the distances it uses, and {@link EdgeRule} for how edges are chosen. The output's
  * ordinals are the first graph's, then the second's. The stages run once each, in this order.
  */
 final class OutOfCoreGraphMerger implements Closeable {
@@ -84,6 +85,7 @@ final class OutOfCoreGraphMerger implements Closeable {
     final MergeLayout layout;
 
     Training training;
+    private EdgeRule rule;
     int[] positionOf, idAt;
     Cells cells;
     /** The node searches start from. */
@@ -148,7 +150,7 @@ final class OutOfCoreGraphMerger implements Closeable {
             budget = new MemoryBudget(memoryLimit);
             budget.reserve("the open graphs and the threads' I/O buffers", MemoryPlan.baseBytes(this.graphs, options)); // for good
             layout = new MergeLayout(sources.nodes, sources.degree, options.working.bytes(sources.dimension), plan.intervalNodes, plan.halo, options.probes);
-            if (options.poolSize <= layout.degree) throw new IllegalArgumentException("the pool must exceed the degree " + layout.degree);
+            options.poolSize(layout.degree); // checked
             if (layout.intervals >= 1 << REQUEST_INTERVAL_BITS) throw new IllegalArgumentException("too many intervals");
             dir = Files.createTempDirectory(workDir, "merge");
         } catch (IOException | RuntimeException e) {
@@ -248,6 +250,10 @@ final class OutOfCoreGraphMerger implements Closeable {
         try (var lease = budget.reserve("the scan's buffers", SourceScan.bytes(graphs, layout, options))) {
             scan = SourceScan.run(sources, training, layout, upperLayers, scanFile, disk, scanners);
         }
+        // The scan's file and the upper layers' codes are from before the longest vector was known.
+        training.extend(scan.extent);
+        upperLayers.adjust(training.codes);
+        rule = new EdgeRule(training.codes, options.alpha, options.diverse);
         positionOf = scan.positionOf;
         idAt = scan.idAt;
         cells = scan.cells;
@@ -257,7 +263,7 @@ final class OutOfCoreGraphMerger implements Closeable {
 
     void mergeUpperLayers() throws IOException {
         mergedLease = budget.reserve("the merged upper layers", UpperLayers.mergedBytes(graphs));
-        upper = upperLayers.merge(graphs, layout, options, training.codes, training.clusters.count, dir, disk, loaders, repairers, budget);
+        upper = upperLayers.merge(graphs, layout, options, rule, training.clusters.count, dir, disk, loaders, repairers, budget);
         upperLayers = null;
         keptLease.close();
     }
@@ -281,6 +287,7 @@ final class OutOfCoreGraphMerger implements Closeable {
                     MergeLayout.putInt(s.work, out + MergeLayout.WORK_ID, id);
                     MergeLayout.putInt(s.work, out + MergeLayout.WORK_META, degree << 1 | sources.source(id));
                     System.arraycopy(s.scan, in, s.work, out + MergeLayout.WORK_CODE, layout.codeBytes);
+                    training.codes.adjust(s.work, out + MergeLayout.WORK_CODE);
                     System.arraycopy(s.scan, in + layout.scanNear, s.work, out + layout.workNear, (layout.probes - 1) * Integer.BYTES);
                     for (int e = 0; e < degree; e++) {
                         int neighbor = MergeLayout.getInt(s.scan, in + layout.scanDegree + 4 + 4 * e), v = positionOf[neighbor];
@@ -330,6 +337,7 @@ final class OutOfCoreGraphMerger implements Closeable {
                     for (var c = current.wanted.cursor(request(first), request(end)); c.hasNext(); ) {
                         int id = (int) (c.key() >>> REQUEST_INTERVAL_BITS), wanting = wanting(c, id, intervals);
                         int code = (id - current.from) * layout.scanBytes, position = positionOf[id];
+                        training.codes.adjust(current.scan, code); // once: a node's requests come together
                         if (wanting >= many && popular.add(position, current.scan, code)) continue;
                         for (int k = 0; k < wanting; k++) {
                             ExternalSorter.putLong(out, n * layout.remoteBytes, (long) intervals[k] << 32 | position);
@@ -476,7 +484,7 @@ final class OutOfCoreGraphMerger implements Closeable {
 
     private void prune(Interval[] intervals) throws IOException {
         var pruners = new TilePruner[options.threads];
-        for (int t = 0; t < pruners.length; t++) pruners[t] = new TilePruner(layout, options, cells, training.codes, links, visitors);
+        for (int t = 0; t < pruners.length; t++) pruners[t] = new TilePruner(layout, options, cells, rule, links, visitors);
         var outputs = new ProvisionalInterval[] {new ProvisionalInterval(layout), new ProvisionalInterval(layout)};
         intervals[0].load(0, null, loaders);
         for (int p = 0; p < layout.intervals; p++) {
@@ -629,7 +637,7 @@ final class OutOfCoreGraphMerger implements Closeable {
             for (int i = 0; i < stored.length; i++) stored[i] = new ProvisionalInterval(layout);
             var graph = new BaseRepair(layout, entryPosition, intervals.of, stored, (p, into) -> into.read(merged(p), disk), loaders, ahead, budget, walk, training.codes);
             try {
-                graph.repair(training.codes, options.alpha, repairers, walk.visited, walk.parent);
+                graph.repair(rule, repairers, walk.visited, walk.parent);
             } finally {
                 graph.finishReading();
             }
@@ -717,7 +725,7 @@ final class OutOfCoreGraphMerger implements Closeable {
     }
 
     private final class ReconcileScratch {
-        final Reconciler reconciler = new Reconciler(layout, options, training.codes);
+        final Reconciler reconciler = new Reconciler(layout, options, rule);
         final byte[] records = new byte[RECONCILE_BLOCK * layout.finalBytes];
         long edges;
     }

@@ -16,10 +16,6 @@
 
 package io.github.jbellis.jvector.example.merge;
 
-import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
-import io.github.jbellis.jvector.vector.VectorUtil;
-import io.github.jbellis.jvector.vector.VectorizationProvider;
-import io.github.jbellis.jvector.vector.types.VectorFloat;
 import org.junit.Test;
 
 import java.util.ArrayList;
@@ -31,50 +27,60 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public class TestDiversitySelector {
-    /** Against the rule written out with JVector's own scores of the vectors. */
+    /** Against the rule written out on the vectors: drop a candidate that a chosen edge is alpha times closer to than the node is. */
     @Test
-    public void choosesWhatTheRuleSaysOnScores() {
-        var vts = VectorizationProvider.getInstance().getVectorTypeSupport();
-        var dot = VectorSimilarityFunction.DOT_PRODUCT;
+    public void choosesWhatTheRuleSays() {
         Random r = new Random(11);
-        int full = 0;
-        for (int trial = 0; trial < 300; trial++) {
-            int n = 20 + r.nextInt(100), degree = 16;
-            var v = new VectorFloat<?>[n + 1]; // the last is the node
-            for (int i = 0; i <= n; i++) {
-                float[] x = new float[24];
-                for (int d = 0; d < 24; d++) x[d] = (d < 6 ? 1 : 0) + 0.5f * (float) r.nextGaussian();
-                v[i] = vts.createFloatVector(x);
-                VectorUtil.l2normalize(v[i]);
-            }
-            Integer[] order = new Integer[n];
-            for (int i = 0; i < n; i++) order[i] = i;
-            Arrays.sort(order, (a, b) -> Float.compare(dot.compare(v[n], v[b]), dot.compare(v[n], v[a])));
-            List<Integer> expected = new ArrayList<>();
-            for (float alpha : new float[] {1f, 1.2f}) {
-                for (int c : order) {
-                    if (expected.size() == degree || expected.contains(c)) continue;
-                    if (expected.stream().allMatch(j -> dot.compare(v[c], v[j]) <= dot.compare(v[n], v[c]) * alpha)) expected.add(c);
+        for (float alpha : new float[] {0.9f, 1f, 1.1f, 1.2f, 1.5f, 2f}) {
+            int full = 0, dropped = 0;
+            for (int trial = 0; trial < 100; trial++) {
+                int n = 20 + r.nextInt(100), degree = 16;
+                double[][] v = new double[n + 1][24]; // the last is the node
+                for (double[] x : v) for (int d = 0; d < 24; d++) x[d] = (d < 6 ? 1 : 0) + 0.5 * r.nextGaussian();
+                Integer[] order = new Integer[n];
+                for (int i = 0; i < n; i++) order[i] = i;
+                Arrays.sort(order, (a, b) -> Double.compare(distance(v[n], v[a]), distance(v[n], v[b])));
+                List<Integer> expected = new ArrayList<>();
+                List<Double> rounds = new ArrayList<>(List.of(1.0));
+                for (double a = 1.2; a < alpha - 1e-3; a += 0.2) rounds.add(a);
+                if (alpha > 1) rounds.add((double) alpha);
+                for (double a : rounds) {
+                    for (int c : order) {
+                        if (expected.size() == degree || expected.contains(c)) continue;
+                        if (expected.stream().noneMatch(j -> a * distance(v[c], v[j]) < distance(v[n], v[c]))) expected.add(c);
+                    }
                 }
+                float[] d2 = new float[n];
+                for (int i = 0; i < n; i++) d2[i] = squared(v[n], v[i]);
+                var selector = new DiversitySelector(degree, n, new EdgeRule(null, alpha, true));
+                int m = selector.select(d2, n, new DiversitySelector.Pool() {
+                    final int[] chosen = new int[degree];
+                    @Override public void choose(int candidate, int nth) { chosen[nth] = candidate; }
+                    @Override public float nearestChosen(int candidate, int count) {
+                        float best = Float.MAX_VALUE;
+                        for (int j = 0; j < count; j++) best = Math.min(best, squared(v[candidate], v[chosen[j]]));
+                        return best;
+                    }
+                });
+                var actual = new ArrayList<Integer>();
+                for (int e = 0; e < m; e++) actual.add(selector.edges[e]);
+                assertEquals("alpha " + alpha, expected, actual);
+                if (m == degree) full++;
+                if (m < degree) dropped++;
             }
-            float[] d2 = new float[n];
-            for (int i = 0; i < n; i++) d2[i] = VectorUtil.squareL2Distance(v[n], v[i]);
-            var selector = new DiversitySelector(degree, n, 1.2f);
-            int m = selector.select(d2, n, new DiversitySelector.Pool() {
-                final int[] chosen = new int[degree];
-                @Override public void choose(int candidate, int nth) { chosen[nth] = candidate; }
-                @Override public float nearestChosen(int candidate, int count) {
-                    float best = Float.MAX_VALUE;
-                    for (int j = 0; j < count; j++) best = Math.min(best, VectorUtil.squareL2Distance(v[candidate], v[chosen[j]]));
-                    return best;
-                }
-            });
-            var actual = new ArrayList<Integer>();
-            for (int e = 0; e < m; e++) actual.add(selector.edges[e]);
-            assertEquals(expected, actual);
-            if (m == degree) full++;
+            assertTrue(alpha + ": " + full + " full, " + dropped + " not", alpha < 1.2f ? dropped > 0 : full > 0);
         }
-        assertTrue(full > 50);
+    }
+
+    private static double distance(double[] a, double[] b) {
+        double sum = 0;
+        for (int d = 0; d < a.length; d++) sum += (a[d] - b[d]) * (a[d] - b[d]);
+        return Math.sqrt(sum);
+    }
+
+    private static float squared(double[] a, double[] b) {
+        double d = distance(a, b);
+        return (float) (d * d);
     }
 
     @Test

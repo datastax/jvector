@@ -15,6 +15,7 @@
  */
 package io.github.jbellis.jvector.example.merge;
 
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.io.IOException;
@@ -24,7 +25,10 @@ import java.io.IOException;
  * copies them from interval to interval and chooses every edge by their distances, and knows nothing else about them.
  * It need not be a code the merged index stores.
  * <p>
- * A distance is an estimate of the squared Euclidean distance of the two vectors.
+ * A distance is an estimate of a squared Euclidean distance, and orders pairs as the index's similarity does, reversed:
+ * of the vectors themselves for EUCLIDEAN, and of the vectors at unit length for COSINE. For DOT_PRODUCT it is that of the
+ * vectors with a coordinate added that gives all of them the length M of the longest, which is 2 (M&sup2; - a.b); for unit
+ * vectors nothing is added. So whatever the similarity, and whether or not the vectors are normalized, rules on distances apply.
  */
 interface WorkingCodes {
     /** A sort of code before it is fitted, which is all that planning a merge's memory needs. */
@@ -37,7 +41,7 @@ interface WorkingCodes {
 
         long modelBytes(int dimension);
 
-        WorkingCodes fit(Sample sample) throws IOException;
+        WorkingCodes fit(Sample sample, VectorSimilarityFunction similarity) throws IOException;
     }
 
     /** Full-precision vectors that are read again for each scan, never all held. */
@@ -59,6 +63,37 @@ interface WorkingCodes {
     }
 
     int bytes();
+
+    /** The index's similarity score of two vectors at {@code distance}, on JVector's scale. */
+    float score(float distance);
+
+    /** The distance that has {@code score}. */
+    float distance(float score);
+
+    /**
+     * The codes to cluster the vectors by, of the same size. They are others where these are for dot products of vectors
+     * of different lengths: then clusters are of directions, or the long vectors would be nearest to everything.
+     */
+    default WorkingCodes placing() {
+        return this;
+    }
+
+    /**
+     * What a code may need to know the largest of over all vectors, not only the sample's: for dot products, the squared
+     * length. 0 if nothing.
+     */
+    default float extent(VectorFloat<?> vector) {
+        return 0;
+    }
+
+    /** These codes for when the largest {@link #extent} is known. Codes written before have to be {@link #adjust adjusted}, once each. */
+    default WorkingCodes extended(float largest) {
+        return this;
+    }
+
+    /** Turns the code at {@code codes[at]}, written before these codes were {@link #extended}, into one of these. */
+    default void adjust(byte[] codes, int at) {
+    }
 
     /** Writes the code of {@code vector}; for many threads. */
     void encode(VectorFloat<?> vector, byte[] to, int at);

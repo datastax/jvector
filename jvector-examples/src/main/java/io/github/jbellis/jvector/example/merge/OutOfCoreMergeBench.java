@@ -186,6 +186,7 @@ public final class OutOfCoreMergeBench {
         o.popularBytes = (long) integer("popularMb", (int) (o.popularBytes >> 20)) << 20;
         o.sortBytes = (long) integer("sortMb", (int) (o.sortBytes >> 20)) << 20;
         o.threads = integer("threads", o.threads);
+        o.diverse = !"false".equals(args.get("diverse"));
         o.reconnect = !"false".equals(args.get("reconnect"));
         return o;
     }

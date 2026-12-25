@@ -90,9 +90,11 @@ final class UpperLayers {
     private static long scratchBytes(MemoryPlan.Graphs g, MergeLayout layout, MergeOptions o) {
         if (g.layerNodes.length == 0) return 0;
         long n = g.layerNodes[0], degree = g.layerDegrees[0];
+        int most = java.util.Arrays.stream(g.layerDegrees).max().getAsInt();
+        var layer = new MergeLayout((int) n, most, layout.codeBytes, (int) n, 0, layout.probes);
         // The sort by position and its two maps; an interval without its vectors; its provisional edges
         return n * (24 + 2 * Integer.BYTES + Integer.BYTES * (degree + layout.probes) + Integer.BYTES * (1 + degree) + 1) + UpperRepair.bytes((int) n)
-               + (TilePruner.bytes(layout, o) + Reconciler.bytes(layout, o)) * o.threads;
+               + (TilePruner.bytes(layer, o) + Reconciler.bytes(layer, o)) * o.threads;
     }
 
     /** What merging takes in all besides the kept and the merged. The new edges are not known before; this many were never seen. */
@@ -140,13 +142,18 @@ final class UpperLayers {
         MergeLayout.getInts(record, nearAt, near, i * (probes - 1), probes - 1);
     }
 
+    /** Once the scan is done: see {@link WorkingCodes#adjust}. */
+    void adjust(WorkingCodes working) {
+        for (int i = 0; i < ids.length; i++) working.adjust(codes, i * codeBytes);
+    }
+
     /** Merges every layer; layer L is at index L - 1. The vectors are released. */
-    Layer[] merge(MemoryPlan.Graphs graphs, MergeLayout base, MergeOptions options, WorkingCodes working, int cells, Path dir, Disk disk, Workers workers, ForkJoinPool pool, MemoryBudget budget) throws IOException {
+    Layer[] merge(MemoryPlan.Graphs graphs, MergeLayout base, MergeOptions options, EdgeRule rule, int cells, Path dir, Disk disk, Workers workers, ForkJoinPool pool, MemoryBudget budget) throws IOException {
         var layers = new Layer[maxLevel()];
         try (var lease = budget.reserve("the upper layers' merge", scratchBytes(graphs, base, options))) {
-            for (int level = layers.length; level >= 1; level--) layers[level - 1] = merge(level, options, working, cells, dir, disk, workers, budget);
+            for (int level = layers.length; level >= 1; level--) layers[level - 1] = merge(level, options, rule, cells, dir, disk, workers, budget);
             if (options.reconnect && layers.length > 0) {
-                new UpperRepair(layers, ids, firstNodeAt, firstPositionOf, codes, codeBytes, entry()).run(working, options.alpha, pool);
+                new UpperRepair(layers, ids, firstNodeAt, firstPositionOf, codes, codeBytes, entry()).run(rule, pool);
             }
         } catch (IOException | RuntimeException e) {
             throw e;
@@ -173,7 +180,7 @@ final class UpperLayers {
         }
     }
 
-    private Layer merge(int level, MergeOptions options, WorkingCodes working, int cellCount, Path dir, Disk disk, Workers workers, MemoryBudget budget) throws IOException {
+    private Layer merge(int level, MergeOptions options, EdgeRule rule, int cellCount, Path dir, Disk disk, Workers workers, MemoryBudget budget) throws IOException {
         int[] nodes = idsOf(level);
         int n = nodes.length, degree = 0;
         for (var g : sources.graphs) if (level <= g.getMaxLevel()) degree = Math.max(degree, g.getDegree(level));
@@ -219,12 +226,12 @@ final class UpperLayers {
              var offers = links.new Segments();
              var none = new ExternalSorter(dir, "layer" + level + "-none", layout.remoteBytes, SORT_BYTES, options.threads, disk, budget)) {
             var pruners = new TilePruner[options.threads];
-            workers.forEachBlock(0, n, options.tileNodes, w -> pruners[w] = new TilePruner(layout, options, cells, working, links, none),
+            workers.forEachBlock(0, n, options.tileNodes, w -> pruners[w] = new TilePruner(layout, options, cells, rule, links, none),
                     (pruner, from, to) -> pruner.prune(interval, from, to, provisional));
             for (var p : pruners) if (p != null) p.flush();
             links.finish();
             offers.load(0, (long) n << 32);
-            workers.forEachBlock(0, n, 256, w -> new Reconciler(layout, options, working), (r, from, to) -> {
+            workers.forEachBlock(0, n, 256, w -> new Reconciler(layout, options, rule), (r, from, to) -> {
                 var inside = offers.cursor((long) from << 32, (long) to << 32);
                 for (int position = from; position < to; position++) {
                     int i = nodeAt[position], count = r.reconcile(interval, provisional, position, inside);

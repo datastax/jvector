@@ -31,6 +31,18 @@ abstract class RepairGraph implements TreeSafeOrphanReconnect.Graph {
     /** How widely the repair searches for an unreached node's neighborhood: the graph builder's default beam width. */
     private static final int BEAM_WIDTH = 100;
 
+    private EdgeRule rule;
+
+    @Override
+    public final float diversityThreshold(float score, float alpha) {
+        return rule.threshold(score, alpha);
+    }
+
+    @Override
+    public final float nextAlpha(float alpha) {
+        return rule.next(alpha);
+    }
+
     /** The neighbors of {@code node}, in an array that does not change. */
     abstract int[] list(int level, int node);
 
@@ -43,13 +55,14 @@ abstract class RepairGraph implements TreeSafeOrphanReconnect.Graph {
     abstract CodeScores.Codes codes();
 
     /** Makes every node of every layer reachable from the entry node in that layer. */
-    final void repair(WorkingCodes working, float alpha, ForkJoinPool pool, AtomicFixedBitSet visited, int[] parent) throws Exception {
+    final void repair(EdgeRule rule, ForkJoinPool pool, AtomicFixedBitSet visited, int[] parent) throws Exception {
+        this.rule = rule;
         try (var searchers = ExplicitThreadLocal.withInitial(() -> {
             var searcher = new GraphSearcher.Builder(getView()).build();
             searcher.usePruning(false);
             return searcher;
         })) {
-            new TreeSafeOrphanReconnect(this, new CodeScores(working, codes()), alpha, BEAM_WIDTH, pool, searchers, true).run(visited, parent);
+            new TreeSafeOrphanReconnect(this, new CodeScores(rule.codes, codes()), rule.last(), BEAM_WIDTH, pool, searchers, true).run(visited, parent);
         }
     }
 

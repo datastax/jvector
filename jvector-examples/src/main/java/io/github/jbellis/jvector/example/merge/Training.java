@@ -16,7 +16,6 @@
 package io.github.jbellis.jvector.example.merge;
 
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
-import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
@@ -28,7 +27,8 @@ import java.io.IOException;
  * trained on the coded sample. Only a block of full-precision vectors per thread is ever in memory.
  */
 final class Training {
-    final WorkingCodes codes;
+    /** From the scan's end on, {@link #extend extended}. */
+    WorkingCodes codes;
     final Clusters clusters;
 
     private Training(WorkingCodes codes, Clusters clusters) {
@@ -36,22 +36,24 @@ final class Training {
         this.clusters = clusters;
     }
 
+    void extend(float largest) {
+        codes = codes.extended(largest);
+    }
+
     static Training train(MergeSources sources, VectorSimilarityFunction similarity, MergeOptions options, Workers workers) throws IOException {
         var sample = new SourceSample(sources, options.trainingVectors(sources.nodes), workers);
-        var codes = options.working.fit(sample);
+        var codes = options.working.fit(sample, similarity);
+        var placing = codes.placing();
         int n = sample.size(), stride = codes.bytes();
         var coded = new byte[(n + Clusters.BATCH - 1) / Clusters.BATCH][];
         sample.scan((first, vectors, count) -> { // a block is a whole number of batches
             for (int i = 0; i < count; i++) {
-                if (similarity != VectorSimilarityFunction.EUCLIDEAN && Math.abs(VectorUtil.dotProduct(vectors[i], vectors[i]) - 1) > 1e-2f) {
-                    throw new IllegalArgumentException(similarity + " needs unit-length vectors");
-                }
                 int at = first + i, batch = at / Clusters.BATCH;
                 if (at % Clusters.BATCH == 0) coded[batch] = new byte[Clusters.BATCH * stride];
-                codes.encode(vectors[i], coded[batch], at % Clusters.BATCH * stride);
+                placing.encode(vectors[i], coded[batch], at % Clusters.BATCH * stride);
             }
         });
-        return new Training(codes, Clusters.train(coded, n, codes, sources.dimension, options.cells(sources.nodes), 8, options.seed));
+        return new Training(codes, Clusters.train(coded, n, placing, sources.dimension, options.cells(sources.nodes), 8, options.seed));
     }
 
     /** What training holds at most, the open graphs aside. */

@@ -52,12 +52,14 @@ final class MergeOptions {
     int seeds = 8;
     /** Rounds of following edges; the proposal's one-hop expansion is 1. */
     int rounds = 1;
-    /** Candidates a node's edges are chosen from, the node's existing edges included. */
-    int poolSize = 96;
+    /** Candidates a node's edges are chosen from, the node's existing edges included; or 0 for three times its degree, and 96 or more. */
+    int poolSize;
     /** Reverse edges considered per node in Phase 3; more than this are dropped and counted. */
     int maxOffers = 1024;
-    /** The diversity rule's largest alpha. */
+    /** The diversity rule's largest alpha. An index does not record the one it was built with: the caller has to give it. */
     float alpha = 1.2f;
+    /** False chooses the nearest candidates without the diversity rule, to measure what the rule is worth. */
+    boolean diverse = true;
     /** Memory for the vectors that the most intervals want, which are then not copied to disk for each of them; or 0. */
     long popularBytes;
     /** Memory of one external sorter; at most two fill at a time; or 0. */
@@ -76,6 +78,12 @@ final class MergeOptions {
         if (cells > 0) return cells;
         long k = Math.round(1024 * Math.pow(nodes / 2e6, 0.6) / 64) * 64;
         return (int) Math.max(1, Math.min(Math.max(64, k), Math.max(1, nodes / 32)));
+    }
+
+    int poolSize(int degree) {
+        if (poolSize == 0) return Math.max(96, 3 * degree);
+        if (poolSize <= degree) throw new IllegalArgumentException("the pool of " + poolSize + " must exceed the degree " + degree);
+        return poolSize;
     }
 
     int trainingVectors(int nodes) {

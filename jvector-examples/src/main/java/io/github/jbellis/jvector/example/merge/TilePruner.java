@@ -40,6 +40,7 @@ final class TilePruner implements DiversitySelector.Pool {
     private final MergeLayout layout;
     private final MergeOptions options;
     private final WorkingCodes codes;
+    private final int poolLimit; // candidates an edge is chosen from
     private final int cellBlock; // vectors of a cell compared at a time
     private final Cells cells;
     private final DiversitySelector selector;
@@ -85,19 +86,20 @@ final class TilePruner implements DiversitySelector.Pool {
     long prunedNodes, copiedNodes, newEdges, crossIntervalEdges, candidates, compared, wantedNodes;
 
     /** @param links, visitors sorters of the new edges, and of the vectors sent to other intervals */
-    TilePruner(MergeLayout layout, MergeOptions options, Cells cells, WorkingCodes codes, ExternalSorter links, ExternalSorter visitors) {
+    TilePruner(MergeLayout layout, MergeOptions options, Cells cells, EdgeRule rule, ExternalSorter links, ExternalSorter visitors) {
         this.layout = layout;
-        this.codes = codes;
+        codes = rule.codes;
         cellBlock = codes.maxRows();
         this.options = options;
         this.cells = cells;
-        selector = new DiversitySelector(layout.degree, options.poolSize, options.alpha);
+        poolLimit = options.poolSize(layout.degree);
+        selector = new DiversitySelector(layout.degree, poolLimit, rule);
         this.links = new Outbox(links);
         this.visitors = new Outbox(visitors);
         visited = new int[layout.degree];
         int nodes = options.tileNodes;
         tile = codes.rows(nodes);
-        nearest = new long[nodes][2 * options.poolSize];
+        nearest = new long[nodes][2 * poolLimit];
         nearestCount = new int[nodes];
         room = new int[nodes];
         nearestBar = new float[nodes];
@@ -110,7 +112,7 @@ final class TilePruner implements DiversitySelector.Pool {
         hitRows = new int[nodes * cellBlock];
         hitD2 = new float[nodes * cellBlock];
         bars = new float[nodes];
-        int maxFound = layout.degree * (1 + options.seeds * options.rounds) + options.poolSize;
+        int maxFound = layout.degree * (1 + options.seeds * options.rounds) + poolLimit;
         foundPosition = new int[maxFound];
         followedPosition = new int[layout.degree * options.seeds];
         followedAt = new int[layout.degree * options.seeds];
@@ -118,12 +120,12 @@ final class TilePruner implements DiversitySelector.Pool {
         foundD2 = new float[maxFound];
         expanded = new boolean[maxFound];
         order = new long[maxFound];
-        pool = codes.rows(options.poolSize);
+        pool = codes.rows(poolLimit);
         chosen = codes.rows(layout.degree);
         chosenD2 = new float[layout.degree];
-        poolPosition = new int[options.poolSize];
-        poolNew = new boolean[options.poolSize];
-        poolD2 = new float[options.poolSize];
+        poolPosition = new int[poolLimit];
+        poolNew = new boolean[poolLimit];
+        poolD2 = new float[poolLimit];
         int capacity = Integer.highestOneBit(maxFound) * 4;
         seen = new int[capacity];
         seenEpoch = new int[capacity];
@@ -131,11 +133,11 @@ final class TilePruner implements DiversitySelector.Pool {
 
     /** What one pruner takes. */
     static long bytes(MergeLayout layout, MergeOptions options) {
-        long nodes = options.tileNodes, stored = layout.codeBytes;
-        long maxFound = layout.degree * (1L + (long) options.seeds * options.rounds) + options.poolSize;
-        return nodes * (stored + 2L * options.poolSize * Long.BYTES + 16L * layout.probes + 8L * 64 + 32)
+        long poolSize = options.poolSize(layout.degree), nodes = options.tileNodes, stored = layout.codeBytes;
+        long maxFound = layout.degree * (1L + (long) options.seeds * options.rounds) + poolSize;
+        return nodes * (stored + 2L * poolSize * Long.BYTES + 16L * layout.probes + 8L * 64 + 32)
                + maxFound * (8 * Integer.BYTES + 1 + 2 * Long.BYTES + 4 * 2 * Integer.BYTES) + 8L * layout.degree * options.seeds
-               + (options.poolSize + layout.degree) * (stored + 32) + 2 * (64L << 10);
+               + (poolSize + layout.degree) * (stored + 32) + 2 * (64L << 10);
     }
 
     /** Prunes positions {@code [from, to)} of {@code interval}, at most a tile's worth, into {@code out}. */
@@ -158,7 +160,7 @@ final class TilePruner implements DiversitySelector.Pool {
         int pairs = 0;
         for (int t = 0; t < nodes; t++) {
             nearestCount[t] = 0;
-            room[t] = options.poolSize - Interval.degree(interval.meta[from + t - interval.lo]);
+            room[t] = poolLimit - Interval.degree(interval.meta[from + t - interval.lo]);
             nearestBar[t] = Float.POSITIVE_INFINITY;
             int slot = from + t - interval.lo, other = 1 - Interval.origin(interval.meta[slot]);
             for (int p = 0; p < layout.probes; p++) {
@@ -342,7 +344,7 @@ final class TilePruner implements DiversitySelector.Pool {
 
     /** The existing neighbours, then the closest others. */
     private void fillPool(int existing) {
-        int others = found - existing, space = options.poolSize - existing;
+        int others = found - existing, space = poolLimit - existing;
         for (int f = 0; f < others; f++) {
             order[f] = (long) Float.floatToRawIntBits(foundD2[existing + f]) << 32 | (existing + f);
         }

@@ -41,12 +41,15 @@ final class SourceScan {
     /** The node nearest to the mean of the vectors: where searches of the merged graph start. */
     private int central;
     private float centralDistance = Float.MAX_VALUE;
+    /** The largest {@link WorkingCodes#extent} of any vector. */
+    float extent;
 
     int central() {
         return central;
     }
 
-    private synchronized void central(int id, float distance) {
+    private synchronized void central(int id, float distance, float extent) {
+        this.extent = Math.max(this.extent, extent);
         if (distance < centralDistance || (distance == centralDistance && id < central)) {
             central = id;
             centralDistance = distance;
@@ -62,14 +65,18 @@ final class SourceScan {
         var scan = new SourceScan(layout.nodes);
         int[] keys = scan.positionOf; // twice the cell, plus the graph, until every node has one
         var codes = training.codes;
+        var placing = codes.placing();
+        boolean placedAsCoded = placing == codes;
         try (FileChannel ch = Disk.create(file)) {
             workers.forEachBlock(0, layout.nodes, BLOCK, w -> new Scratch(sources, training, layout), (s, from, to) -> {
                 int nearest = from;
-                float nearestDistance = Float.MAX_VALUE;
+                float nearestDistance = Float.MAX_VALUE, extent = 0;
                 for (int id = from; id < to; id++) {
                     int at = (id - from) * layout.scanBytes;
                     s.reader.vector(id, s.vector);
                     codes.encode(s.vector, s.records, at);
+                    extent = Math.max(extent, codes.extent(s.vector));
+                    if (!placedAsCoded) placing.encode(s.vector, s.placed, (id - from) * layout.codeBytes);
                     int degree = s.reader.neighbors(id, s.neighbors);
                     MergeLayout.putInt(s.records, at + layout.scanDegree, degree);
                     MergeLayout.putInts(s.records, at + layout.scanDegree + Integer.BYTES, s.neighbors, 0, degree);
@@ -81,7 +88,8 @@ final class SourceScan {
                 }
                 for (int first = from; first < to; first += Clusters.BATCH) {
                     int n = Math.min(Clusters.BATCH, to - first);
-                    training.clusters.nearest(s.records, layout.scanBytes, first - from, n, s.cells);
+                    if (placedAsCoded) training.clusters.nearest(s.records, layout.scanBytes, first - from, n, s.cells);
+                    else training.clusters.nearest(s.placed, layout.codeBytes, first - from, n, s.cells);
                     for (int i = 0; i < n; i++) {
                         int id = first + i, mine = i * layout.probes;
                         keys[id] = 2 * s.cells.cells[mine] + sources.source(id);
@@ -92,7 +100,7 @@ final class SourceScan {
                     int at = (id - from) * layout.scanBytes;
                     if (upper.contains(id)) upper.keep(id, Clusters.key(keys[id] >>> 1, keys[id] & 1), s.records, at, at + layout.scanNear);
                 }
-                scan.central(nearest, nearestDistance);
+                scan.central(nearest, nearestDistance, extent);
                 disk.write(ch, (long) from * layout.scanBytes, s.records, 0, (to - from) * layout.scanBytes);
             });
         }
@@ -139,7 +147,7 @@ final class SourceScan {
 
     /** What the scan holds, besides the maps by position and by id. */
     static long bytes(MemoryPlan.Graphs g, MergeLayout layout, MergeOptions o) {
-        long perThread = BLOCK * (layout.scanBytes + g.windowBytes) + Clusters.BATCH * 64L * 8;
+        long perThread = BLOCK * (layout.scanBytes + layout.codeBytes + g.windowBytes) + Clusters.BATCH * 64L * 8;
         return (perThread + 2L * o.cells(g.nodes) * Integer.BYTES) * o.scanThreads;
     }
 
@@ -148,6 +156,7 @@ final class SourceScan {
         final VectorFloat<?> vector;
         final Clusters.Scratch cells;
         final byte[] records;
+        final byte[] placed; // the codes the vectors are clustered by, if they are others
         final int[] neighbors;
 
         Scratch(MergeSources sources, Training training, MergeLayout layout) {
@@ -156,7 +165,8 @@ final class SourceScan {
             reader.window(BLOCK);
             vector = vts.createFloatVector(sources.dimension);
             records = new byte[BLOCK * layout.scanBytes];
-            cells = new Clusters.Scratch(training.codes, layout.probes);
+            placed = training.codes.placing() == training.codes ? null : new byte[BLOCK * layout.codeBytes];
+            cells = new Clusters.Scratch(training.codes.placing(), layout.probes);
             neighbors = new int[layout.degree];
         }
     }

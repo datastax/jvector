@@ -183,7 +183,7 @@ public class TestReconnect {
             }
             assertTrue(unreached(layers[0], m.entry) > 10);
             var pool = new ForkJoinPool(4);
-            new UpperRepair(layers, ids, same, same, codes, m.layout.codeBytes, m.entry).run(m.training.codes, 1.2f, pool);
+            new UpperRepair(layers, ids, same, same, codes, m.layout.codeBytes, m.entry).run(new EdgeRule(m.training.codes, 1.2f, true), pool);
             pool.shutdown();
             for (var layer : layers) assertEquals(0, unreached(layer, m.entry));
         }

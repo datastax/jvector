@@ -34,40 +34,92 @@ final class Int8Codes implements WorkingCodes {
 
         @Override
         public long fitBytes(int dimension, int sample) {
-            return (sample / Sample.BLOCK + 2L) * dimension * Double.BYTES;
+            return (sample / Sample.BLOCK + 2L) * 2 * dimension * Double.BYTES;
         }
 
         @Override
         public long modelBytes(int dimension) {
-            return 4L * dimension * Float.BYTES;
+            return 8L * dimension * Float.BYTES;
         }
 
         @Override
-        public WorkingCodes fit(Sample sample) throws IOException {
-            // A sum per block, added in order, so that the mean does not depend on which thread read what.
-            int dimension = sample.dimension();
-            var sums = new double[(sample.size() + Sample.BLOCK - 1) / Sample.BLOCK][];
+        public WorkingCodes fit(Sample sample, VectorSimilarityFunction similarity) throws IOException {
+            // Sums per block, of the vectors and of their directions, added in order, so that the means do not depend on
+            // which thread read what; and each block's largest and smallest squared length.
+            int dimension = sample.dimension(), blocks = (sample.size() + Sample.BLOCK - 1) / Sample.BLOCK;
+            var sums = new double[blocks][];
+            var longest = new float[blocks];
+            var shortest = new float[blocks];
             sample.scan((first, vectors, count) -> {
-                double[] sum = new double[dimension];
-                for (int i = 0; i < count; i++) for (int d = 0; d < dimension; d++) sum[d] += vectors[i].get(d);
+                double[] sum = new double[2 * dimension];
+                float most = 0, least = Float.POSITIVE_INFINITY;
+                for (int i = 0; i < count; i++) {
+                    float squared = VectorUtil.dotProduct(vectors[i], vectors[i]);
+                    most = Math.max(most, squared);
+                    least = Math.min(least, squared);
+                    double unit = squared > 0 ? 1 / Math.sqrt(squared) : 0;
+                    for (int d = 0; d < dimension; d++) {
+                        float x = vectors[i].get(d);
+                        sum[d] += x;
+                        sum[dimension + d] += x * unit;
+                    }
+                }
                 sums[first / Sample.BLOCK] = sum;
+                longest[first / Sample.BLOCK] = most;
+                shortest[first / Sample.BLOCK] = least;
             });
-            var mean = VectorizationProvider.getInstance().getVectorTypeSupport().createFloatVector(dimension);
-            for (int d = 0; d < dimension; d++) {
-                double total = 0;
-                for (double[] sum : sums) total += sum[d];
-                mean.set(d, (float) (total / sample.size()));
+            float most = 0, least = Float.POSITIVE_INFINITY;
+            for (int b = 0; b < blocks; b++) {
+                most = Math.max(most, longest[b]);
+                least = Math.min(least, shortest[b]);
             }
-            return new Int8Codes(new AffineInt8Quantization(dimension, VectorSimilarityFunction.EUCLIDEAN, mean));
+            var plain = meanOf(sums, 0, dimension, sample.size());
+            if (similarity == VectorSimilarityFunction.EUCLIDEAN) return new Int8Codes(plain, Geometry.PLAIN, 0, null);
+            boolean unit = least > 1 - UNIT && most < 1 + UNIT;
+            if (unit && similarity == VectorSimilarityFunction.DOT_PRODUCT) return new Int8Codes(plain, Geometry.LIFTED, 1, null);
+            var directions = new Int8Codes(meanOf(sums, dimension, dimension, sample.size()), Geometry.DIRECTION, 1, null);
+            return similarity == VectorSimilarityFunction.COSINE ? directions : new Int8Codes(plain, Geometry.LIFTED, most, directions);
         }
     };
 
+    private static VectorFloat<?> meanOf(double[][] sums, int from, int dimension, int count) {
+        var mean = VectorizationProvider.getInstance().getVectorTypeSupport().createFloatVector(dimension);
+        for (int d = 0; d < dimension; d++) {
+            double total = 0;
+            for (double[] sum : sums) total += sum[from + d];
+            mean.set(d, (float) (total / count));
+        }
+        return mean;
+    }
+
+    /** What the distances are between: the vectors, their directions, or the vectors lifted to one length, for dot products. */
+    private enum Geometry { PLAIN, DIRECTION, LIFTED }
+
+    /** How far from 1 a unit vector's squared length may be. */
+    private static final float UNIT = 1e-2f;
+
     final AffineInt8Quantization quantization;
     private final int dimension;
+    private final Geometry geometry;
+    private final float squaredLength; // of the lifted vectors, or 1
+    private final WorkingCodes placing;
+    private final VectorFloat<?> mean;
+    private final float meanSquared;
+    private final float added; // to the squared length since the codes to adjust were written
 
-    Int8Codes(AffineInt8Quantization quantization) {
-        this.quantization = quantization;
-        dimension = quantization.dimension();
+    private Int8Codes(VectorFloat<?> mean, Geometry geometry, float squaredLength, WorkingCodes placing) {
+        this(mean, geometry, squaredLength, placing, 0);
+    }
+
+    private Int8Codes(VectorFloat<?> mean, Geometry geometry, float squaredLength, WorkingCodes placing, float added) {
+        quantization = new AffineInt8Quantization(mean.length(), VectorSimilarityFunction.EUCLIDEAN, mean);
+        dimension = mean.length();
+        this.geometry = geometry;
+        this.squaredLength = squaredLength;
+        this.placing = placing == null ? this : placing;
+        this.mean = mean;
+        this.added = added;
+        meanSquared = VectorUtil.dotProduct(mean, mean);
     }
 
     @Override
@@ -76,13 +128,70 @@ final class Int8Codes implements WorkingCodes {
     }
 
     @Override
+    public WorkingCodes placing() {
+        return placing;
+    }
+
+    @Override
+    public float score(float distance) {
+        return geometry == Geometry.PLAIN ? 1 / (1 + distance) : (1 + squaredLength - distance / 2) / 2;
+    }
+
+    @Override
+    public float distance(float score) {
+        return geometry == Geometry.PLAIN ? 1 / score - 1 : 2 * (1 + squaredLength - 2 * score);
+    }
+
+    @Override
+    public float extent(VectorFloat<?> vector) {
+        return geometry == Geometry.LIFTED ? VectorUtil.dotProduct(vector, vector) : 0;
+    }
+
+    /** No two vectors have a product above the longest one's squared length, so with it no distance is negative. */
+    @Override
+    public WorkingCodes extended(float largest) {
+        if (geometry != Geometry.LIFTED || largest <= squaredLength || squaredLength == 1 && largest < 1 + UNIT) return this;
+        return new Int8Codes(mean, geometry, largest, placing, largest - squaredLength);
+    }
+
+    @Override
+    public void adjust(byte[] codes, int at) {
+        if (added == 0) return;
+        int length = at + dimension + 12;
+        MergeLayout.putFloat(codes, length, MergeLayout.getFloat(codes, length) + added);
+    }
+
+    /**
+     * A code ends with its vector's squared length, relative to the mean, and a distance is the two lengths' sum less
+     * twice the vectors' product. With M&sup2; - 2 m.a + m.m in place of the length, where m is the mean, the same sum
+     * is 2 (M&sup2; - a.b). For a unit vector and M = 1 the two are equal, and the length, which is
+     * that of the vector as coded, is more accurate.
+     */
+    @Override
     public void encode(VectorFloat<?> vector, byte[] to, int at) {
+        if (geometry == Geometry.PLAIN) {
+            encodeAsIs(vector, to, at);
+            return;
+        }
+        float squared = VectorUtil.dotProduct(vector, vector);
+        boolean unit = Math.abs(squared - 1) < UNIT;
+        if (geometry == Geometry.DIRECTION && squared > 0 && squared != 1) {
+            vector = vector.copy();
+            VectorUtil.scale(vector, (float) (1 / Math.sqrt(squared)));
+        }
+        encodeAsIs(vector, to, at);
+        if (geometry == Geometry.LIFTED && !(unit && squaredLength == 1)) {
+            MergeLayout.putFloat(to, at + dimension + 12, squaredLength - 2 * VectorUtil.dotProduct(vector, mean) + meanSquared);
+        }
+    }
+
+    private void encodeAsIs(VectorFloat<?> vector, byte[] to, int at) {
         System.arraycopy(quantization.encode(vector).row, 0, to, at, bytes());
     }
 
     @Override
     public float distanceToMean(byte[] from, int at) {
-        return MergeLayout.getFloat(from, at + dimension + 12); // the squared length
+        return MergeLayout.getFloat(from, at + dimension + 12);
     }
 
     @Override
@@ -93,9 +202,8 @@ final class Int8Codes implements WorkingCodes {
 
     @Override
     public void encodeFromMean(float[] offset, byte[] to) {
-        var mean = quantization.mean();
         for (int d = 0; d < dimension; d++) offset[d] += mean.get(d);
-        encode(VectorizationProvider.getInstance().getVectorTypeSupport().createFloatVector(offset), to, 0);
+        encodeAsIs(VectorizationProvider.getInstance().getVectorTypeSupport().createFloatVector(offset), to, 0);
     }
 
     @Override
