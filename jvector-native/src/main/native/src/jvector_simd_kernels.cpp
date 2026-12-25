@@ -2402,6 +2402,44 @@ HWY_FLATTEN float dot_product_i8(const int8_t *HWY_RESTRICT a, size_t aoffset,
     return (float)DotProductI8(a + aoffset, b + boffset, length);
 }
 
+// The dot products of a query with four rows, which share the loads of the query.
+HWY_INLINE void DotProducts1x4I8(const int8_t *HWY_RESTRICT q, const int8_t *HWY_RESTRICT r0, const int8_t *HWY_RESTRICT r1,
+                                 const int8_t *HWY_RESTRICT r2, const int8_t *HWY_RESTRICT r3, size_t length,
+                                 int32_t *HWY_RESTRICT out)
+{
+#if JV_ARCH_AARCH64 && HWY_HAVE_SCALABLE
+    const hn::ScalableTag<int8_t>               d8;
+    const hn::RepartitionToWideX2<decltype(d8)> d32;
+    const size_t lanes8 = hn::Lanes(d8);
+    auto sum0 = hn::Zero(d32), sum1 = hn::Zero(d32), sum2 = hn::Zero(d32), sum3 = hn::Zero(d32);
+    size_t i = 0;
+    for (; i + lanes8 <= length; i += lanes8) {
+        const auto vq = hn::LoadU(d8, q + i);
+        sum0 = hn::SumOfMulQuadAccumulate(d32, vq, hn::LoadU(d8, r0 + i), sum0);
+        sum1 = hn::SumOfMulQuadAccumulate(d32, vq, hn::LoadU(d8, r1 + i), sum1);
+        sum2 = hn::SumOfMulQuadAccumulate(d32, vq, hn::LoadU(d8, r2 + i), sum2);
+        sum3 = hn::SumOfMulQuadAccumulate(d32, vq, hn::LoadU(d8, r3 + i), sum3);
+    }
+    int32_t t0 = hn::ReduceSum(d32, sum0), t1 = hn::ReduceSum(d32, sum1);
+    int32_t t2 = hn::ReduceSum(d32, sum2), t3 = hn::ReduceSum(d32, sum3);
+    for (; i < length; i++) {
+        t0 += (int32_t)q[i] * r0[i];
+        t1 += (int32_t)q[i] * r1[i];
+        t2 += (int32_t)q[i] * r2[i];
+        t3 += (int32_t)q[i] * r3[i];
+    }
+    out[0] = t0;
+    out[1] = t1;
+    out[2] = t2;
+    out[3] = t3;
+#else
+    out[0] = DotProductI8(q, r0, length);
+    out[1] = DotProductI8(q, r1, length);
+    out[2] = DotProductI8(q, r2, length);
+    out[3] = DotProductI8(q, r3, length);
+#endif
+}
+
 // The exact int8 dot products of a query with `count` rows `stride` bytes apart, for scoring a gathered batch of
 // int8-quantized vectors in one call.
 HWY_FLATTEN void dot_rows_i8(const int8_t *HWY_RESTRICT q, size_t qoffset, const int8_t *HWY_RESTRICT rows,
@@ -2409,36 +2447,10 @@ HWY_FLATTEN void dot_rows_i8(const int8_t *HWY_RESTRICT q, size_t qoffset, const
 {
     q += qoffset;
     size_t r = 0;
-#if JV_ARCH_AARCH64 && HWY_HAVE_SCALABLE
-    // Four rows at a time share the loads of the query.
-    const hn::ScalableTag<int8_t>               d8;
-    const hn::RepartitionToWideX2<decltype(d8)> d32;
-    const size_t lanes8 = hn::Lanes(d8);
     for (; r + 4 <= count; r += 4) {
-        const int8_t *r0 = rows + r * stride, *r1 = r0 + stride, *r2 = r1 + stride, *r3 = r2 + stride;
-        auto sum0 = hn::Zero(d32), sum1 = hn::Zero(d32), sum2 = hn::Zero(d32), sum3 = hn::Zero(d32);
-        size_t i = 0;
-        for (; i + lanes8 <= length; i += lanes8) {
-            const auto vq = hn::LoadU(d8, q + i);
-            sum0 = hn::SumOfMulQuadAccumulate(d32, vq, hn::LoadU(d8, r0 + i), sum0);
-            sum1 = hn::SumOfMulQuadAccumulate(d32, vq, hn::LoadU(d8, r1 + i), sum1);
-            sum2 = hn::SumOfMulQuadAccumulate(d32, vq, hn::LoadU(d8, r2 + i), sum2);
-            sum3 = hn::SumOfMulQuadAccumulate(d32, vq, hn::LoadU(d8, r3 + i), sum3);
-        }
-        int32_t t0 = hn::ReduceSum(d32, sum0), t1 = hn::ReduceSum(d32, sum1);
-        int32_t t2 = hn::ReduceSum(d32, sum2), t3 = hn::ReduceSum(d32, sum3);
-        for (; i < length; i++) {
-            t0 += (int32_t)q[i] * r0[i];
-            t1 += (int32_t)q[i] * r1[i];
-            t2 += (int32_t)q[i] * r2[i];
-            t3 += (int32_t)q[i] * r3[i];
-        }
-        out[r] = t0;
-        out[r + 1] = t1;
-        out[r + 2] = t2;
-        out[r + 3] = t3;
+        const int8_t *row = rows + r * stride;
+        DotProducts1x4I8(q, row, row + stride, row + 2 * stride, row + 3 * stride, length, out + r);
     }
-#endif
     for (; r < count; ++r) {
         out[r] = DotProductI8(q, rows + r * stride, length);
     }
@@ -2672,6 +2684,45 @@ HWY_FLATTEN void nearest_aint8(const int8_t *HWY_RESTRICT vectors, size_t vector
                 }
             }
             hit_counts[i + g] = (int32_t)hits;
+        }
+    }
+}
+
+// The squared distances of one AINT8 vector, stored as for nearest_aint8, to `count` others scattered over up to four
+// arrays. where[i] is the i-th one's offset in its array, times four, plus the number of the array.
+//
+// `next` tells the same of vectors that a later call will need: they are fetched into the L2 cache meanwhile, a few after
+// each comparison, so that the processor does not have to wait for them then.
+HWY_FLATTEN void distances_aint8(const int8_t *query, size_t query_offset, const int8_t *array0, const int8_t *array1,
+                                 const int8_t *array2, const int8_t *array3, const int64_t *HWY_RESTRICT where, size_t count,
+                                 size_t dimension, const int64_t *HWY_RESTRICT next, size_t next_count,
+                                 float *HWY_RESTRICT distances)
+{
+    const int8_t *const arrays[4] = {array0, array1, array2, array3};
+    const int8_t *q = query + query_offset;
+    float own[4];
+    memcpy(own, q + dimension, sizeof(own));
+    const float base = (float)dimension * own[1] + own[2];
+    const size_t bytes = dimension + sizeof(own);
+    size_t fetched = 0;
+    for (size_t r = 0; r < count; r += 4) {
+        const size_t group = HWY_MIN(size_t{4}, count - r);
+        const int8_t *row[4];
+        int32_t dots[4];
+        for (size_t g = 0; g < group; g++) row[g] = arrays[where[r + g] & 3] + (where[r + g] >> 2);
+        if (group == 4) DotProducts1x4I8(q, row[0], row[1], row[2], row[3], dimension, dots);
+        else for (size_t g = 0; g < group; g++) dots[g] = DotProductI8(q, row[g], dimension);
+        for (size_t g = 0; g < group; g++) {
+            float terms[4];
+            memcpy(terms, row[g] + dimension, sizeof(terms));
+            const float product = terms[1] * base + own[1] * terms[2] + own[0] * terms[0] * (float)dots[g];
+            const float d = own[3] + terms[3] - 2.0f * product;
+            distances[r + g] = d > 0.0f ? d : 0.0f;
+        }
+        for (const size_t due = next_count * (r + group) / count; fetched < due; fetched++) {
+            const int8_t *v = arrays[next[fetched] & 3] + (next[fetched] >> 2);
+            for (size_t at = 0; at < bytes; at += 64) __builtin_prefetch(v + at, 0, 2);
+            __builtin_prefetch(v + bytes - 1, 0, 2);
         }
     }
 }

@@ -302,6 +302,16 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
     }
 
     @Override
+    public void affineInt8Distances(byte[] query, int queryOffset, byte[][] arrays, long[] where, int count, int dimension,
+                                    long[] next, int nextCount, float[] distances) {
+        VectorUtilSupport.checkAffineInt8Distances(query, queryOffset, arrays, where, count, dimension, next, nextCount, distances);
+        if (count == 0) return;
+        NativeSimdOps.distances_aint8(MemorySegment.ofArray(query), queryOffset, MemorySegment.ofArray(arrays[0]), MemorySegment.ofArray(arrays[1]),
+                                      MemorySegment.ofArray(arrays[2]), MemorySegment.ofArray(arrays[3]), MemorySegment.ofArray(where), count, dimension,
+                                      MemorySegment.ofArray(next), nextCount, MemorySegment.ofArray(distances));
+    }
+
+    @Override
     public float squareDistance(ByteSequence<?> a, ByteSequence<?> b) {
         return NativeSimdOps.euclidean_i8(
                 ((MemorySegmentByteSequence) a).get(), (long) a.offset(),

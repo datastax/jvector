@@ -456,7 +456,7 @@ final class OutOfCoreGraphMerger implements Closeable {
             long remote = remoteCodes.largest(n, p -> (long) p << 32, p -> (long) (p + 1) << 32);
             long sent = visitors == null ? 0 : visitors.largest(n, p -> (long) p << 32, p -> (long) (p + 1) << 32);
             work.makeRoom(runs.largest(n, layout::haloStart, layout::haloEnd));
-            long each = Interval.ownBytes(layout) + Interval.keyedBytes(layout, remote) + Interval.keyedBytes(layout, sent);
+            long each = Interval.ownBytes(layout) + (visitors == null ? Interval.locationBytes(layout) : 0) + Interval.keyedBytes(layout, remote) + Interval.keyedBytes(layout, sent);
             of = new Interval[Math.min(n, options.intervalsInMemory) > 1 && budget.available() - later >= 2 * (each + more) ? 2 : 1];
             long vectors = (remote + sent) * layout.remoteBytes; // which reserve themselves
             lease = budget.reserve(of.length + " intervals", of.length * (each - vectors));

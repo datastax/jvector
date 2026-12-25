@@ -34,6 +34,12 @@ final class Interval {
     /** By slot, position minus {@link #lo}: bit 0 the source graph, then the degree. */
     final int[] meta;
     final int[] adjacency;
+    /**
+     * Where the vector of each neighbour in {@link #adjacency} is. Finding one that is not here means reading several
+     * places in large tables, and nodes near each other want many of the same: so all are found once, by {@link #load}.
+     * Null where they are not needed as often, after pruning, or are all here.
+     */
+    private final int[] locations;
     /** By slot, the next nearest cells after the node's own, nearest first; -1 where there is none. */
     final int[] near;
     final byte[] codes;
@@ -57,6 +63,7 @@ final class Interval {
         int slots = slots(layout);
         meta = new int[slots];
         adjacency = new int[Math.multiplyExact(slots, layout.degree)];
+        locations = remoteCodes == null || visitors != null ? null : new int[adjacency.length];
         near = new int[Math.multiplyExact(slots, layout.probes - 1)];
         this.codes = codes;
     }
@@ -68,6 +75,11 @@ final class Interval {
     /** What an interval takes for its own nodes and halo, its vectors included. */
     static long ownBytes(MergeLayout layout) {
         return (long) slots(layout) * (Integer.BYTES * (layout.degree + layout.probes) + layout.codeBytes);
+    }
+
+    /** What an interval loaded without visitors takes besides, to know where its nodes' neighbours are. */
+    static long locationBytes(MergeLayout layout) {
+        return (long) slots(layout) * Integer.BYTES * layout.degree;
     }
 
     /** What {@code records} vectors from elsewhere take, with the table that finds them. */
@@ -137,6 +149,13 @@ final class Interval {
         });
         remote.finish(workers);
         if (visitors != null) visitors.finish(workers);
+        if (locations == null) return;
+        workers.forEachBlock(lo, hi, 1024, w -> null, (none, from, to) -> {
+            for (int slot = from - lo; slot < to - lo; slot++) {
+                int first = slot * layout.degree;
+                for (int e = first; e < first + degree(meta[slot]); e++) locations[e] = locate(adjacency[e]);
+            }
+        });
     }
 
     /** Allocates what loads need for vectors from elsewhere, once, from the most any interval has. */
@@ -178,6 +197,7 @@ final class Interval {
     }
 
     static final int ABSENT = -1;
+    private static final byte[] NONE = new byte[0];
     // A location is a record's index in one of these, times four, plus which
     private static final int HERE = 0, REMOTE = 1, POPULAR = 2, VISITOR = 3;
 
@@ -190,6 +210,30 @@ final class Interval {
         if (record >= 0) return record << 2 | REMOTE;
         record = visitors == null ? -1 : visitors.table.find(position);
         return record >= 0 ? record << 2 | VISITOR : ABSENT;
+    }
+
+    /** What {@link #locate} finds for the neighbour at {@code adjacency[e]}. */
+    int locationOfNeighbour(int e) {
+        return locations == null ? locate(adjacency[e]) : locations[e];
+    }
+
+    /** The slot of the node whose vector is at {@code location}, or -1 if it is not one of this interval's or its halo's. */
+    static int slot(int location) {
+        return (location & 3) == HERE ? location >>> 2 : -1;
+    }
+
+    static int locationOfSlot(int slot) {
+        return slot << 2 | HERE;
+    }
+
+    /** The inverse of {@link #locate}. */
+    int position(int location) {
+        int record = location >>> 2;
+        switch (location & 3) {
+            case HERE: return lo + record;
+            case POPULAR: return popular.position(record);
+            default: return MergeLayout.getInt(vectors(location), record * layout.remoteBytes);
+        }
     }
 
     /** The array that holds the vector {@link #locate} found. */
@@ -210,6 +254,17 @@ final class Interval {
             case POPULAR: return popular.offset(record);
             default: return record * layout.remoteBytes + MergeLayout.KEYED_CODE;
         }
+    }
+
+    /** The arrays {@link #vectors} returns until the next load, by the lowest bits of a location. */
+    byte[][] arrays() {
+        return new byte[][] {codes, remote == null ? NONE : remote.segments.data(), popular == null ? NONE : popular.data(),
+                             visitors == null ? NONE : visitors.segments.data()};
+    }
+
+    /** The vector's {@link #offset} times four, plus the index of its array in {@link #arrays}. */
+    long where(int location) {
+        return (long) offset(location) << 2 | location & 3;
     }
 
     /** Whether interval {@code p} finds the vector at {@code position}, one of this interval's, without being sent it. */

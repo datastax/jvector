@@ -30,7 +30,9 @@ import java.util.Arrays;
  *     only follows nodes whose edges and vectors are in memory.
  * </ol>
  * The tile's nodes mostly share their cells, so each cell is read through once for the whole tile, a few vectors at a
- * time against every node that wants it. The closest candidates go to {@link DiversitySelector}. Every edge into the
+ * time against every node that wants it. The other vectors a node needs are scattered over memory: which they are is
+ * worked out one node ahead, so that they are fetched while the node before is compared with its own.
+ * The closest candidates go to {@link DiversitySelector}. Every edge into the
  * other graph is also staged, to be offered to its target in Phase 3, and the node's vector is sent along, once, to each
  * other interval it has such an edge into.
  * <p>
@@ -48,8 +50,8 @@ final class TilePruner implements DiversitySelector.Pool {
     private final int[] visited; // the intervals the current node's vector was sent to
 
     private Interval interval;
-    // The tile's nodes; per node, its nearest candidates so far as (distance bits, position), and what enters them
-    private final WorkingCodes.Rows tile;
+    private byte[][] arrays; // the interval's
+    // Per node of the tile, its nearest candidates so far as (distance bits, position), and what enters them
     private final long[][] nearest;
     private final int[] nearestCount;
     private final int[] room; // for other candidates than the node's edges in its pool
@@ -62,14 +64,9 @@ final class TilePruner implements DiversitySelector.Pool {
     private final int[] queryRows, queryNodes, hitCounts, hitRows;
     private final float[] bars, hitD2;
 
-    // Everything found for the current node: position, where the interval has its vector, and squared distance
-    private final int[] foundPosition, foundAt;
-    private final float[] foundD2;
-    private final boolean[] expanded;
-    private int found;
-    // One round's candidates before they are compared: position and location
-    private final int[] followedPosition, followedAt;
+    private Node node, next; // the current node and the one after it
     private final long[] order;
+    private final float[] distances; // one call's
 
     // The selector's pool, and the vectors of the edges it has chosen
     private final WorkingCodes.Rows pool, chosen;
@@ -79,11 +76,75 @@ final class TilePruner implements DiversitySelector.Pool {
     private final float[] poolD2;
     private int poolSize;
 
-    // The positions seen for the current node: an epoch-stamped hash set
-    private final int[] seen, seenEpoch;
-    private int epoch;
-
     long prunedNodes, copiedNodes, newEdges, crossIntervalEdges, candidates, compared, wantedNodes;
+
+    /** What is found for one node. */
+    private static final class Node {
+        int position, inTile;
+        // The candidates: the vector's location, and as Interval.where tells it, and squared distance. A location stands
+        // for a node: its position, if it is elsewhere, is with its vector, which is not read before it is fetched.
+        final int[] locations;
+        final long[] where;
+        final float[] d2;
+        final boolean[] expanded;
+        /** The first {@code existing} are the node's edges, those up to {@code compared} were found in its cells. */
+        int found, existing, compared;
+        /** The vectors to compare the node with, then those that are only going to be copied. */
+        final long[] wanted;
+        int wantedCount;
+        // The locations seen: an epoch-stamped hash set
+        private final int[] seen, seenEpoch;
+        private int epoch;
+
+        Node(int maxFound) {
+            locations = new int[maxFound];
+            where = new long[maxFound];
+            d2 = new float[maxFound];
+            expanded = new boolean[maxFound];
+            wanted = new long[maxFound];
+            int capacity = seenCapacity(maxFound);
+            seen = new int[capacity];
+            seenEpoch = new int[capacity];
+        }
+
+        static int seenCapacity(long maxFound) {
+            return Integer.highestOneBit((int) maxFound) * 4;
+        }
+
+        static long bytes(long maxFound) {
+            return maxFound * (2 * Integer.BYTES + 2 * Long.BYTES + 1) + 2L * Integer.BYTES * seenCapacity(maxFound);
+        }
+
+        void start(int position, int inTile) {
+            this.position = position;
+            this.inTile = inTile;
+            found = existing = compared = wantedCount = 0;
+            if (++epoch == 0) {
+                Arrays.fill(seenEpoch, 0);
+                epoch = 1;
+            }
+        }
+
+        /** Marks a location seen; false if it already was. */
+        boolean see(int v) {
+            int mask = seen.length - 1, s = (v * 0x9E3779B9 >>> 12) & mask;
+            while (seenEpoch[s] == epoch) {
+                if (seen[s] == v) return false;
+                s = (s + 1) & mask;
+            }
+            seen[s] = v;
+            seenEpoch[s] = epoch;
+            return true;
+        }
+
+        void add(int location, long at, float distance) {
+            locations[found] = location;
+            where[found] = at;
+            d2[found] = distance;
+            expanded[found] = false;
+            found++;
+        }
+    }
 
     /** @param links, visitors sorters of the new edges, and of the vectors sent to other intervals */
     TilePruner(MergeLayout layout, MergeOptions options, Cells cells, EdgeRule rule, ExternalSorter links, ExternalSorter visitors) {
@@ -98,7 +159,6 @@ final class TilePruner implements DiversitySelector.Pool {
         this.visitors = new Outbox(visitors);
         visited = new int[layout.degree];
         int nodes = options.tileNodes;
-        tile = codes.rows(nodes);
         nearest = new long[nodes][2 * poolLimit];
         nearestCount = new int[nodes];
         room = new int[nodes];
@@ -112,13 +172,10 @@ final class TilePruner implements DiversitySelector.Pool {
         hitRows = new int[nodes * cellBlock];
         hitD2 = new float[nodes * cellBlock];
         bars = new float[nodes];
-        int maxFound = layout.degree * (1 + options.seeds * options.rounds) + poolLimit;
-        foundPosition = new int[maxFound];
-        followedPosition = new int[layout.degree * options.seeds];
-        followedAt = new int[layout.degree * options.seeds];
-        foundAt = new int[maxFound];
-        foundD2 = new float[maxFound];
-        expanded = new boolean[maxFound];
+        int maxFound = (int) maxFound(layout, options);
+        node = new Node(maxFound);
+        next = new Node(maxFound);
+        distances = new float[maxFound];
         order = new long[maxFound];
         pool = codes.rows(poolLimit);
         chosen = codes.rows(layout.degree);
@@ -126,26 +183,35 @@ final class TilePruner implements DiversitySelector.Pool {
         poolPosition = new int[poolLimit];
         poolNew = new boolean[poolLimit];
         poolD2 = new float[poolLimit];
-        int capacity = Integer.highestOneBit(maxFound) * 4;
-        seen = new int[capacity];
-        seenEpoch = new int[capacity];
+    }
+
+    private static long maxFound(MergeLayout layout, MergeOptions options) {
+        return layout.degree * (1L + (long) options.seeds * options.rounds) + options.poolSize(layout.degree);
     }
 
     /** What one pruner takes. */
     static long bytes(MergeLayout layout, MergeOptions options) {
         long poolSize = options.poolSize(layout.degree), nodes = options.tileNodes, stored = layout.codeBytes;
-        long maxFound = layout.degree * (1L + (long) options.seeds * options.rounds) + poolSize;
-        return nodes * (stored + 2L * poolSize * Long.BYTES + 16L * layout.probes + 8L * 64 + 32)
-               + maxFound * (8 * Integer.BYTES + 1 + 2 * Long.BYTES + 4 * 2 * Integer.BYTES) + 8L * layout.degree * options.seeds
+        long maxFound = maxFound(layout, options);
+        return nodes * (2L * poolSize * Long.BYTES + 16L * layout.probes + 8L * 64 + 32)
+               + 2 * Node.bytes(maxFound) + maxFound * (Long.BYTES + Float.BYTES)
                + (poolSize + layout.degree) * (stored + 32) + 2 * (64L << 10);
     }
 
     /** Prunes positions {@code [from, to)} of {@code interval}, at most a tile's worth, into {@code out}. */
     void prune(Interval interval, int from, int to, ProvisionalInterval out) {
         this.interval = interval;
-        for (int u = from; u < to; u++) interval.vector(u, tile, u - from);
+        arrays = interval.arrays();
         compareWithCells(from, to - from);
-        for (int u = from; u < to; u++) prune(u, u - from, out);
+        gather(next, from, 0);
+        for (int u = from; u < to; u++) {
+            Node current = next;
+            next = node;
+            node = current;
+            if (u + 1 < to) gather(next, u + 1, u + 1 - from);
+            else next.wantedCount = 0;
+            prune(out);
+        }
     }
 
     /** Hands the staged edges to the sorters; call once the thread has no more tiles. */
@@ -231,30 +297,55 @@ final class TilePruner implements DiversitySelector.Pool {
 
     // ---- One node ----
 
-    private void prune(int u, int t, ProvisionalInterval out) {
-        int slot = u - interval.lo, i = u - interval.start, degree = Interval.degree(interval.meta[slot]);
+    /** Lists the candidates of position {@code u}, and the vectors it has to be compared with. */
+    private void gather(Node n, int u, int t) {
+        int slot = u - interval.lo, degree = Interval.degree(interval.meta[slot]);
+        n.start(u, t);
+        n.see(Interval.locationOfSlot(slot));
         keepNearest(t);
+        if (nearestCount[t] == 0) return;
+        for (int e = slot * layout.degree; e < slot * layout.degree + degree; e++) {
+            int location = interval.locationOfNeighbour(e);
+            if (location == Interval.ABSENT) throw new IllegalStateException("no vector for neighbour " + interval.adjacency[e] + " of " + u);
+            if (n.see(location)) n.add(location, interval.where(location), 0);
+        }
+        n.existing = n.found;
+        for (int c = 0; c < nearestCount[t]; c++) {
+            int location = Interval.locationOfSlot((int) nearest[t][c] - interval.lo);
+            n.see(location);
+            n.add(location, interval.where(location), Float.intBitsToFloat((int) (nearest[t][c] >>> 32)));
+        }
+        n.compared = n.found;
+        if (options.rounds > 0) follow(n);
+        int own = n.found - n.compared;
+        System.arraycopy(n.where, 0, n.wanted, 0, n.existing);
+        System.arraycopy(n.where, n.compared, n.wanted, n.existing, own);
+        System.arraycopy(n.where, n.existing, n.wanted, n.existing + own, n.compared - n.existing);
+        n.wantedCount = n.found;
+    }
+
+    /** Compares the current node with what was gathered, while the next one's vectors are fetched, and chooses its edges. */
+    private void prune(ProvisionalInterval out) {
+        int u = node.position, t = node.inTile;
+        int slot = u - interval.lo, i = u - interval.start, degree = Interval.degree(interval.meta[slot]);
         if (nearestCount[t] == 0) { // nothing of the other graph nearby: its edges may still reach this node in Phase 3
             copiedNodes++;
             out.setCount(i, degree);
             for (int e = 0; e < degree; e++) out.setEdge(i, e, interval.adjacency[slot * layout.degree + e]);
             return;
         }
-        nextEpoch();
-        see(u);
-        found = 0;
-        for (int e = slot * layout.degree; e < slot * layout.degree + degree; e++) {
-            int v = interval.adjacency[e];
-            if (see(v) && !find(v, t)) throw new IllegalStateException("no vector for neighbour " + v + " of " + u);
+        int existing = node.existing, followed = node.found - node.compared;
+        codes.distances(interval.codes, slot * layout.codeBytes, arrays, node.wanted, existing + followed, next.wanted, next.wantedCount, distances);
+        System.arraycopy(distances, 0, node.d2, 0, existing);
+        System.arraycopy(distances, existing, node.d2, node.compared, followed);
+        for (int round = 1; round < options.rounds; round++) {
+            int first = node.found;
+            follow(node);
+            System.arraycopy(node.where, first, node.wanted, 0, node.found - first);
+            codes.distances(interval.codes, slot * layout.codeBytes, arrays, node.wanted, node.found - first, next.wanted, 0, distances);
+            System.arraycopy(distances, 0, node.d2, first, node.found - first);
         }
-        int existing = found;
-        for (int c = 0; c < nearestCount[t]; c++) {
-            int v = (int) nearest[t][c];
-            see(v);
-            add(v, interval.locate(v), Float.intBitsToFloat((int) (nearest[t][c] >>> 32)));
-        }
-        for (int round = 0; round < options.rounds; round++) expand(existing, t);
-        candidates += found - existing;
+        candidates += node.found - existing;
 
         fillPool(existing);
         int m = selector.select(poolD2, poolSize, this);
@@ -278,47 +369,31 @@ final class TilePruner implements DiversitySelector.Pool {
         }
     }
 
-    /** Follows the edges of the closest other-graph nodes not followed yet. */
-    private void expand(int existing, int t) {
-        int limit = found, followed = 0;
+    /** Adds the nodes that the closest other-graph nodes not followed yet have edges to, without their distances. */
+    private void follow(Node n) {
+        int limit = n.found;
         for (int s = 0; s < options.seeds; s++) {
             int seed = -1;
-            for (int f = existing; f < limit; f++) {
-                if (!expanded[f] && (seed < 0 || foundD2[f] < foundD2[seed])) seed = f;
+            for (int f = n.existing; f < limit; f++) {
+                if (!n.expanded[f] && (seed < 0 || n.d2[f] < n.d2[seed])) seed = f;
             }
             if (seed < 0) break;
-            expanded[seed] = true;
-            int slot = foundPosition[seed] - interval.lo;
-            if (slot < 0 || foundPosition[seed] >= interval.hi) continue; // its edges are not in memory
+            n.expanded[seed] = true;
+            int slot = Interval.slot(n.locations[seed]);
+            if (slot < 0) continue; // its edges are not in memory
             int from = slot * layout.degree;
             for (int e = from; e < from + Interval.degree(interval.meta[slot]); e++) {
-                int v = interval.adjacency[e];
-                if (!see(v) || wasCompared(v, t)) continue;
-                int location = interval.locate(v);
-                if (location == Interval.ABSENT) continue;
-                followedPosition[followed] = v;
-                followedAt[followed++] = location;
+                int location = interval.locationOfNeighbour(e);
+                if (location == Interval.ABSENT || !n.see(location) || wasCompared(location, n.inTile)) continue;
+                n.add(location, interval.where(location), 0);
             }
-        }
-        // These vectors are scattered over memory. Reading a little of all of them first lets the processor wait for
-        // many at once, rather than for each in turn as it is compared.
-        int touched = 0;
-        for (int f = 0; f < followed; f++) {
-            byte[] vectors = interval.vectors(followedAt[f]);
-            int at = interval.offset(followedAt[f]);
-            for (int line = 0; line < layout.codeBytes; line += 64) touched += vectors[at + line];
-        }
-        sink = touched;
-        for (int f = 0; f < followed; f++) {
-            add(followedPosition[f], followedAt[f], tile.distance(t, interval.vectors(followedAt[f]), interval.offset(followedAt[f])));
         }
     }
 
-    private int sink; // keeps the reads above from being optimized away
-
-    /** Whether {@code v} was in memory in one of the node's cells: then it is among the nearest already, or too far. */
-    private boolean wasCompared(int v, int t) {
-        if (v < interval.lo || v >= interval.hi) return false;
+    /** Whether a node was in memory in one of the cells of the tile's node t: then it is among the nearest already, or too far. */
+    private boolean wasCompared(int location, int t) {
+        int slot = Interval.slot(location), v = interval.lo + slot;
+        if (slot < 0) return false;
         for (int p = 0; p < layout.probes; p++) {
             int from = cellStarts[t * layout.probes + p];
             if (v >= from && v < cellEnds[t * layout.probes + p]) return true;
@@ -326,27 +401,11 @@ final class TilePruner implements DiversitySelector.Pool {
         return false;
     }
 
-    /** Adds {@code v} to the candidates found, if its vector is in memory. */
-    private boolean find(int v, int t) {
-        int location = interval.locate(v);
-        if (location == Interval.ABSENT) return false;
-        add(v, location, tile.distance(t, interval.vectors(location), interval.offset(location)));
-        return true;
-    }
-
-    private void add(int v, int at, float d2) {
-        foundPosition[found] = v;
-        foundAt[found] = at;
-        foundD2[found] = d2;
-        expanded[found] = false;
-        found++;
-    }
-
     /** The existing neighbours, then the closest others. */
     private void fillPool(int existing) {
-        int others = found - existing, space = poolLimit - existing;
+        int others = node.found - existing, space = poolLimit - existing;
         for (int f = 0; f < others; f++) {
-            order[f] = (long) Float.floatToRawIntBits(foundD2[existing + f]) << 32 | (existing + f);
+            order[f] = (long) Float.floatToRawIntBits(node.d2[existing + f]) << 32 | (existing + f);
         }
         if (others > space) {
             DiversitySelector.smallestFirst(order, others, space);
@@ -359,10 +418,10 @@ final class TilePruner implements DiversitySelector.Pool {
 
     private void pool(int f, boolean isNew) {
         int c = poolSize++;
-        poolPosition[c] = foundPosition[f];
-        poolD2[c] = foundD2[f];
+        poolPosition[c] = interval.position(node.locations[f]);
+        poolD2[c] = node.d2[f];
         poolNew[c] = isNew;
-        pool.set(c, interval.vectors(foundAt[f]), interval.offset(foundAt[f]));
+        pool.set(c, arrays[(int) node.where[f] & 3], (int) (node.where[f] >> 2));
     }
 
     @Override
@@ -373,25 +432,6 @@ final class TilePruner implements DiversitySelector.Pool {
     @Override
     public float nearestChosen(int candidate, int count) {
         return chosen.nearest(pool, candidate, count, chosenD2);
-    }
-
-    private void nextEpoch() {
-        if (++epoch == 0) {
-            Arrays.fill(seenEpoch, 0);
-            epoch = 1;
-        }
-    }
-
-    /** Marks {@code v} seen; false if it already was. */
-    private boolean see(int v) {
-        int mask = seen.length - 1, s = (v * 0x9E3779B9 >>> 12) & mask;
-        while (seenEpoch[s] == epoch) {
-            if (seen[s] == v) return false;
-            s = (s + 1) & mask;
-        }
-        seen[s] = v;
-        seenEpoch[s] = epoch;
-        return true;
     }
 
     /** Stages one thread's new edges, so the shared sorter is locked once per 64 KB. */

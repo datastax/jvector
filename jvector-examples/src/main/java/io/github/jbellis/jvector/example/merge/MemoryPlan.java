@@ -155,7 +155,7 @@ final class MemoryPlan {
         long image = ProvisionalInterval.bytes(layout);
         int held = readAhead ? 2 : 1;
         long after = 4 * n + upperMerged + popular + workKeys + remoteKeys + newKeys;
-        long prune = after + 2 * sortBytes + held * (own + remote) + raw + 2 * image + TilePruner.bytes(layout, o) * o.threads;
+        long prune = after + 2 * sortBytes + held * (own + Interval.locationBytes(layout) + remote) + raw + 2 * image + TilePruner.bytes(layout, o) * o.threads;
         // The walk that finds unreached nodes, and two intervals' merged lists on their way to disk; their repair needs less than this.
         long walk = o.reconnect ? BaseWalk.bytes(g.nodes) + 2 * image : 0;
         long reconcile = after + walk + sortBytes + finalKeys + held * (own + remote + visitors + offers + image) + raw + OutOfCoreGraphMerger.reconcileScratchBytes(layout, o) * o.threads;

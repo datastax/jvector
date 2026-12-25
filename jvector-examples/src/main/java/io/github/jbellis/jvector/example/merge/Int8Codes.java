@@ -218,6 +218,11 @@ final class Int8Codes implements WorkingCodes {
     }
 
     @Override
+    public void distances(byte[] from, int at, byte[][] arrays, long[] where, int count, long[] next, int nextCount, float[] distances) {
+        VectorUtil.affineInt8Distances(from, at, arrays, where, count, dimension, next, nextCount, distances);
+    }
+
+    @Override
     public Rows rows(int capacity) {
         return new Int8Rows(capacity, dimension);
     }

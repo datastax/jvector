@@ -697,6 +697,50 @@ public interface VectorUtilSupport {
     if (!valid) throw new IndexOutOfBoundsException("affine int8 rows: " + queryCount + " queries of " + own + ", rows " + first + " to " + ((long) first + count) + " of " + stored);
   }
 
+  /**
+   * The squared distances of one affine-int8 vector to others scattered over four arrays; the vectors are stored as for
+   * {@link #nearestAffineInt8}.
+   *
+   * @param arrays    four arrays, any of which may be empty
+   * @param where     where the {@code count} others are: the offset in an array, times four, plus the array's number
+   * @param next      where {@code nextCount} vectors are that a later call will need. An implementation may fetch them
+   *                  into the cache meanwhile
+   * @param distances receives the {@code count} distances
+   */
+  default void affineInt8Distances(byte[] query, int queryOffset, byte[][] arrays, long[] where, int count, int dimension,
+                                   long[] next, int nextCount, float[] distances) {
+    checkAffineInt8Distances(query, queryOffset, arrays, where, count, dimension, next, nextCount, distances);
+    if (count == 0) return;
+    // Java cannot prefetch. Reading a little of all the vectors first lets the processor wait for many at once.
+    int touched = 0;
+    for (int i = 0; i < count; i++) {
+      byte[] array = arrays[(int) where[i] & 3];
+      for (int at = (int) (where[i] >> 2), end = at + dimension; at < end; at += 64) touched += array[at];
+    }
+    distances[0] = touched; // so that the reads are not optimized away
+    var own = java.nio.ByteBuffer.wrap(query).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    int terms = queryOffset + dimension;
+    float t = own.getFloat(terms), o = own.getFloat(terms + 4), l = own.getFloat(terms + 12), base = dimension * o + own.getFloat(terms + 8);
+    var buffers = new java.nio.ByteBuffer[arrays.length];
+    for (int a = 0; a < arrays.length; a++) buffers[a] = java.nio.ByteBuffer.wrap(arrays[a]).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    for (int i = 0; i < count; i++) {
+      int a = (int) where[i] & 3, at = (int) (where[i] >> 2), end = at + dimension;
+      float product = buffers[a].getFloat(end + 4) * base + o * buffers[a].getFloat(end + 8)
+          + t * buffers[a].getFloat(end) * int8DotProduct(query, queryOffset, arrays[a], at, dimension);
+      distances[i] = Math.max(0f, l + buffers[a].getFloat(end + 12) - 2 * product);
+    }
+  }
+
+  /** Checks the arguments of {@link #affineInt8Distances}, but not where the next vectors are, which are not read. */
+  static void checkAffineInt8Distances(byte[] query, int queryOffset, byte[][] arrays, long[] where, int count, int dimension,
+                                       long[] next, int nextCount, float[] distances) {
+    int bytes = dimension + 4 * Float.BYTES;
+    boolean valid = dimension > 0 && queryOffset >= 0 && queryOffset <= query.length - bytes && arrays.length == 4 && count >= 0
+        && count <= Math.min(where.length, distances.length) && nextCount >= 0 && nextCount <= next.length;
+    for (int i = 0; valid && i < count; i++) valid = where[i] >= 0 && where[i] >> 2 <= arrays[(int) where[i] & 3].length - bytes;
+    if (!valid) throw new IndexOutOfBoundsException("affine int8 vectors: " + count + " of dimension " + dimension + ", then " + nextCount);
+  }
+
   /** Checks the arguments of {@link #int8DotProducts}. */
   static void checkInt8Rows(byte[] query, int queryOffset, byte[] rows, int stride, int count, int length, int[] out) {
     java.util.Objects.checkFromIndexSize(queryOffset, length, query.length);

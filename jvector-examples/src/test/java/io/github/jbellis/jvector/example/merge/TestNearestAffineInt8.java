@@ -25,6 +25,7 @@ import org.junit.Test;
 import java.util.Random;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public class TestNearestAffineInt8 {
@@ -83,6 +84,47 @@ public class TestNearestAffineInt8 {
             }
         }
         assertTrue(found > 10_000);
+    }
+
+    /** Counts that leave every tail, vectors in any of the arrays, some empty, and at any offset, with and without others to fetch. */
+    @Test
+    public void distancesToScatteredVectors() {
+        var vts = VectorizationProvider.getInstance().getVectorTypeSupport();
+        Random r = new Random(6);
+        for (int dimension : new int[] {1, 7, 32, 100, 384, 1000, 3000}) {
+            var quantization = new AffineInt8Quantization(dimension, VectorSimilarityFunction.EUCLIDEAN, vts.createFloatVector(dimension));
+            int n = 30, bytes = dimension + 16;
+            var expected = new Int8Rows(4 * n, dimension);
+            byte[][] arrays = new byte[4][];
+            int[] offsets = new int[4 * n];
+            for (int a = 0; a < 4; a++) {
+                int stride = bytes + 3 * a;
+                arrays[a] = new byte[a == 3 ? 0 : a + n * stride - 3 * a]; // the last vector ends where the array does
+                for (int i = 0; i < n && a < 3; i++) {
+                    float[] v = new float[dimension];
+                    for (int d = 0; d < dimension; d++) v[d] = (float) r.nextGaussian();
+                    System.arraycopy(quantization.encode(vts.createFloatVector(v)).row, 0, arrays[a], offsets[a * n + i] = a + i * stride, bytes);
+                    expected.set(a * n + i, arrays[a], offsets[a * n + i]);
+                }
+            }
+            for (int count = 0; count < 40; count++) {
+                int own = r.nextInt(3 * n), nextCount = r.nextInt(3) * r.nextInt(50);
+                int[] others = r.ints(count, 0, 3 * n).toArray();
+                long[] where = new long[count + 2], next = new long[nextCount];
+                for (int i = 0; i < count; i++) where[i] = (long) offsets[others[i]] << 2 | others[i] / n;
+                for (int i = 0; i < nextCount; i++) next[i] = (long) offsets[i % n] << 2;
+                float[] distances = new float[count + 1];
+                distances[count] = -7;
+                VectorUtil.affineInt8Distances(arrays[own / n], offsets[own], arrays, where, count, dimension, next, nextCount, distances);
+                for (int i = 0; i < count; i++) {
+                    assertEquals(expected.distance(own, arrays[others[i] / n], offsets[others[i]]), distances[i], 1e-5f * dimension);
+                }
+                assertEquals(-7, distances[count], 0);
+            }
+            long[] past = {(long) (arrays[1].length - bytes + 1) << 2 | 1};
+            assertThrows(IndexOutOfBoundsException.class,
+                         () -> VectorUtil.affineInt8Distances(arrays[0], 0, arrays, past, 1, dimension, past, 0, new float[1]));
+        }
     }
 
     /** The extreme codes, whose sums of products are the largest, and an all-infinite bar, which every row is below. */

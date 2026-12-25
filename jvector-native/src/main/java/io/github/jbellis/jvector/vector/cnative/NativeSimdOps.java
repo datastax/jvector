@@ -5003,4 +5003,71 @@ public class NativeSimdOps {
         }
     }
 
+    private static class distances_aint8 {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.ofVoid(
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("distances_aint8");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * Function descriptor for:
+     * {@snippet lang=c :
+     * void distances_aint8(const int8_t *query, size_t query_offset, const int8_t *array0, const int8_t *array1, const int8_t *array2, const int8_t *array3, const int64_t *where, size_t count, size_t dimension, const int64_t *next, size_t next_count, float *distances)
+     * }
+     */
+    public static FunctionDescriptor distances_aint8$descriptor() {
+        return distances_aint8.DESC;
+    }
+
+    /**
+     * Downcall method handle for:
+     * {@snippet lang=c :
+     * void distances_aint8(const int8_t *query, size_t query_offset, const int8_t *array0, const int8_t *array1, const int8_t *array2, const int8_t *array3, const int64_t *where, size_t count, size_t dimension, const int64_t *next, size_t next_count, float *distances)
+     * }
+     */
+    public static MethodHandle distances_aint8$handle() {
+        return distances_aint8.HANDLE;
+    }
+
+    /**
+     * Address for:
+     * {@snippet lang=c :
+     * void distances_aint8(const int8_t *query, size_t query_offset, const int8_t *array0, const int8_t *array1, const int8_t *array2, const int8_t *array3, const int64_t *where, size_t count, size_t dimension, const int64_t *next, size_t next_count, float *distances)
+     * }
+     */
+    public static MemorySegment distances_aint8$address() {
+        return distances_aint8.ADDR;
+    }
+
+    /**
+     * {@snippet lang=c :
+     * void distances_aint8(const int8_t *query, size_t query_offset, const int8_t *array0, const int8_t *array1, const int8_t *array2, const int8_t *array3, const int64_t *where, size_t count, size_t dimension, const int64_t *next, size_t next_count, float *distances)
+     * }
+     */
+    public static void distances_aint8(MemorySegment query, long query_offset, MemorySegment array0, MemorySegment array1, MemorySegment array2, MemorySegment array3, MemorySegment where, long count, long dimension, MemorySegment next, long next_count, MemorySegment distances) {
+        var mh$ = distances_aint8.HANDLE;
+        try {
+            if (TRACE_DOWNCALLS) {
+                traceDowncall("distances_aint8", query, query_offset, array0, array1, array2, array3, where, count, dimension, next, next_count, distances);
+            }
+            mh$.invokeExact(query, query_offset, array0, array1, array2, array3, where, count, dimension, next, next_count, distances);
+        } catch (Throwable ex$) {
+           throw new AssertionError("should not reach here", ex$);
+        }
+    }
 }

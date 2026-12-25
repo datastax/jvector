@@ -74,6 +74,10 @@ final class PopularVectors {
         return table.find(position);
     }
 
+    int position(int record) {
+        return MergeLayout.getInt(data, record * recordBytes);
+    }
+
     byte[] data() {
         return data;
     }

@@ -125,6 +125,14 @@ interface WorkingCodes {
     void nearest(byte[] vectors, int vectorStride, int[] queries, int queryCount, byte[] rows, int stride, int first, int count,
                  float[] bars, int[] hitCounts, int[] hitRows, float[] hitDistances);
 
+    /**
+     * Sets {@code distances[i]} to the distance of the code at {@code from[at]} to the one at {@code where[i]}, for i below
+     * {@code count}: an offset in one of the four {@code arrays}, times four, plus that array's index.
+     *
+     * @param next where {@code nextCount} codes are that will be needed soon, which may be fetched into the cache meanwhile
+     */
+    void distances(byte[] from, int at, byte[][] arrays, long[] where, int count, long[] next, int nextCount, float[] distances);
+
     Rows rows(int capacity);
 
     /** Codes gathered from many places, to compare one with all of them. For one thread; a row of another object is of the same code. */
