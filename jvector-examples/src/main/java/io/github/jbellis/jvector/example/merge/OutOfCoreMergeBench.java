@@ -100,20 +100,52 @@ public final class OutOfCoreMergeBench {
         return args.containsKey(name) ? Float.parseFloat(args.get(name)) : otherwise;
     }
 
+    private static void writeIds(Path graph, int[] rows) throws IOException {
+        var ids = ByteBuffer.allocate(4 * rows.length);
+        ids.asIntBuffer().put(rows);
+        Files.write(Path.of(graph + ".ids"), ids.array());
+    }
+
+    private static int[] readIds(Path graph) throws IOException {
+        var ints = ByteBuffer.wrap(Files.readAllBytes(Path.of(graph + ".ids"))).asIntBuffer();
+        int[] ids = new int[ints.remaining()];
+        ints.get(ids);
+        return ids;
+    }
+
     private void build() throws Exception {
         var out = Path.of(required("out"));
         var vectors = readFvecs(Path.of(required("base")), integer("from", 0), integer("count", 0));
-        var ravv = new ListRandomAccessVectorValues(vectors, vectors.get(0).length());
+        int half = integer("half", -1);
+        if (half >= 0) { // of a random split, the same for both halves; the graph's rows go to OUT.ids
+            int n = vectors.size();
+            int[] order = IntStream.range(0, n).toArray();
+            var random = new java.util.Random(integer("seed", 1));
+            for (int i = n - 1; i > 0; i--) {
+                int j = random.nextInt(i + 1), t = order[i];
+                order[i] = order[j];
+                order[j] = t;
+            }
+            int cut = (int) (n * real("share", 0.5f)); // rows in the first part
+            int[] rows = Arrays.copyOfRange(order, half == 0 ? 0 : cut, half == 0 ? cut : n);
+            Arrays.sort(rows);
+            var part = new ArrayList<VectorFloat<?>>(rows.length);
+            for (int row : rows) part.add(vectors.get(row));
+            vectors = part;
+            writeIds(out, rows);
+        }
+        var rows = vectors;
+        var ravv = new ListRandomAccessVectorValues(rows, rows.get(0).length());
         try (var log = log(out.toAbsolutePath().getParent())) {
             ImmutableGraphIndex graph;
             try (var builder = new GraphIndexBuilder(ravv, SIMILARITY, integer("degree", 32), integer("beam", 100),
                                                      real("overflow", 1.2f), real("alpha", 1.2f), true)) {
                 graph = builder.build(ravv);
-                log.phase("build " + vectors.size());
+                log.phase("build " + rows.size());
                 Files.deleteIfExists(out);
                 try (var writer = new OnDiskParallelGraphIndexWriter.Builder(graph, out).with(new InlineVectors(ravv.dimension())).build();
                      var flush = new SteadyFlush(out)) {
-                    writer.write(Feature.singleStateFactory(FeatureId.INLINE_VECTORS, node -> new InlineVectors.State(vectors.get(node))));
+                    writer.write(Feature.singleStateFactory(FeatureId.INLINE_VECTORS, node -> new InlineVectors.State(rows.get(node))));
                 }
             }
             log.phase("write");
@@ -210,6 +242,15 @@ public final class OutOfCoreMergeBench {
             int cutEvery = integer("cutEvery", 0); // leaves one node in this many unreached, to try the repair
             if (cutEvery > 0) merger.cutOff = position -> position % cutEvery == 1;
             merger.merge(Path.of(required("out")), log);
+            if (Files.exists(Path.of(graphs().get(0) + ".ids"))) { // the merged ordinals are the first graph's, then the second's
+                writeIds(Path.of(required("out")), graphs().stream().flatMapToInt(g -> {
+                    try {
+                        return Arrays.stream(readIds(g));
+                    } catch (IOException e) {
+                        throw new java.io.UncheckedIOException(e);
+                    }
+                }).toArray());
+            }
         }
     }
 
@@ -250,9 +291,7 @@ public final class OutOfCoreMergeBench {
         var idsPath = Path.of(path + ".ids");
         int[] ids = null; // dataset row of each ordinal, where they differ
         if (Files.exists(idsPath)) {
-            var ints = ByteBuffer.wrap(Files.readAllBytes(idsPath)).asIntBuffer();
-            ids = new int[ints.remaining()];
-            ints.get(ids);
+            ids = readIds(path);
         }
         try (var in = new Sources(path.toString())) {
             var graph = in.graphs.get(0);
