@@ -80,6 +80,7 @@ public class TestMergeStages {
         o.popularBytes = 600L * (DIM + 20); // a tenth of the nodes
         o.threads = 4;
         o.scanThreads = 6;
+        o.reconnect = false; // TestReconnect has it
         return o;
     }
 
@@ -474,6 +475,7 @@ public class TestMergeStages {
             m.prune();
             m.reconcile();
             var edges = finalEdges();
+            m.reconnect();
             m.write(out);
             try (var rs = ReaderSupplierFactory.open(out); var g = OnDiskGraphIndex.load(rs); var view = g.getView()) {
                 assertEquals(N, g.size(0));

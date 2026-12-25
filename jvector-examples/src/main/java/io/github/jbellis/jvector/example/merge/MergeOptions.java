@@ -16,6 +16,8 @@
 
 package io.github.jbellis.jvector.example.merge;
 
+import io.github.jbellis.jvector.management.GraphIndexBuilderConfig;
+
 import java.util.function.IntFunction;
 
 /**
@@ -66,6 +68,8 @@ final class MergeOptions {
     /** Transfers in flight. */
     int queueDepth = 16;
     long seed = 1;
+    /** Whether nodes the merge leaves unreachable are linked again; by default as the graph builder is set. */
+    boolean reconnect = GraphIndexBuilderConfig.getInstance().isReconnectOrphans();
 
     /** The cells for {@code nodes} nodes: through the numbers tested, 1024 for 2M nodes and 4096 for 20M. */
     int cells(int nodes) {

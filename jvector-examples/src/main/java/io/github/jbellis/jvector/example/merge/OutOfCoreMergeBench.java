@@ -186,6 +186,7 @@ public final class OutOfCoreMergeBench {
         o.popularBytes = (long) integer("popularMb", (int) (o.popularBytes >> 20)) << 20;
         o.sortBytes = (long) integer("sortMb", (int) (o.sortBytes >> 20)) << 20;
         o.threads = integer("threads", o.threads);
+        o.reconnect = !"false".equals(args.get("reconnect"));
         return o;
     }
 
@@ -205,6 +206,8 @@ public final class OutOfCoreMergeBench {
         long mb = Long.parseLong(required("memoryMb"));
         long limit = mb > 0 ? mb << 20 : OutOfCoreGraphMerger.minimumMemory(graphs(), null, mergeOptions());
         try (var log = log(work); var merger = new OutOfCoreGraphMerger(graphs(), null, SIMILARITY, limit, mergeOptions(), work)) {
+            int cutEvery = integer("cutEvery", 0); // leaves one node in this many unreached, to try the repair
+            if (cutEvery > 0) merger.cutOff = position -> position % cutEvery == 1;
             merger.merge(Path.of(required("out")), log);
         }
     }

@@ -156,7 +156,9 @@ final class MemoryPlan {
         int held = readAhead ? 2 : 1;
         long after = 4 * n + upperMerged + popular + workKeys + remoteKeys + newKeys;
         long prune = after + 2 * sortBytes + held * (own + remote) + raw + 2 * image + TilePruner.bytes(layout, o) * o.threads;
-        long reconcile = after + sortBytes + finalKeys + held * (own + remote + visitors + offers + image) + raw + OutOfCoreGraphMerger.reconcileScratchBytes(layout, o) * o.threads;
+        // The walk that finds unreached nodes, and two intervals' merged lists on their way to disk; their repair needs less than this.
+        long walk = o.reconnect ? BaseWalk.bytes(g.nodes) + 2 * image : 0;
+        long reconcile = after + walk + sortBytes + finalKeys + held * (own + remote + visitors + offers + image) + raw + OutOfCoreGraphMerger.reconcileScratchBytes(layout, o) * o.threads;
         long write = upperMerged + finalKeys + unwrittenBytes + (OutOfCoreGraphMerger.writerBytes(g)
                      + (long) StreamedGraph.WINDOW * layout.finalBytes + sortSlack(n * layout.finalBytes, layout.finalBytes)) * o.scanThreads;
         long most = Math.max(Math.max(Math.max(train, scan), Math.max(upperAlone, sortWork)), Math.max(Math.max(join, prune), Math.max(reconcile, write)));

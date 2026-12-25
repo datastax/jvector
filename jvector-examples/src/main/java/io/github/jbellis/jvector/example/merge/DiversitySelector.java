@@ -53,7 +53,7 @@ final class DiversitySelector {
         edges = new int[maxDegree];
     }
 
-    private static float similarity(float d2) {
+    static float similarity(float d2) {
         return 1 - d2 / 4;
     }
 

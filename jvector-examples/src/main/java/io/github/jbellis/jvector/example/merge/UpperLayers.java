@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.concurrent.ForkJoinPool;
 
 /**
  * Merges the layers above the base layer. A node keeps the layers its source gave it. Each layer is merged like the
@@ -58,6 +59,7 @@ final class UpperLayers {
     private final int[] ids, near;
     private byte[] codes;
     private final long[] keys;
+    private int[] firstNodeAt, firstPositionOf; // the first layer's order, which the codes are left in
 
     UpperLayers(MergeSources sources, MergeLayout layout) {
         this.sources = sources;
@@ -89,7 +91,7 @@ final class UpperLayers {
         if (g.layerNodes.length == 0) return 0;
         long n = g.layerNodes[0], degree = g.layerDegrees[0];
         // The sort by position and its two maps; an interval without its vectors; its provisional edges
-        return n * (24 + 2 * Integer.BYTES + Integer.BYTES * (degree + layout.probes) + Integer.BYTES * (1 + degree) + 1)
+        return n * (24 + 2 * Integer.BYTES + Integer.BYTES * (degree + layout.probes) + Integer.BYTES * (1 + degree) + 1) + UpperRepair.bytes((int) n)
                + (TilePruner.bytes(layout, o) + Reconciler.bytes(layout, o)) * o.threads;
     }
 
@@ -139,10 +141,17 @@ final class UpperLayers {
     }
 
     /** Merges every layer; layer L is at index L - 1. The vectors are released. */
-    Layer[] merge(MemoryPlan.Graphs graphs, MergeLayout base, MergeOptions options, WorkingCodes working, int cells, Path dir, Disk disk, Workers workers, MemoryBudget budget) throws IOException {
+    Layer[] merge(MemoryPlan.Graphs graphs, MergeLayout base, MergeOptions options, WorkingCodes working, int cells, Path dir, Disk disk, Workers workers, ForkJoinPool pool, MemoryBudget budget) throws IOException {
         var layers = new Layer[maxLevel()];
         try (var lease = budget.reserve("the upper layers' merge", scratchBytes(graphs, base, options))) {
             for (int level = layers.length; level >= 1; level--) layers[level - 1] = merge(level, options, working, cells, dir, disk, workers, budget);
+            if (options.reconnect && layers.length > 0) {
+                new UpperRepair(layers, ids, firstNodeAt, firstPositionOf, codes, codeBytes, entry()).run(working, options.alpha, pool);
+            }
+        } catch (IOException | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e);
         }
         codes = null;
         return layers;
@@ -184,7 +193,11 @@ final class UpperLayers {
 
         var layout = new MergeLayout(n, degree, codeBytes, n, 0, probes);
         boolean last = level == 1; // whose nodes are all that are kept, in the same order
-        if (last) permute(codes, codeBytes, nodeAt);
+        if (last) {
+            permute(codes, codeBytes, nodeAt);
+            firstNodeAt = nodeAt;
+            firstPositionOf = positionOf;
+        }
         var interval = new Interval(layout, last ? codes : new byte[Math.multiplyExact(n, codeBytes)]);
         workers.forEachBlock(0, n, 1024, w -> new Views(), (views, from, to) -> {
             for (int position = from; position < to; position++) {

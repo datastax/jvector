@@ -76,6 +76,7 @@ public class TestMemory {
         o.popularBytes = 600L * (TestSourceScan.DIM + 20);
         o.threads = 4;
         o.scanThreads = 6;
+        o.reconnect = false; // which nodes take edges may differ from run to run
         return o;
     }
 
@@ -137,6 +138,7 @@ public class TestMemory {
             m.joinRemoteCodes();
             m.prune();
             m.reconcile();
+            m.reconnect();
             m.write(out);
             assertTrue(m.budget.takePeak() <= limit);
             m.adjacency.close();
@@ -167,6 +169,29 @@ public class TestMemory {
         var roomy = merge(1L << 30, null, 2);
         assertEquals(roomy, merge(least, null, 2));
         assertEquals("one interval at a time", roomy, merge(1L << 30, null, 1));
+    }
+
+    /** The repair is within the limit as well, and gives back all but the lists it changed. */
+    @Test
+    public void theRepairKeepsToTheLimit() throws Exception {
+        var options = options();
+        options.reconnect = true;
+        long least = OutOfCoreGraphMerger.minimumMemory(paths, null, options);
+        try (var m = new OutOfCoreGraphMerger(paths, null, SIMILARITY, least, options, work)) {
+            m.cutOff = position -> position % 7 == 3;
+            m.train();
+            m.scan();
+            m.mergeUpperLayers();
+            m.sortWork();
+            m.joinRemoteCodes();
+            m.prune();
+            m.reconcile();
+            m.reconnect();
+            Path out = work.resolve("merged");
+            m.write(out);
+            Files.delete(out);
+            assertTrue(m.budget.takePeak() <= least);
+        }
     }
 
     /** The stages reserve before they allocate, so one that cannot have what it needs says so, and leaves no files. */

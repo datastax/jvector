@@ -23,6 +23,8 @@ import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
+import org.agrona.collections.Int2ObjectHashMap;
+
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -33,7 +35,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.Future;
+import java.util.function.IntPredicate;
 
 /**
  * Merges two on-disk graphs into one, with sequential I/O and within a memory limit. The caller asks {@link #minimumMemory}
@@ -52,6 +56,7 @@ import java.util.concurrent.Future;
  * Phase 1  {@link #prune}            merge the runs interval by interval, choosing edges tile by tile;
  * Phase 2                       the new edges are sorted by target into runs meanwhile
  * Phase 3  {@link #reconcile}        offer each node its reverse edges and choose again
+ *          {@link #reconnect}        link the nodes that no path from the entry node reaches
  * Phase 4  {@link #write}            write the edges, sorted back to id order, beside the full-precision vectors as a JVector index
  * </pre>
  * Distances are Euclidean, so DOT_PRODUCT and COSINE need unit-length vectors. The output's
@@ -83,10 +88,18 @@ final class OutOfCoreGraphMerger implements Closeable {
     Cells cells;
     /** The node searches start from. */
     int entry;
+    private int entryPosition;
     private UpperLayers upperLayers;
     PopularVectors popular;
     /** The merged layers above the base layer, the first at index 0. */
     UpperLayers.Layer[] upper;
+    /** Lists, by id, that the orphan repair changed after {@link #adjacency} was sorted. */
+    private Int2ObjectHashMap<int[]> changed = new Int2ObjectHashMap<>();
+    private BaseWalk walk;
+    private MemoryBudget.Lease walkLease;
+    private final ForkJoinPool repairers;
+    /** For tests: the merge drops its edges to these positions. */
+    IntPredicate cutOff = position -> false;
     final Path scanFile;
     final ExternalSorter runs, requests, remoteCodes, links, visitors, adjacency;
 
@@ -146,6 +159,7 @@ final class OutOfCoreGraphMerger implements Closeable {
         scanners = new Workers("merge-scan", options.scanThreads);
         workers = new Workers("merge-compute", options.threads);
         loaders = new Workers("merge-load", options.threads);
+        repairers = new ForkJoinPool(options.threads);
         scanFile = dir.resolve("scan");
         runs = sorter("work", layout.workBytes);
         requests = sorter("request", Long.BYTES);
@@ -189,6 +203,8 @@ final class OutOfCoreGraphMerger implements Closeable {
         done(log, "1 prune, 2 delta runs");
         reconcile();
         done(log, "3 reconcile");
+        reconnect();
+        done(log, "3 reconnect");
         write(output);
         done(log, "4 write index");
     }
@@ -205,6 +221,7 @@ final class OutOfCoreGraphMerger implements Closeable {
         scanners.close();
         workers.close();
         loaders.close();
+        repairers.shutdownNow();
         for (var s : List.of(runs, requests, remoteCodes, links, visitors, adjacency)) s.close();
         sources.close();
         disk.close();
@@ -235,11 +252,12 @@ final class OutOfCoreGraphMerger implements Closeable {
         idAt = scan.idAt;
         cells = scan.cells;
         entry = upperLayers.maxLevel() > 0 ? upperLayers.entry() : scan.central();
+        entryPosition = positionOf[entry];
     }
 
     void mergeUpperLayers() throws IOException {
         mergedLease = budget.reserve("the merged upper layers", UpperLayers.mergedBytes(graphs));
-        upper = upperLayers.merge(graphs, layout, options, training.codes, training.clusters.count, dir, disk, loaders, budget);
+        upper = upperLayers.merge(graphs, layout, options, training.codes, training.clusters.count, dir, disk, loaders, repairers, budget);
         upperLayers = null;
         keptLease.close();
     }
@@ -419,16 +437,17 @@ final class OutOfCoreGraphMerger implements Closeable {
 
         /**
          * @param visitors as for {@link Interval}
+         * @param most     no more intervals than this
          * @param more     what the caller needs for each interval besides
          * @param later    what the stage will need that is not reserved yet
          */
-        Intervals(ExternalSorter visitors, long more, long later) {
+        Intervals(ExternalSorter visitors, int most, long more, long later) {
             int n = layout.intervals;
             long remote = remoteCodes.largest(n, p -> (long) p << 32, p -> (long) (p + 1) << 32);
             long sent = visitors == null ? 0 : visitors.largest(n, p -> (long) p << 32, p -> (long) (p + 1) << 32);
             work.makeRoom(runs.largest(n, layout::haloStart, layout::haloEnd));
             long each = Interval.ownBytes(layout) + Interval.keyedBytes(layout, remote) + Interval.keyedBytes(layout, sent);
-            of = new Interval[n > 1 && options.intervalsInMemory > 1 && budget.available() - later >= 2 * (each + more) ? 2 : 1];
+            of = new Interval[Math.min(n, Math.min(most, options.intervalsInMemory)) > 1 && budget.available() - later >= 2 * (each + more) ? 2 : 1];
             long vectors = (remote + sent) * layout.remoteBytes; // which reserve themselves
             lease = budget.reserve(of.length + " intervals", of.length * (each - vectors));
             for (int i = 0; i < of.length; i++) {
@@ -451,7 +470,7 @@ final class OutOfCoreGraphMerger implements Closeable {
         links.open();
         visitors.open();
         try (var lease = budget.reserve("the pruning threads' buffers", TilePruner.bytes(layout, options) * options.threads + 2 * ProvisionalInterval.bytes(layout));
-             var intervals = new Intervals(null, 0, MemoryPlan.newEdgeKeys(layout))) {
+             var intervals = new Intervals(null, 2, 0, MemoryPlan.newEdgeKeys(layout))) {
             prune(intervals.of);
         }
     }
@@ -528,26 +547,106 @@ final class OutOfCoreGraphMerger implements Closeable {
         adjacency.open();
         long most = links.largest(layout.intervals, this::offersFrom, this::offersTo);
         long image = ProvisionalInterval.bytes(layout), keys = ExternalSorter.keyBytes((long) layout.nodes * layout.finalBytes);
+        if (options.reconnect) {
+            walkLease = budget.reserve("the walk from the entry node", BaseWalk.bytes(layout.nodes));
+            walk = new BaseWalk(layout, entryPosition, workers);
+        }
         try (var lease = budget.reserve("the reconciling threads' buffers", reconcileScratchBytes(layout, options) * options.threads);
-             var intervals = new Intervals(visitors, image + most * MergeLayout.LINK_BYTES, keys);
+             var merged = budget.reserve("the merged edges", walk == null ? 0 : 2 * image);
+             var intervals = new Intervals(visitors, 2, image + most * MergeLayout.LINK_BYTES, keys);
              var images = budget.reserve("the provisional edges", image * intervals.of.length)) {
             var offers = new Offers[intervals.of.length];
             for (int i = 0; i < offers.length; i++) offers[i] = new Offers(intervals.of[i], most);
             reconcile(offers);
             for (var o : offers) o.offers.close();
         }
-        for (var s : List.of(runs, remoteCodes, links, visitors)) s.close();
+        links.close();
+    }
+
+    Path merged(int p) {
+        return dir.resolve("merged" + p);
+    }
+
+    /**
+     * Finishes the walk that Phase 3 began, reading only the intervals it has yet to expand nodes of, and links the nodes
+     * it does not reach, an interval at a time: the graph builder's Tree-Safe Orphan Reconnect. Ends the use of positions.
+     */
+    void reconnect() throws IOException {
+        if (walk != null) {
+            long begin = System.nanoTime();
+            var lists = new ProvisionalInterval[] {new ProvisionalInterval(layout), new ProvisionalInterval(layout)};
+            int reads = 0;
+            try (var lease = budget.reserve("the merged edges", 2 * ProvisionalInterval.bytes(layout))) {
+                for (boolean again = true; again; ) {
+                    again = false;
+                    Future<?> load = null;
+                    int p = pendingFrom(0), side = 0;
+                    if (p < layout.intervals) lists[0].read(merged(p), disk);
+                    while (p < layout.intervals) {
+                        again = true;
+                        reads++;
+                        int following = pendingFrom(p + 1);
+                        var next = lists[1 - side];
+                        if (following < layout.intervals) load = ahead.submit(() -> {
+                            next.read(merged(following), disk);
+                            return null;
+                        });
+                        walk.expand(p, lists[side]);
+                        if (load != null) Workers.await(load);
+                        load = null;
+                        side = 1 - side;
+                        p = following;
+                    }
+                }
+            }
+            int reached = walk.visited.cardinality();
+            double walked = (System.nanoTime() - begin) / 1e9;
+            begin = System.nanoTime();
+            int loads = reached == layout.nodes ? 0 : repair(lists[0]);
+            System.out.printf("STAGE reconnected: %d of %d nodes were unreached; the walk read %d of %d intervals' edges again, %.2f s; the repair loaded %d intervals and changed %d lists, %.2f s%n",
+                    layout.nodes - reached, layout.nodes, reads, layout.intervals, walked, loads, changed.size(), (System.nanoTime() - begin) / 1e9);
+            for (int p = 0; p < layout.intervals; p++) Files.delete(merged(p));
+            walk = null;
+            walkLease.close();
+        }
+        for (var s : List.of(runs, remoteCodes, visitors)) s.close();
         idAt = null;
         idLease.close();
         popular = null;
         popularLease.close();
     }
 
+    private int pendingFrom(int p) {
+        while (p < layout.intervals && !walk.pending(p)) p++;
+        return p;
+    }
+
+    private int repair(ProvisionalInterval stored) throws IOException {
+        try (var lease = budget.reserve("the merged edges", ProvisionalInterval.bytes(layout));
+             var intervals = new Intervals(visitors, 1, 0, 0)) {
+            var graph = new BaseRepair(layout, entryPosition, intervals.of[0], stored, (p, into) -> into.read(merged(p), disk), loaders, budget, walk, training.codes);
+            graph.repair(training.codes, options.alpha, repairers, walk.visited, walk.parent);
+            for (var e : graph.lists.entrySet()) {
+                int[] ids = e.getValue().clone();
+                for (int i = 0; i < ids.length; i++) ids[i] = idAt[ids[i]];
+                changed.put(idAt[e.getKey()], ids);
+            }
+            return graph.loads;
+        } catch (IOException | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e);
+        }
+    }
+
     private void reconcile(Offers[] intervals) throws IOException {
         var scratch = new ReconcileScratch[options.threads];
         for (int t = 0; t < scratch.length; t++) scratch[t] = new ReconcileScratch();
+        var merged = new ProvisionalInterval[] {walk == null ? null : new ProvisionalInterval(layout), walk == null ? null : new ProvisionalInterval(layout)};
         intervals[0].load(0, null);
         for (int p = 0; p < layout.intervals; p++) {
+            var lists = merged[p & 1];
+            if (lists != null) lists.finishWrite();
             Offers current = intervals[p % intervals.length], loading = intervals[(p + 1) % intervals.length];
             int following = p + 1;
             boolean more = following < layout.intervals, meanwhile = loading != current;
@@ -560,6 +659,11 @@ final class OutOfCoreGraphMerger implements Closeable {
                 var offers = current.offers.cursor((long) from << 32, (long) to << 32);
                 for (int u = from; u < to; u++) {
                     int degree = s.reconciler.reconcile(current.interval, current.provisional, u - start, offers);
+                    degree = dropCutOff(s.reconciler.edges, degree);
+                    if (lists != null) {
+                        lists.setCount(u - start, degree);
+                        for (int e = 0; e < degree; e++) lists.setEdge(u - start, e, s.reconciler.edges[e]);
+                    }
                     int at = (u - from) * layout.finalBytes;
                     ExternalSorter.putLong(s.records, at, idAt[u]);
                     MergeLayout.putInt(s.records, at + MergeLayout.FINAL_DEGREE, degree);
@@ -571,9 +675,14 @@ final class OutOfCoreGraphMerger implements Closeable {
                 adjacency.append(s.records, 0, to - from);
             });
             Files.delete(provisional(p));
+            if (lists != null) {
+                walk.expand(p, lists);
+                lists.startWrite(merged(p), layout.end(p) - start, disk);
+            }
             if (load != null) Workers.await(load);
             else if (more) current.load(following, null);
         }
+        for (var lists : merged) if (lists != null) lists.finishWrite();
         adjacency.finish();
         long offered = 0, dropped = 0, untouched = 0, edges = 0;
         for (var s : scratch) {
@@ -585,6 +694,12 @@ final class OutOfCoreGraphMerger implements Closeable {
         double n = layout.nodes;
         System.out.printf("STAGE reconciled: %.1f offers per node (%d dropped); %.1f%% of nodes had none; average degree %.1f%n",
                 offered / n, dropped, 100 * untouched / n, edges / n);
+    }
+
+    private int dropCutOff(int[] edges, int degree) {
+        int kept = 0;
+        for (int e = 0; e < degree; e++) if (!cutOff.test(edges[e])) edges[kept++] = edges[e];
+        return kept;
     }
 
     private static final int RECONCILE_BLOCK = 256;
@@ -603,6 +718,7 @@ final class OutOfCoreGraphMerger implements Closeable {
 
     /** Records a writer thread gathers before it writes them, by JVector's default. */
     private static final int WRITER_BATCH = 64;
+    private static final long LEAST_UNWRITTEN = 8L << 20;
 
     /** What one writer thread holds, the edges it reads aside: its batch, the copy the write goes through, and what it has announced but not written; and its vectors. */
     static long writerBytes(MemoryPlan.Graphs g) {
@@ -611,14 +727,18 @@ final class OutOfCoreGraphMerger implements Closeable {
 
     void write(Path path) throws IOException {
         Files.deleteIfExists(path);
-        try (var graph = new StreamedGraph(layout, sources.dimension, entry, similarity, adjacency, upper);
-             var lease = budget.reserve("the index writer's buffers and unwritten output", plan.unwrittenBytes + writerBytes(graphs) * options.scanThreads);
+        // The lists the repair changed are held too, so as a last resort less output may wait to be written.
+        long threads = writerBytes(graphs) * options.scanThreads;
+        long reading = StreamedGraph.windowBytes(layout, adjacency.runCount()) * options.scanThreads;
+        long unwritten = Math.max(LEAST_UNWRITTEN, Math.min(plan.unwrittenBytes, budget.available() - threads - reading));
+        try (var graph = new StreamedGraph(layout, sources.dimension, entry, similarity, adjacency, upper, changed);
+             var lease = budget.reserve("the index writer's buffers and unwritten output", unwritten + threads);
              var writer = new OnDiskParallelGraphIndexWriter.Builder(graph, path)
                 .withParallelWorkerThreads(options.scanThreads)
                 .withMapper(new OrdinalMapper.IdentityMapper(layout.nodes - 1))
                 .with(output.feature())
                 .build();
-             var flush = new SteadyFlush(path, plan.unwrittenBytes)) {
+             var flush = new SteadyFlush(path, unwritten)) {
             var vectors = ThreadLocal.withInitial(() -> new VectorReader(flush));
             writer.write(Feature.singleStateFactory(output.feature().id(), id -> vectors.get().read(id)));
         }

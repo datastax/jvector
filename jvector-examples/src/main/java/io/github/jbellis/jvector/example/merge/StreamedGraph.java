@@ -22,6 +22,8 @@ import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
+import org.agrona.collections.Int2ObjectHashMap;
+
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
@@ -39,19 +41,26 @@ import java.util.stream.IntStream;
 final class StreamedGraph implements ImmutableGraphIndex {
     static final int WINDOW = 4096;
 
+    /** What one thread's read-ahead holds at most. */
+    static long windowBytes(MergeLayout layout, int runs) {
+        return (long) WINDOW * layout.finalBytes + runs * 2L * (Disk.PAGE + layout.finalBytes);
+    }
+
     private final MergeLayout layout;
     private final int dimension, entry;
     private final VectorSimilarityFunction similarity;
     private final ExternalSorter adjacency;
     private final UpperLayers.Layer[] upper;
+    private final Int2ObjectHashMap<int[]> changed; // base-layer lists, by id, that replace the sorted ones
 
-    StreamedGraph(MergeLayout layout, int dimension, int entry, VectorSimilarityFunction similarity, ExternalSorter adjacency, UpperLayers.Layer[] upper) {
+    StreamedGraph(MergeLayout layout, int dimension, int entry, VectorSimilarityFunction similarity, ExternalSorter adjacency, UpperLayers.Layer[] upper, Int2ObjectHashMap<int[]> changed) {
         this.layout = layout;
         this.dimension = dimension;
         this.entry = entry;
         this.similarity = similarity;
         this.adjacency = adjacency;
         this.upper = upper;
+        this.changed = changed;
     }
 
     private final List<ExternalSorter.Segments> opened = new ArrayList<>();
@@ -93,6 +102,8 @@ final class StreamedGraph implements ImmutableGraphIndex {
             MergeLayout.getInts(segments.data(), at + MergeLayout.FINAL_ADJACENCY, neighbors, 0, n);
             cursor.advance();
             next = node + 1;
+            int[] list = changed.isEmpty() ? null : changed.get(node);
+            if (list != null) return new NodesIterator.ArrayNodesIterator(list);
             return new NodesIterator.ArrayNodesIterator(neighbors, n);
         }
 
