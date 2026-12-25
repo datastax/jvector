@@ -30,6 +30,7 @@ final class Interval {
     private final Keyed remote, visitors;
     private final ExternalSorter.Segments work;
     int number, start, end, lo, hi;
+    private int reading = -1; // the interval whose own nodes are being read ahead
     /** By slot, position minus {@link #lo}: bit 0 the source graph, then the degree. */
     final int[] meta;
     final int[] adjacency;
@@ -89,17 +90,28 @@ final class Interval {
     }
 
     /**
+     * Starts reading the nodes of interval {@code p}, to be loaded next without a previous one, while this interval is
+     * still in use: where they are read to is only needed during a load. What {@code p} wants from elsewhere has to wait.
+     */
+    void readAhead(int p) {
+        work.start(layout.haloStart(p), layout.haloEnd(p));
+        reading = p;
+    }
+
+    /**
      * Loads interval {@code p}. The nodes it shares with {@code previous}, interval p-1 or null, are copied from it;
      * that interval is only read, so it may still be in use.
      */
     void load(int p, Interval previous, Workers workers) throws IOException {
+        boolean started = reading == p && previous == null;
+        reading = -1;
         number = p;
         start = layout.start(p);
         end = layout.end(p);
         lo = layout.haloStart(p);
         hi = layout.haloEnd(p);
         int have = previous == null ? lo : previous.hi;
-        work.start(have, hi);
+        if (!started) work.start(have, hi);
         remote.start(p);
         if (visitors != null) visitors.start(p);
         if (previous != null) {

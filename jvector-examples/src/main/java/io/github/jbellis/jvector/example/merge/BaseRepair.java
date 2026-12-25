@@ -24,6 +24,8 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.stream.IntStream;
 
 /**
@@ -32,6 +34,7 @@ import java.util.stream.IntStream;
  * vectors of its nodes and of all their neighbours. Only its own nodes are searched and take edges. A node that none of
  * them could link is tried again in the interval after its own, then in the one after that, and so on around the graph;
  * but if that was because none of its own interval was reached, only until one of them is, which can link the others.
+ * With room for two intervals, the next one that has unreached nodes is read while one is repaired.
  * Nothing is written: the lists that changed are left in {@link #lists} for the index writer.
  */
 final class BaseRepair extends RepairGraph implements CodeScores.Codes {
@@ -48,8 +51,13 @@ final class BaseRepair extends RepairGraph implements CodeScores.Codes {
 
     private final MergeLayout layout;
     private final int entry;
-    private final Interval interval;
-    private final ProvisionalInterval stored;
+    private final Interval[] intervals; // one or two, and their stored lists
+    private final ProvisionalInterval[] storedLists;
+    private Interval interval; // the one at hand
+    private ProvisionalInterval stored;
+    private int side, coming = -1; // which one that is, and the number of the one being read into the other
+    private Future<?> reading;
+    private final ExecutorService ahead;
     private final Loader loader;
     private final Workers loaders;
     private final MemoryBudget budget;
@@ -65,27 +73,71 @@ final class BaseRepair extends RepairGraph implements CodeScores.Codes {
     private final Int2ObjectHashMap<byte[]> away = new Int2ObjectHashMap<>();
     int loads, unreached;
 
-    BaseRepair(MergeLayout layout, int entry, Interval interval, ProvisionalInterval stored, Loader loader, Workers loaders, MemoryBudget budget, BaseWalk walk, WorkingCodes working) throws IOException {
+    BaseRepair(MergeLayout layout, int entry, Interval[] intervals, ProvisionalInterval[] storedLists, Loader loader, Workers loaders, ExecutorService ahead, MemoryBudget budget, BaseWalk walk, WorkingCodes working) throws IOException {
         this.layout = layout;
         this.entry = entry;
-        this.interval = interval;
-        this.stored = stored;
+        this.intervals = intervals;
+        this.storedLists = storedLists;
+        this.ahead = ahead;
+        interval = intervals[0];
+        stored = storedLists[0];
         this.loader = loader;
         this.loaders = loaders;
         this.budget = budget;
         this.walk = walk;
         this.working = working;
         // The repair follows the edges of unreached nodes wherever they are.
-        for (int p = 0; p < layout.intervals; p++) {
-            boolean read = false;
+        for (int p = unreachedFrom(0), next; p < layout.intervals; p = next) {
+            use(p, false);
+            next = unreachedFrom(p + 1);
+            if (next < layout.intervals) read(next, false);
             for (int u = layout.start(p); u < layout.end(p); u++) {
                 if (walk.visited.get(u)) continue;
-                if (!read) loader.lists(p, stored);
-                read = true;
                 unreached++;
                 setList(0, u, copy(u - layout.start(p)));
             }
         }
+        loaded = -1; // only its lists are
+    }
+
+    private int unreachedFrom(int p) {
+        for (int u = p < layout.intervals ? layout.start(p) : layout.nodes; u < layout.nodes; u++) if (!walk.visited.get(u)) return layout.intervalOf(u);
+        return layout.intervals;
+    }
+
+    private void load(int p, int into, Interval previous, boolean whole) throws IOException {
+        if (whole) intervals[into].load(p, previous, loaders);
+        loader.lists(p, storedLists[into]);
+    }
+
+    /** Starts reading interval {@code p}, or only its lists, if there is room beside the one at hand. */
+    private void read(int p, boolean whole) {
+        if (intervals.length == 1 || coming >= 0) return;
+        int into = 1 - side;
+        var previous = whole && p == loaded + 1 ? interval : null;
+        coming = p;
+        reading = ahead.submit(() -> {
+            load(p, into, previous, whole);
+            return null;
+        });
+    }
+
+    /** Waits for what is being read, which must be before its memory is given back. */
+    void finishReading() throws IOException {
+        if (coming < 0) return;
+        coming = -1;
+        Workers.await(reading);
+    }
+
+    /** Makes interval {@code p}, or only its lists, the one at hand. */
+    private void use(int p, boolean whole) throws IOException {
+        boolean came = coming == p;
+        finishReading();
+        if (came) side = 1 - side;
+        else load(p, side, null, whole);
+        interval = intervals[side];
+        stored = storedLists[side];
+        loaded = p;
     }
 
     private int[] copy(int i) {
@@ -144,13 +196,15 @@ final class BaseRepair extends RepairGraph implements CodeScores.Codes {
         }
         if (p != loaded) {
             try {
-                interval.load(p, null, loaders);
-                loader.lists(p, stored);
+                use(p, true);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
-            loaded = p;
             loads++;
+            // Later rounds go back and forth between intervals, so there is no telling which is next.
+            int next = spreadTo;
+            while (next < to && walk.visited.get(orphans[next])) next++;
+            if (shift == 0 && next < to) read(layout.intervalOf(orphans[next]), true);
         }
         return alone ? 1 : Math.min(Math.min(most, BATCH), spreadTo - from);
     }

@@ -437,17 +437,16 @@ final class OutOfCoreGraphMerger implements Closeable {
 
         /**
          * @param visitors as for {@link Interval}
-         * @param most     no more intervals than this
          * @param more     what the caller needs for each interval besides
          * @param later    what the stage will need that is not reserved yet
          */
-        Intervals(ExternalSorter visitors, int most, long more, long later) {
+        Intervals(ExternalSorter visitors, long more, long later) {
             int n = layout.intervals;
             long remote = remoteCodes.largest(n, p -> (long) p << 32, p -> (long) (p + 1) << 32);
             long sent = visitors == null ? 0 : visitors.largest(n, p -> (long) p << 32, p -> (long) (p + 1) << 32);
             work.makeRoom(runs.largest(n, layout::haloStart, layout::haloEnd));
             long each = Interval.ownBytes(layout) + Interval.keyedBytes(layout, remote) + Interval.keyedBytes(layout, sent);
-            of = new Interval[Math.min(n, Math.min(most, options.intervalsInMemory)) > 1 && budget.available() - later >= 2 * (each + more) ? 2 : 1];
+            of = new Interval[Math.min(n, options.intervalsInMemory) > 1 && budget.available() - later >= 2 * (each + more) ? 2 : 1];
             long vectors = (remote + sent) * layout.remoteBytes; // which reserve themselves
             lease = budget.reserve(of.length + " intervals", of.length * (each - vectors));
             for (int i = 0; i < of.length; i++) {
@@ -470,7 +469,7 @@ final class OutOfCoreGraphMerger implements Closeable {
         links.open();
         visitors.open();
         try (var lease = budget.reserve("the pruning threads' buffers", TilePruner.bytes(layout, options) * options.threads + 2 * ProvisionalInterval.bytes(layout));
-             var intervals = new Intervals(null, 2, 0, MemoryPlan.newEdgeKeys(layout))) {
+             var intervals = new Intervals(null, 0, MemoryPlan.newEdgeKeys(layout))) {
             prune(intervals.of);
         }
     }
@@ -488,6 +487,7 @@ final class OutOfCoreGraphMerger implements Closeable {
                 loading.load(following, current, loaders);
                 return null;
             });
+            if (more && !meanwhile) current.readAhead(following);
             var out = outputs[p & 1];
             out.finishWrite();
             workers.forEachBlock(current.start, current.end, options.tileNodes, w -> pruners[w], (pruner, from, to) ->
@@ -553,7 +553,7 @@ final class OutOfCoreGraphMerger implements Closeable {
         }
         try (var lease = budget.reserve("the reconciling threads' buffers", reconcileScratchBytes(layout, options) * options.threads);
              var merged = budget.reserve("the merged edges", walk == null ? 0 : 2 * image);
-             var intervals = new Intervals(visitors, 2, image + most * MergeLayout.LINK_BYTES, keys);
+             var intervals = new Intervals(visitors, image + most * MergeLayout.LINK_BYTES, keys);
              var images = budget.reserve("the provisional edges", image * intervals.of.length)) {
             var offers = new Offers[intervals.of.length];
             for (int i = 0; i < offers.length; i++) offers[i] = new Offers(intervals.of[i], most);
@@ -602,7 +602,7 @@ final class OutOfCoreGraphMerger implements Closeable {
             int reached = walk.visited.cardinality();
             double walked = (System.nanoTime() - begin) / 1e9;
             begin = System.nanoTime();
-            int loads = reached == layout.nodes ? 0 : repair(lists[0]);
+            int loads = reached == layout.nodes ? 0 : repair();
             System.out.printf("STAGE reconnected: %d of %d nodes were unreached; the walk read %d of %d intervals' edges again, %.2f s; the repair loaded %d intervals and changed %d lists, %.2f s%n",
                     layout.nodes - reached, layout.nodes, reads, layout.intervals, walked, loads, changed.size(), (System.nanoTime() - begin) / 1e9);
             for (int p = 0; p < layout.intervals; p++) Files.delete(merged(p));
@@ -621,11 +621,18 @@ final class OutOfCoreGraphMerger implements Closeable {
         return p;
     }
 
-    private int repair(ProvisionalInterval stored) throws IOException {
-        try (var lease = budget.reserve("the merged edges", ProvisionalInterval.bytes(layout));
-             var intervals = new Intervals(visitors, 1, 0, 0)) {
-            var graph = new BaseRepair(layout, entryPosition, intervals.of[0], stored, (p, into) -> into.read(merged(p), disk), loaders, budget, walk, training.codes);
-            graph.repair(training.codes, options.alpha, repairers, walk.visited, walk.parent);
+    private int repair() throws IOException {
+        long image = ProvisionalInterval.bytes(layout);
+        try (var intervals = new Intervals(visitors, image, 0);
+             var lease = budget.reserve("the merged edges", image * intervals.of.length)) {
+            var stored = new ProvisionalInterval[intervals.of.length];
+            for (int i = 0; i < stored.length; i++) stored[i] = new ProvisionalInterval(layout);
+            var graph = new BaseRepair(layout, entryPosition, intervals.of, stored, (p, into) -> into.read(merged(p), disk), loaders, ahead, budget, walk, training.codes);
+            try {
+                graph.repair(training.codes, options.alpha, repairers, walk.visited, walk.parent);
+            } finally {
+                graph.finishReading();
+            }
             for (var e : graph.lists.entrySet()) {
                 int[] ids = e.getValue().clone();
                 for (int i = 0; i < ids.length; i++) ids[i] = idAt[ids[i]];
@@ -654,6 +661,7 @@ final class OutOfCoreGraphMerger implements Closeable {
                 loading.load(following, current);
                 return null;
             });
+            if (more && !meanwhile) current.interval.readAhead(following);
             int start = layout.start(p);
             workers.forEachBlock(start, layout.end(p), RECONCILE_BLOCK, w -> scratch[w], (s, from, to) -> {
                 var offers = current.offers.cursor((long) from << 32, (long) to << 32);
