@@ -44,6 +44,11 @@ final class Disk implements Closeable {
     static final int PAGE = 4096;
     private static final int PIECE = 512 << 10;
 
+    /** What the aligned buffers of {@code threads} threads take. */
+    static long bufferBytes(int threads) {
+        return (long) threads * (PIECE + 3 * PAGE);
+    }
+
     /** Bytes asked for by the merge, without alignment padding. */
     final LongAdder read = new LongAdder(), written = new LongAdder();
     private final ExecutorService threads;

@@ -61,7 +61,7 @@ public class TestExternalSorter {
             int n = 100_000;
             long bound = 1L << 40;
             long[] expected = new long[n];
-            try (var disk = new Disk(4); var sorter = new ExternalSorter(dir, "t", bytes, 4L * 9_001 * (bytes + 12), 5, disk)) {
+            try (var disk = new Disk(4); var sorter = new ExternalSorter(dir, "t", bytes, 4L * 9_001 * (bytes + 12), 5, disk, MemoryBudget.unlimited())) {
                 IntStream.range(0, 100).parallel().forEach(b -> {
                     Random r = new Random(b);
                     byte[] block = new byte[1000 * bytes];

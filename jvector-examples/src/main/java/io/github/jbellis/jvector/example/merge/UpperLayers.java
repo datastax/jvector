@@ -25,7 +25,8 @@ import java.util.BitSet;
  * Merges the layers above the base layer. A node keeps the layers its source gave it. Each layer is merged like the
  * base layer, by {@link TilePruner} and then {@link Reconciler}, except that it is small enough, a few per cent of the
  * nodes for the first and far fewer above, to be one {@link Interval} in memory. The scan of the base layer leaves
- * the AINT8 vectors of these nodes here, so nothing is read for them.
+ * the codes of these nodes here, so nothing is read for them. Their one copy is put in the order of the first layer to
+ * merge that, which is therefore the last.
  */
 final class UpperLayers {
     /** One merged layer. */
@@ -70,6 +71,34 @@ final class UpperLayers {
         keys = new long[ids.length];
     }
 
+    /** What the nodes above the base layer take until they are merged. */
+    static long keptBytes(MemoryPlan.Graphs g, MergeLayout layout) {
+        long n = g.layerNodes.length == 0 ? 0 : g.layerNodes[0];
+        return n * (layout.codeBytes + Long.BYTES + (long) Integer.BYTES * layout.probes) + g.nodes / 8;
+    }
+
+    /** What the merged layers take. */
+    static long mergedBytes(MemoryPlan.Graphs g) {
+        long bytes = 0;
+        for (int l = 0; l < g.layerNodes.length; l++) bytes += (long) g.layerNodes[l] * Integer.BYTES * (2 + g.layerDegrees[l]);
+        return bytes;
+    }
+
+    /** What merging takes besides, without its sorters and what they sort. The first layer, merged last, needs the most. */
+    private static long scratchBytes(MemoryPlan.Graphs g, MergeLayout layout, MergeOptions o) {
+        if (g.layerNodes.length == 0) return 0;
+        long n = g.layerNodes[0], degree = g.layerDegrees[0];
+        // The sort by position and its two maps; an interval without its vectors; its provisional edges
+        return n * (24 + 2 * Integer.BYTES + Integer.BYTES * (degree + layout.probes) + Integer.BYTES * (1 + degree) + 1)
+               + (TilePruner.bytes(layout, o) + Reconciler.bytes(layout, o)) * o.threads;
+    }
+
+    /** What merging takes in all besides the kept and the merged. The new edges are not known before; this many were never seen. */
+    static long workBytes(MemoryPlan.Graphs g, MergeLayout layout, MergeOptions o) {
+        long n = g.layerNodes.length == 0 ? 0 : g.layerNodes[0];
+        return scratchBytes(g, layout, o) + 2 * SORT_BYTES + n * 24 * MergeLayout.LINK_BYTES + (1 << 20);
+    }
+
     int maxLevel() {
         return Math.max(sources.graphs[0].getMaxLevel(), sources.graphs[1].getMaxLevel());
     }
@@ -110,14 +139,32 @@ final class UpperLayers {
     }
 
     /** Merges every layer; layer L is at index L - 1. The vectors are released. */
-    Layer[] merge(MergeOptions options, int cells, Path dir, Disk disk, Workers workers) throws IOException {
+    Layer[] merge(MemoryPlan.Graphs graphs, MergeLayout base, MergeOptions options, WorkingCodes working, int cells, Path dir, Disk disk, Workers workers, MemoryBudget budget) throws IOException {
         var layers = new Layer[maxLevel()];
-        for (int level = 1; level <= layers.length; level++) layers[level - 1] = merge(level, options, cells, dir, disk, workers);
+        try (var lease = budget.reserve("the upper layers' merge", scratchBytes(graphs, base, options))) {
+            for (int level = layers.length; level >= 1; level--) layers[level - 1] = merge(level, options, working, cells, dir, disk, workers, budget);
+        }
         codes = null;
         return layers;
     }
 
-    private Layer merge(int level, MergeOptions options, int cellCount, Path dir, Disk disk, Workers workers) throws IOException {
+    /** Moves the code at {@code from[i]} to place i, for all, following each cycle of moves with one code set aside. */
+    static void permute(byte[] codes, int codeBytes, int[] from) {
+        byte[] aside = new byte[codeBytes];
+        var done = new BitSet(from.length);
+        for (int first = done.nextClearBit(0); first < from.length; first = done.nextClearBit(first)) {
+            System.arraycopy(codes, first * codeBytes, aside, 0, codeBytes);
+            int to = first;
+            for (; from[to] != first; to = from[to]) {
+                System.arraycopy(codes, from[to] * codeBytes, codes, to * codeBytes, codeBytes);
+                done.set(to);
+            }
+            System.arraycopy(aside, 0, codes, to * codeBytes, codeBytes);
+            done.set(to);
+        }
+    }
+
+    private Layer merge(int level, MergeOptions options, WorkingCodes working, int cellCount, Path dir, Disk disk, Workers workers, MemoryBudget budget) throws IOException {
         int[] nodes = idsOf(level);
         int n = nodes.length, degree = 0;
         for (var g : sources.graphs) if (level <= g.getMaxLevel()) degree = Math.max(degree, g.getDegree(level));
@@ -136,7 +183,9 @@ final class UpperLayers {
         });
 
         var layout = new MergeLayout(n, degree, codeBytes, n, 0, probes);
-        var interval = new Interval(layout);
+        boolean last = level == 1; // whose nodes are all that are kept, in the same order
+        if (last) permute(codes, codeBytes, nodeAt);
+        var interval = new Interval(layout, last ? codes : new byte[Math.multiplyExact(n, codeBytes)]);
         workers.forEachBlock(0, n, 1024, w -> new Views(), (views, from, to) -> {
             for (int position = from; position < to; position++) {
                 int id = nodes[nodeAt[position]], s = sources.source(id), base = sources.base(s), kept = Arrays.binarySearch(ids, id);
@@ -145,7 +194,7 @@ final class UpperLayers {
                     interval.adjacency[position * layout.degree + count++] = positionOf[Arrays.binarySearch(nodes, it.nextInt() + base)];
                 }
                 interval.meta[position] = count << 1 | s;
-                System.arraycopy(codes, kept * codeBytes, interval.codes, position * codeBytes, codeBytes);
+                if (!last) System.arraycopy(codes, kept * codeBytes, interval.codes, position * codeBytes, codeBytes);
                 if (whole) Arrays.fill(interval.near, position * (probes - 1), (position + 1) * (probes - 1), -1);
                 else System.arraycopy(near, kept * (probes - 1), interval.near, position * (probes - 1), probes - 1);
             }
@@ -153,16 +202,16 @@ final class UpperLayers {
 
         var merged = new Layer(nodes, degree);
         var provisional = new ProvisionalInterval(layout);
-        try (var links = new ExternalSorter(dir, "layer" + level + "-link", MergeLayout.LINK_BYTES, SORT_BYTES, options.threads, disk);
-             var none = new ExternalSorter(dir, "layer" + level + "-none", layout.remoteBytes, SORT_BYTES, options.threads, disk)) {
+        try (var links = new ExternalSorter(dir, "layer" + level + "-link", MergeLayout.LINK_BYTES, SORT_BYTES, options.threads, disk, budget);
+             var offers = links.new Segments();
+             var none = new ExternalSorter(dir, "layer" + level + "-none", layout.remoteBytes, SORT_BYTES, options.threads, disk, budget)) {
             var pruners = new TilePruner[options.threads];
-            workers.forEachBlock(0, n, options.tileNodes, w -> pruners[w] = new TilePruner(layout, options, cells, sources.dimension, links, none),
+            workers.forEachBlock(0, n, options.tileNodes, w -> pruners[w] = new TilePruner(layout, options, cells, working, links, none),
                     (pruner, from, to) -> pruner.prune(interval, from, to, provisional));
             for (var p : pruners) if (p != null) p.flush();
             links.finish();
-            var offers = links.new Segments();
             offers.load(0, (long) n << 32);
-            workers.forEachBlock(0, n, 256, w -> new Reconciler(layout, options, sources.dimension), (r, from, to) -> {
+            workers.forEachBlock(0, n, 256, w -> new Reconciler(layout, options, working), (r, from, to) -> {
                 var inside = offers.cursor((long) from << 32, (long) to << 32);
                 for (int position = from; position < to; position++) {
                     int i = nodeAt[position], count = r.reconcile(interval, provisional, position, inside);

@@ -56,7 +56,8 @@ import java.util.stream.IntStream;
  * {@link OnDiskGraphIndexCompactor}. Each command is one JVM, so its peak memory is its own.
  * <pre>
  * build   --base f.fvecs --from 0 --count 1000000 --out g0         build a graph over a slice of the base file
- * merge   --in g0,g1 --out merged --work dir [options]             the out-of-core merge
+ * minimum --in g0,g1 [options]                                     the least memory limit the out-of-core merge accepts
+ * merge   --in g0,g1 --out merged --work dir --memoryMb m [options]   the out-of-core merge; 0 for the minimum
  * compact --in g0,g1 --out compacted                               the existing compactor; ordinals go to OUT.ids
  * eval    --graph g --query q.fvecs --gt gt.ivecs [--ef 10,20,...] [--split n]   recall@10, speed, reachability
  * </pre>
@@ -68,7 +69,7 @@ public final class OutOfCoreMergeBench {
     private final Map<String, String> args = new HashMap<>();
 
     public static void main(String[] argv) throws Exception {
-        if (argv.length == 0) throw new IllegalArgumentException("a command: build, merge, compact or eval");
+        if (argv.length == 0) throw new IllegalArgumentException("a command: build, minimum, merge, compact or eval");
         var bench = new OutOfCoreMergeBench();
         for (int i = 1; i < argv.length; i += 2) {
             if (!argv[i].startsWith("--") || i + 1 == argv.length) throw new IllegalArgumentException("expected --name value at " + argv[i]);
@@ -77,6 +78,7 @@ public final class OutOfCoreMergeBench {
         System.out.println(argv[0] + " " + bench.args + " provider " + VectorizationProvider.getInstance().getClass().getSimpleName());
         switch (argv[0]) {
             case "build": bench.build(); break;
+            case "minimum": bench.minimum(); break;
             case "merge": bench.merge(); break;
             case "compact": bench.compact(); break;
             case "eval": bench.eval(); break;
@@ -169,7 +171,7 @@ public final class OutOfCoreMergeBench {
         }
     }
 
-    private void merge() throws Exception {
+    private MergeOptions mergeOptions() {
         var o = new MergeOptions();
         o.trainingVectors = integer("train", o.trainingVectors);
         o.cells = integer("cells", o.cells);
@@ -184,10 +186,25 @@ public final class OutOfCoreMergeBench {
         o.popularBytes = (long) integer("popularMb", (int) (o.popularBytes >> 20)) << 20;
         o.sortBytes = (long) integer("sortMb", (int) (o.sortBytes >> 20)) << 20;
         o.threads = integer("threads", o.threads);
-        var work = Path.of(required("work"));
+        return o;
+    }
+
+    private List<Path> graphs() {
         List<Path> graphs = new ArrayList<>();
         for (String g : required("in").split(",")) graphs.add(Path.of(g));
-        try (var log = log(work); var merger = new OutOfCoreGraphMerger(graphs, SIMILARITY, o, work)) {
+        return graphs;
+    }
+
+    private void minimum() throws Exception {
+        long bytes = OutOfCoreGraphMerger.minimumMemory(graphs(), null, mergeOptions());
+        System.out.printf("MINIMUM %d MB%n", bytes + (1 << 20) - 1 >> 20);
+    }
+
+    private void merge() throws Exception {
+        var work = Path.of(required("work"));
+        long mb = Long.parseLong(required("memoryMb"));
+        long limit = mb > 0 ? mb << 20 : OutOfCoreGraphMerger.minimumMemory(graphs(), null, mergeOptions());
+        try (var log = log(work); var merger = new OutOfCoreGraphMerger(graphs(), null, SIMILARITY, limit, mergeOptions(), work)) {
             merger.merge(Path.of(required("out")), log);
         }
     }

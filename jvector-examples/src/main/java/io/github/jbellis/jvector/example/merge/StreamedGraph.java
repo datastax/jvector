@@ -24,6 +24,7 @@ import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -32,10 +33,11 @@ import java.util.stream.IntStream;
 /**
  * Presents the merged graph, its base layer sorted by id on disk and the layers above in memory, so that JVector's parallel index writer
  * can write it without the base layer ever being in memory. Each view reads ahead from the node last asked for, so a view should
- * be asked for nodes in order.
+ * be asked for nodes in order. The writer opens a view for every task and closes them all at its end, so what is read ahead
+ * belongs to the thread, not the view: a thread uses one view at a time.
  */
 final class StreamedGraph implements ImmutableGraphIndex {
-    private static final int WINDOW = 4096;
+    static final int WINDOW = 4096;
 
     private final MergeLayout layout;
     private final int dimension, entry;
@@ -52,8 +54,19 @@ final class StreamedGraph implements ImmutableGraphIndex {
         this.upper = upper;
     }
 
+    private final List<ExternalSorter.Segments> opened = new ArrayList<>();
+    private final ThreadLocal<ExternalSorter.Segments> readAhead = ThreadLocal.withInitial(this::open);
+
+    private ExternalSorter.Segments open() {
+        var segments = adjacency.new Segments();
+        synchronized (opened) {
+            opened.add(segments);
+        }
+        return segments;
+    }
+
     private final class StreamedView implements View {
-        private final ExternalSorter.Segments segments = adjacency.new Segments();
+        private ExternalSorter.Segments segments; // the thread's, from the first base-layer node asked for
         private ExternalSorter.Cursor cursor;
         private final int[] neighbors = new int[layout.degree];
         private int next = -1;
@@ -67,6 +80,7 @@ final class StreamedGraph implements ImmutableGraphIndex {
             }
             if (node != next || !cursor.hasNext()) {
                 int end = Math.min(layout.nodes, node + WINDOW);
+                segments = readAhead.get();
                 try {
                     segments.load(node, end);
                 } catch (IOException e) {
@@ -112,5 +126,11 @@ final class StreamedGraph implements ImmutableGraphIndex {
     @Override public double getAverageDegree(int level) { throw new UnsupportedOperationException(); }
     @Override public int size(int level) { return level == 0 ? layout.nodes : upper[level - 1].ids.length; }
     @Override public long ramBytesUsed() { return 0; }
-    @Override public void close() { }
+    /** Gives back what the threads read ahead; none may still use a view. */
+    @Override
+    public void close() {
+        synchronized (opened) {
+            for (var s : opened) s.close();
+        }
+    }
 }

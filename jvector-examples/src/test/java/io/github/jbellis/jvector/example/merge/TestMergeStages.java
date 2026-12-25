@@ -89,7 +89,7 @@ public class TestMergeStages {
     }
 
     private OutOfCoreGraphMerger scanned(MergeOptions options) throws Exception {
-        m = new OutOfCoreGraphMerger(paths, VectorSimilarityFunction.DOT_PRODUCT, options, work);
+        m = new OutOfCoreGraphMerger(paths, null, VectorSimilarityFunction.DOT_PRODUCT, 1L << 30, options, work);
         m.train();
         m.scan();
         idAt = m.idAt.clone();
@@ -112,7 +112,7 @@ public class TestMergeStages {
     }
 
     private byte[] code(int position) {
-        return m.training.quantization.encode(vectors.get(idAt[position])).row;
+        return TestSourceScan.code(m.training, idAt[position]);
     }
 
     private boolean second(int position) {
@@ -135,10 +135,9 @@ public class TestMergeStages {
     @Test
     public void int8DistancesFollowTheVectors() throws Exception {
         try (var merger = scanned()) {
-            int[] dots = new int[100];
             float[] out = new float[100];
             for (int a = 0; a < 100; a++) {
-                rows.distances(rows, a, 100, dots, out);
+                rows.distances(rows, a, 100, out);
                 assertEquals(0, out[a], 1e-5);
                 for (int b = 0; b < 100; b++) assertEquals(d2(a, b), out[b], 0.03);
             }
@@ -202,9 +201,9 @@ public class TestMergeStages {
         try (var merger = scanned(); var loaders = new Workers("load", 3)) {
             m.sortWork();
             m.joinRemoteCodes();
-            Interval previous = null, interval = new Interval(m.layout, m.runs, m.remoteCodes, null, m.popular), spare = new Interval(m.layout, m.runs, m.remoteCodes, null, m.popular);
+            var work = m.runs.new Segments();
+            Interval previous = null, interval = new Interval(m.layout, work, m.remoteCodes, null, m.popular), spare = new Interval(m.layout, work, m.remoteCodes, null, m.popular);
             var one = new Int8Rows(1, DIM);
-            int[] dots = new int[1];
             float[] distance = new float[1];
             for (int p = 0; p < m.layout.intervals; p++) {
                 interval.load(p, previous, loaders);
@@ -223,7 +222,7 @@ public class TestMergeStages {
                     boolean present = v >= interval.lo && v < interval.hi || remote.contains(v) || m.popular.find(v) >= 0;
                     assertEquals(present, interval.vector(v, one, 0));
                     if (!present) continue;
-                    one.distances(rows, v, 1, dots, distance);
+                    one.distances(rows, v, 1, distance);
                     assertEquals(0, distance[0], 1e-5);
                 }
                 Interval t = previous == null ? spare : previous;
@@ -261,7 +260,7 @@ public class TestMergeStages {
             order.add(c);
         }
         float[] d = new float[k];
-        centroids.distances(rows, u, k, new int[k], d);
+        centroids.distances(rows, u, k, d);
         order.sort((a, b) -> Float.compare(d[a], d[b]));
         return order.subList(0, 4);
     }
@@ -289,7 +288,7 @@ public class TestMergeStages {
         var one = new Int8Rows(1, DIM);
         one.set(0, rows, b);
         float[] out = new float[1];
-        one.distances(rows, a, 1, new int[1], out);
+        one.distances(rows, a, 1, out);
         return out[0];
     }
 

@@ -16,14 +16,25 @@
 
 package io.github.jbellis.jvector.example.merge;
 
-/** The merge's settings; the defaults suit a few million nodes. */
+import java.util.function.IntFunction;
+
+/**
+ * The merge's settings. Those of 0 are chosen: the cells from the number of nodes, the memory sizes by {@link MemoryPlan}
+ * from the limit the merge is given. A size set here is kept, and counts towards the least memory the merge needs.
+ */
 final class MergeOptions {
-    /** Vectors sampled to train the clusters and the AINT8 mean. */
-    int trainingVectors = 32_768;
-    /** K-means cells the nodes are sorted by. */
-    int cells = 1024;
-    /** Nodes per vertex interval: what is in memory at once, twice, plus halo. */
-    int intervalNodes = 31_250;
+    /** What the merge compares to choose edges. */
+    WorkingCodes.Kind working = Int8Codes.KIND;
+    /** What the merged index stores for reranking, by dimension. */
+    IntFunction<OutputVectors> output = OutputVectors::fullPrecision;
+    /** Vectors sampled to fit the working codes and the clusters, or 0 for 32 per cell. */
+    int trainingVectors;
+    /** K-means cells the nodes are sorted by, or 0. */
+    int cells;
+    /** Nodes per vertex interval: what is in memory at once, plus halo; or 0. */
+    int intervalNodes;
+    /** At most this many intervals are in memory, 1 or 2: with 2, one is read while the other is computed. */
+    int intervalsInMemory = 2;
     /**
      * Nodes an interval also holds of each neighbouring interval, so that cells cut by its ends are mostly whole. They
      * are kept from the interval before or read ahead for the one after, so they cost memory but no I/O.
@@ -45,14 +56,25 @@ final class MergeOptions {
     int maxOffers = 1024;
     /** The diversity rule's largest alpha. */
     float alpha = 1.2f;
-    /** Memory for the vectors that the most intervals want, which are then not copied to disk for each of them. */
-    long popularBytes = 128L << 20;
-    /** Memory of one external sorter; at most two fill at a time. */
-    long sortBytes = 64L << 20;
+    /** Memory for the vectors that the most intervals want, which are then not copied to disk for each of them; or 0. */
+    long popularBytes;
+    /** Memory of one external sorter; at most two fill at a time; or 0. */
+    long sortBytes;
     int threads = Runtime.getRuntime().availableProcessors();
     /** Threads of the stages whose workers wait for their own reads and writes; more than there are processors. */
     int scanThreads = threads * 3 / 2;
     /** Transfers in flight. */
     int queueDepth = 16;
     long seed = 1;
+
+    /** The cells for {@code nodes} nodes: through the numbers tested, 1024 for 2M nodes and 4096 for 20M. */
+    int cells(int nodes) {
+        if (cells > 0) return cells;
+        long k = Math.round(1024 * Math.pow(nodes / 2e6, 0.6) / 64) * 64;
+        return (int) Math.max(1, Math.min(Math.max(64, k), Math.max(1, nodes / 32)));
+    }
+
+    int trainingVectors(int nodes) {
+        return Math.min(nodes, trainingVectors > 0 ? trainingVectors : 32 * cells(nodes));
+    }
 }

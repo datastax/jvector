@@ -1,0 +1,277 @@
+/*
+ * Copyright DataStax, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.github.jbellis.jvector.example.merge;
+
+import io.github.jbellis.jvector.disk.ReaderSupplierFactory;
+import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
+import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexWriter;
+import io.github.jbellis.jvector.graph.disk.feature.Feature;
+import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
+import io.github.jbellis.jvector.graph.disk.feature.NVQ;
+import io.github.jbellis.jvector.quantization.NVQuantization;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.VectorFloat;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.stream.IntStream;
+
+import static io.github.jbellis.jvector.example.merge.TestSourceScan.N;
+import static io.github.jbellis.jvector.example.merge.TestSourceScan.paths;
+import static io.github.jbellis.jvector.example.merge.TestSourceScan.vectors;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+/** That a merge keeps to its memory limit, and that the limit changes how it works but not what it makes. */
+public class TestMemory {
+    private static final VectorSimilarityFunction SIMILARITY = VectorSimilarityFunction.DOT_PRODUCT;
+    private static Path work;
+
+    @BeforeClass
+    public static void setUp() throws Exception {
+        TestSourceScan.buildSources();
+        work = Files.createTempDirectory("memory");
+    }
+
+    @AfterClass
+    public static void tearDown() throws Exception {
+        Files.delete(work);
+        TestSourceScan.deleteSources();
+    }
+
+    private static MergeOptions options() {
+        var o = new MergeOptions();
+        o.trainingVectors = 2000;
+        o.cells = 32;
+        o.intervalNodes = 700;
+        o.halo = 64;
+        o.poolSize = 64;
+        o.sortBytes = 300_000;
+        o.popularBytes = 600L * (TestSourceScan.DIM + 20);
+        o.threads = 4;
+        o.scanThreads = 6;
+        return o;
+    }
+
+    @Test
+    public void budgetRefusesWhatDoesNotFit() {
+        var budget = new MemoryBudget(100);
+        var a = budget.reserve("a", 60);
+        assertEquals(40, budget.available());
+        assertThrows(IllegalStateException.class, () -> budget.reserve("b", 41));
+        assertEquals(60, budget.held());
+        var c = budget.reserve("c", 40);
+        a.close();
+        a.close();
+        assertEquals(40, budget.held());
+        assertEquals(100, budget.takePeak());
+        assertEquals(40, budget.takePeak());
+        c.close();
+        assertEquals(0, budget.held());
+    }
+
+    /** Over graphs from a thousand to a billion nodes: within the limit, growing with it, and refused below the minimum. */
+    @Test
+    public void plansFitTheirLimits() {
+        var o = new MergeOptions();
+        o.threads = 16;
+        o.scanThreads = 24;
+        long before = 0;
+        for (int n : new int[] {1000, 100_000, 2_000_000, 20_000_000, 1_000_000_000}) {
+            int[] layers = {n / 32, n / 1024};
+            var g = new MemoryPlan.Graphs(n, 32, 384, 3400, 1672, 0, layers, new int[] {32, 32}, layers[0] * 200L);
+            var least = MemoryPlan.minimum(g, o);
+            assertTrue(least.bytes > before);
+            before = least.bytes;
+            assertThrows(IllegalArgumentException.class, () -> MemoryPlan.within(least.bytes - 1, g, o));
+            MemoryPlan last = least;
+            for (double times : new double[] {1, 1.1, 1.5, 2, 4, 16}) {
+                long limit = (long) (least.bytes * times);
+                var plan = MemoryPlan.within(limit, g, o);
+                assertTrue(plan + " for " + limit, plan.bytes <= limit);
+                assertTrue(plan.intervalNodes >= least.intervalNodes && plan.sortBytes >= least.sortBytes && plan.popularBytes >= least.popularBytes);
+                assertTrue(plan.bytes >= last.bytes);
+                last = plan;
+            }
+            assertTrue(last.readAhead && last.upperBeside);
+        }
+    }
+
+    private List<List<Integer>> merge(long limit, VectorSource source, int intervals) throws Exception {
+        Path out = work.resolve("merged");
+        var options = options();
+        options.intervalsInMemory = intervals;
+        try (var m = new OutOfCoreGraphMerger(paths, source, SIMILARITY, limit, options, work)) {
+            long base = m.budget.held();
+            m.train();
+            assertEquals(base, m.budget.held());
+            m.scan();
+            m.mergeUpperLayers();
+            m.sortWork();
+            m.joinRemoteCodes();
+            m.prune();
+            m.reconcile();
+            m.write(out);
+            assertTrue(m.budget.takePeak() <= limit);
+            m.adjacency.close();
+            long layers = 0;
+            for (var layer : m.upper) layers += 4L * (layer.counts.length + layer.edges.length + layer.ids.length);
+            assertEquals("everything else was given back", base + layers, m.budget.held());
+        }
+        var edges = new ArrayList<List<Integer>>();
+        try (var rs = ReaderSupplierFactory.open(out); var g = OnDiskGraphIndex.load(rs); var view = g.getView()) {
+            assertEquals(N, g.size(0));
+            for (int level = 0; level <= g.getMaxLevel(); level++) {
+                for (var nodes = level == 0 ? IntStream.range(0, N).iterator() : g.getNodes(level); nodes.hasNext(); ) {
+                    var list = new ArrayList<>(List.of(level));
+                    for (var it = view.getNeighborsIterator(level, nodes.next()); it.hasNext(); ) list.add(it.nextInt());
+                    edges.add(list);
+                }
+            }
+            for (int id = 0; id < N; id += 97) assertEquals(vectors.get(id), view.getVector(id));
+        }
+        Files.delete(out);
+        return edges;
+    }
+
+    @Test
+    public void theLimitDoesNotChangeTheGraph() throws Exception {
+        long least = OutOfCoreGraphMerger.minimumMemory(paths, null, options());
+        assertThrows(IllegalArgumentException.class, () -> new OutOfCoreGraphMerger(paths, null, SIMILARITY, least - 1, options(), work));
+        var roomy = merge(1L << 30, null, 2);
+        assertEquals(roomy, merge(least, null, 2));
+        assertEquals("one interval at a time", roomy, merge(1L << 30, null, 1));
+    }
+
+    /** The stages reserve before they allocate, so one that cannot have what it needs says so, and leaves no files. */
+    @Test
+    public void anIntervalThatDoesNotFitFailsClearly() throws Exception {
+        try (var m = new OutOfCoreGraphMerger(paths, null, SIMILARITY, 1L << 30, options(), work)) {
+            m.train();
+            m.scan();
+            m.sortWork();
+            m.joinRemoteCodes();
+            m.budget.reserve("filler", m.budget.available() - (1L << 19));
+            var e = assertThrows(IllegalStateException.class, m::prune);
+            assertTrue(e.getMessage(), e.getMessage().contains("memory limit"));
+        }
+    }
+
+    private static final VectorSource TABLE = new VectorSource() {
+        @Override
+        public Reader reader() {
+            return new Reader() {
+                @Override public void window(int nodes) { }
+                @Override public void vector(int id, VectorFloat<?> out) { out.copyFrom(vectors.get(id), 0, 0, out.length()); }
+                @Override public void close() { }
+            };
+        }
+
+        @Override
+        public long windowBytes() {
+            return 0;
+        }
+    };
+
+    /** Graphs that store NVQ vectors merge with the full-precision ones from elsewhere, and not without them. */
+    @Test
+    public void vectorsMayComeFromOutsideTheGraphs() throws Exception {
+        var expected = merge(1L << 30, null, 2);
+        assertEquals(expected, merge(1L << 30, TABLE, 2));
+
+        var kept = paths;
+        var nvqPaths = List.of(work.resolve("nvq0"), work.resolve("nvq1"));
+        var mean = VectorizationProvider.getInstance().getVectorTypeSupport().createFloatVector(TestSourceScan.DIM);
+        for (int s = 0; s < 2; s++) {
+            int base = s == 0 ? 0 : TestSourceScan.FIRST;
+            var nvq = NVQuantization.create(mean, 2);
+            try (var rs = ReaderSupplierFactory.open(kept.get(s)); var g = OnDiskGraphIndex.load(rs);
+                 var writer = new OnDiskGraphIndexWriter.Builder(g, nvqPaths.get(s)).with(new NVQ(nvq)).build()) {
+                writer.write(Feature.singleStateFactory(FeatureId.NVQ_VECTORS, i -> new NVQ.State(nvq.encode(vectors.get(base + i)))));
+            }
+        }
+        try {
+            paths = nvqPaths;
+            assertThrows(IllegalArgumentException.class, () -> OutOfCoreGraphMerger.minimumMemory(paths, null, options()));
+            assertEquals(expected, merge(1L << 30, TABLE, 2));
+        } finally {
+            paths = kept;
+            for (Path p : nvqPaths) Files.deleteIfExists(p);
+        }
+    }
+
+    @Test
+    public void codesMoveIntoAnyOrder() {
+        var r = new Random(5);
+        for (int n : new int[] {1, 2, 7, 1000}) {
+            byte[] codes = new byte[n * 3], before;
+            r.nextBytes(codes);
+            before = codes.clone();
+            var order = new ArrayList<Integer>();
+            for (int i = 0; i < n; i++) order.add(i);
+            java.util.Collections.shuffle(order, r);
+            int[] from = order.stream().mapToInt(i -> i).toArray();
+            UpperLayers.permute(codes, 3, from);
+            for (int i = 0; i < n * 3; i++) assertEquals(before[from[i / 3] * 3 + i % 3], codes[i]);
+        }
+    }
+
+    /** Writers that announce far more than the bound are held back, let go again, and all finish. */
+    @Test
+    public void writersWaitForTheDiskAndFinish() throws Exception {
+        Path file = Files.createTempFile(work, "flush", "");
+        int threads = 4, blocks = 200, size = 64 << 10;
+        try (var ch = FileChannel.open(file, StandardOpenOption.WRITE); var flush = new SteadyFlush(file, 4L * size)) {
+            var writers = new ArrayList<Thread>();
+            var failures = new java.util.concurrent.ConcurrentLinkedQueue<Throwable>();
+            for (int t = 0; t < threads; t++) {
+                int thread = t;
+                var writer = new Thread(() -> {
+                    try {
+                        for (int b = 0; b < blocks; b++) {
+                            flush.handOver(size);
+                            ch.write(ByteBuffer.wrap(new byte[size]), (long) (b * threads + thread) * size);
+                        }
+                    } catch (Throwable e) {
+                        failures.add(e);
+                    }
+                });
+                writer.start();
+                writers.add(writer);
+            }
+            for (var w : writers) {
+                w.join(20_000);
+                assertFalse("a writer is stuck", w.isAlive());
+            }
+            assertTrue(failures.toString(), failures.isEmpty());
+        }
+        assertEquals((long) threads * blocks * size, Files.size(file));
+        Files.delete(file);
+    }
+}

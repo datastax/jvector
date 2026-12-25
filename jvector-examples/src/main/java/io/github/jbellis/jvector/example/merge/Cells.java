@@ -30,6 +30,11 @@ final class Cells {
         for (int i = 1; i < starts.length; i++) starts[i] += starts[i - 1];
     }
 
+    /** @param starts of every (cell, graph), then the number of nodes */
+    Cells(int[] starts) {
+        this.starts = starts;
+    }
+
     int start(int cell, int graph) {
         return starts[2 * cell + graph];
     }

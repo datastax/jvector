@@ -38,6 +38,10 @@ final class ProvisionalInterval {
         image = new byte[Math.multiplyExact(layout.intervalNodes, nodeBytes)];
     }
 
+    static long bytes(MergeLayout layout) {
+        return (long) layout.intervalNodes * Integer.BYTES * (1 + layout.degree);
+    }
+
     void setCount(int i, int count) {
         MergeLayout.putInt(image, i * nodeBytes, count);
     }

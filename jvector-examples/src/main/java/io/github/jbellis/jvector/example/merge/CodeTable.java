@@ -36,10 +36,19 @@ final class CodeTable {
         this.recordBytes = recordBytes;
     }
 
+    private static int size(int records) {
+        return Integer.highestOneBit(Math.max(4, records)) * 4;
+    }
+
+    /** What a table of {@code records} records takes, without the records. */
+    static long bytes(int records) {
+        return (long) size(records) * Integer.BYTES;
+    }
+
     /** Empties the table, to index at most {@code records} records of {@code data}. */
     void reset(byte[] data, int records) {
         this.data = data;
-        size = Integer.highestOneBit(Math.max(4, records)) * 4;
+        size = size(records);
         shift = Integer.numberOfLeadingZeros(size) + 1;
         if (slots.length < size) slots = new int[size];
         else Arrays.fill(slots, 0, size, 0);

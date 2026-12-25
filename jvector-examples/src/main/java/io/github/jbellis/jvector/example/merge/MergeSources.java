@@ -18,6 +18,7 @@ package io.github.jbellis.jvector.example.merge;
 
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
+import io.github.jbellis.jvector.graph.disk.feature.SeparatedFeature;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.io.Closeable;
@@ -26,8 +27,9 @@ import java.nio.file.Path;
 import java.util.List;
 
 /**
- * The two graphs being merged: indexes with full-precision vectors in their base-layer records. A node's id is its
- * ordinal, plus the first graph's size if it is the second's.
+ * The two graphs being merged, and their nodes' full-precision vectors: those in the graphs' own base-layer records, or
+ * another {@link VectorSource}'s, by the same ids. A node's id is its ordinal, plus the first graph's size if it is the
+ * second's.
  */
 final class MergeSources implements Closeable {
     final OnDiskGraphIndex[] graphs = new OnDiskGraphIndex[2];
@@ -35,16 +37,22 @@ final class MergeSources implements Closeable {
     final int dimension, degree, nodes;
     /** The id of the second graph's first node. */
     final int second;
+    /** The larger graph's base-layer record, which is read whole for its edges. */
     final int recordBytes;
+    private final VectorSource vectors; // null for the records' own
 
-    MergeSources(Disk disk, List<Path> paths) throws IOException {
+    /** @param vectors the nodes' vectors, or null if the graphs hold them */
+    MergeSources(Disk disk, List<Path> paths, VectorSource vectors) throws IOException {
         if (paths.size() != 2) throw new IllegalArgumentException("merges exactly two graphs");
         try {
             for (int s = 0; s < 2; s++) {
                 suppliers[s] = new DirectReaderSupplier(disk, paths.get(s));
                 var g = graphs[s] = OnDiskGraphIndex.load(suppliers[s]);
                 if (g.getIdUpperBound() != g.size(0)) throw new IllegalArgumentException("graphs with gaps are not supported");
-                if (!g.getFeatureSet().contains(FeatureId.INLINE_VECTORS)) throw new IllegalArgumentException("needs inline vectors");
+                for (var f : g.getFeatures().values()) if (f.isFused()) throw new IllegalArgumentException("graphs with codes fused into their edges are not supported: " + f.id());
+                if (vectors == null && !g.getFeatureSet().contains(FeatureId.INLINE_VECTORS)) {
+                    throw new IllegalArgumentException("the graph holds " + g.getFeatureSet() + ", not full-precision vectors, and no other source of them was given");
+                }
             }
             if (graphs[0].getDimension() != graphs[1].getDimension()) throw new IllegalArgumentException("the graphs' dimensions differ");
         } catch (IOException | RuntimeException e) {
@@ -55,7 +63,14 @@ final class MergeSources implements Closeable {
         degree = Math.max(graphs[0].getDegree(0), graphs[1].getDegree(0));
         second = graphs[0].size(0);
         nodes = Math.addExact(second, graphs[1].size(0));
-        recordBytes = Integer.BYTES * (2 + dimension + degree);
+        this.vectors = vectors;
+        int largest = 0;
+        for (var g : graphs) {
+            int bytes = Integer.BYTES * (2 + g.getDegree(0));
+            for (var f : g.getFeatures().values()) if (!(f instanceof SeparatedFeature)) bytes += f.featureSize();
+            largest = Math.max(largest, bytes);
+        }
+        recordBytes = largest;
     }
 
     /** The id of graph {@code s}'s first node. */
@@ -71,16 +86,34 @@ final class MergeSources implements Closeable {
         return new Reader();
     }
 
+    /** What a {@link Reader} holds per node of its window: both graphs' records, as a thread may cross from one to the other. */
+    long windowBytes() {
+        return 2L * recordBytes + (vectors == null ? 0 : vectors.windowBytes());
+    }
+
+    /** What JVector holds for the open graphs, mostly the layers above the base layer. */
+    long heldBytes() {
+        return graphs[0].ramBytesUsed() + graphs[1].ramBytesUsed();
+    }
+
     /** Reads base-layer nodes by id. For one thread. */
-    final class Reader implements Closeable {
+    final class Reader implements VectorSource.Reader {
+        private final VectorSource.Reader other = vectors == null ? null : vectors.reader();
         private final OnDiskGraphIndex.View[] views = {graphs[0].getView(), graphs[1].getView()};
 
         /** Announces that this thread reads {@code nodes} consecutive nodes at a time from here on. */
-        void window(int nodes) {
+        @Override
+        public void window(int nodes) {
+            if (other != null) other.window(nodes);
             for (var s : suppliers) s.window(Math.multiplyExact(nodes, recordBytes));
         }
 
-        void vector(int id, VectorFloat<?> out) {
+        @Override
+        public void vector(int id, VectorFloat<?> out) throws IOException {
+            if (other != null) {
+                other.vector(id, out);
+                return;
+            }
             int s = source(id);
             views[s].getVectorInto(s == 0 ? id : id - second, out, 0);
         }
@@ -95,6 +128,7 @@ final class MergeSources implements Closeable {
         @Override
         public void close() throws IOException {
             for (var v : views) v.close();
+            if (other != null) other.close();
         }
     }
 

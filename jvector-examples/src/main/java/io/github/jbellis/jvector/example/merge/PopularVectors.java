@@ -31,10 +31,20 @@ final class PopularVectors {
     private final AtomicInteger claimed = new AtomicInteger();
     private final CodeTable table;
 
+    private static int capacity(long ramBytes, int codeBytes, int nodes) {
+        return (int) Math.min(nodes, Math.min(ramBytes, Integer.MAX_VALUE - 16) / (CODE + codeBytes));
+    }
+
+    /** What the vectors that {@code ramBytes} have room for take, with the table that finds them. */
+    static long bytes(long ramBytes, int codeBytes, int nodes) {
+        int capacity = capacity(ramBytes, codeBytes, nodes);
+        return (long) capacity * (CODE + codeBytes) + CodeTable.bytes(capacity);
+    }
+
     PopularVectors(long ramBytes, int codeBytes, int nodes) {
         this.codeBytes = codeBytes;
         recordBytes = CODE + codeBytes;
-        capacity = (int) Math.min(nodes, Math.min(ramBytes, Integer.MAX_VALUE - 16) / recordBytes);
+        capacity = capacity(ramBytes, codeBytes, nodes);
         data = new byte[capacity * recordBytes];
         table = new CodeTable(recordBytes);
         table.reset(data, 0);

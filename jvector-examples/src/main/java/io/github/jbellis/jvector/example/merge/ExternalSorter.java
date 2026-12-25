@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntToLongFunction;
 import java.util.stream.IntStream;
 
 /**
@@ -49,7 +50,7 @@ import java.util.stream.IntStream;
 final class ExternalSorter implements Closeable {
     private static final VarHandle LONG = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
     private static final int BUFFERS = 2; // of each kind
-    private static final long SORT_BYTES = 2L * Long.BYTES + 2L * Integer.BYTES;
+    static final long SORT_BYTES = 2L * Long.BYTES + 2L * Integer.BYTES;
 
     static long getLong(byte[] b, int off) {
         return (long) LONG.get(b, off);
@@ -89,6 +90,9 @@ final class ExternalSorter implements Closeable {
     private final String name;
     private final int chunkRecords, slices;
     private final Disk disk;
+    private final MemoryBudget budget;
+    private MemoryBudget.Lease buffers;
+    private final List<MemoryBudget.Lease> keys = new ArrayList<>();
     private final BlockingQueue<Chunk> free = new ArrayBlockingQueue<>(BUFFERS);
     private final BlockingQueue<Chunk> toSort = new ArrayBlockingQueue<>(BUFFERS + 1);
     private final BlockingQueue<Output> freeOutput = new ArrayBlockingQueue<>(BUFFERS);
@@ -107,18 +111,30 @@ final class ExternalSorter implements Closeable {
      * @param ramBytes memory the sorter may hold, from the first {@link #append} until {@link #finish}
      * @param slices   how many parts of a chunk are sorted, and merged, in parallel on the common pool
      */
-    ExternalSorter(Path dir, String name, int recordBytes, long ramBytes, int slices, Disk disk) {
+    ExternalSorter(Path dir, String name, int recordBytes, long ramBytes, int slices, Disk disk, MemoryBudget budget) {
         if (recordBytes < Long.BYTES) throw new IllegalArgumentException("records start with a long key");
         this.dir = dir;
         this.name = name;
         this.recordBytes = recordBytes;
         this.slices = slices;
         this.disk = disk;
+        this.budget = budget;
         long records = ramBytes / (BUFFERS * (2L * recordBytes + SORT_BYTES));
         chunkRecords = (int) Math.max(1024, Math.min(records, (Integer.MAX_VALUE - 2 * Disk.PAGE) / recordBytes));
     }
 
+    /** What the first keys of the pages of {@code fileBytes} of runs take. */
+    static long keyBytes(long fileBytes) {
+        return fileBytes / Disk.PAGE * Long.BYTES;
+    }
+
+    /** Allocates the buffers, which the first {@link #append} otherwise does. */
+    synchronized void open() {
+        if (filling == null && !finished) begin();
+    }
+
     private void begin() {
+        buffers = budget.reserve("the buffers to sort " + name + " records", BUFFERS * (2L * recordBytes + SORT_BYTES) * chunkRecords);
         for (int i = 0; i < BUFFERS; i++) {
             Chunk c = new Chunk();
             c.data = new byte[chunkRecords * recordBytes];
@@ -212,6 +228,7 @@ final class ExternalSorter implements Closeable {
             check();
             free.clear();
             freeOutput.clear();
+            buffers.close();
         }
         return total;
     }
@@ -283,7 +300,9 @@ final class ExternalSorter implements Closeable {
                 try (FileChannel ch = FileChannel.open(file, StandardOpenOption.WRITE)) {
                     ch.truncate(bytes);
                 }
-                long[] pageKeys = new long[(int) (Disk.pageUp(bytes) / Disk.PAGE)];
+                int pages = (int) (Disk.pageUp(bytes) / Disk.PAGE);
+                keys.add(budget.reserve("the page keys of sorted " + name + " records", (long) pages * Long.BYTES));
+                long[] pageKeys = new long[pages];
                 for (int page = 0; page < pageKeys.length; page++) {
                     int record = firstRecordIn(page);
                     pageKeys[page] = record < out.count ? getLong(out.data, record * recordBytes) : Long.MAX_VALUE;
@@ -319,6 +338,13 @@ final class ExternalSorter implements Closeable {
         return n;
     }
 
+    /** The most records {@link Segments} hold for any of {@code parts} ranges. */
+    long largest(int parts, IntToLongFunction lo, IntToLongFunction hi) {
+        long most = 0;
+        for (int p = 0; p < parts; p++) most = Math.max(most, estimate(lo.applyAsLong(p), hi.applyAsLong(p)));
+        return most;
+    }
+
     int runCount() {
         return runs.size();
     }
@@ -327,13 +353,32 @@ final class ExternalSorter implements Closeable {
      * The records of one key range, in memory: a sorted segment of each run. Reused from range to range. One thread
      * loads it; then any number may take cursors.
      */
-    final class Segments {
+    final class Segments implements AutoCloseable {
         private byte[] data = new byte[0];
+        private MemoryBudget.Lease lease;
         // Per run: where its segment starts in data, in records, and the segment's records that are in the range.
         private int[] from, to;
         private int loaded;
         private long lo, hi;
         private final Disk.Batch batch = disk.new Batch();
+
+        /** Makes room for {@code records} records; {@link #start} does so for those it reads. */
+        void makeRoom(long records) {
+            long bytes = Math.multiplyExact(records, (long) recordBytes);
+            if (bytes <= data.length) return;
+            if (bytes > Integer.MAX_VALUE - 16) throw new IllegalStateException("a range of " + name + " records takes " + bytes + " bytes, more than an array holds");
+            close(); // the old array goes first, so the two are never held together
+            lease = budget.reserve("the " + name + " records of one range", bytes);
+            data = new byte[(int) bytes];
+        }
+
+        /** Drops the records and gives their memory back. */
+        @Override
+        public void close() {
+            data = new byte[0];
+            if (lease != null) lease.close();
+            lease = null;
+        }
 
         /** Starts reading the records with keys in {@code [lo, hi)}. */
         void start(long lo, long hi) {
@@ -350,8 +395,7 @@ final class ExternalSorter implements Closeable {
                 to[r] = Math.toIntExact(records);
             }
             loaded = (int) records;
-            int bytes = Math.toIntExact(records * recordBytes);
-            if (data.length < bytes) data = new byte[(int) Math.min(Integer.MAX_VALUE - 16, bytes + bytes / 8L)];
+            makeRoom(records);
             for (int r = 0; r < k; r++) {
                 batch.read(runs.get(r).ch, (long) firstCandidate(runs.get(r), lo) * recordBytes, data, from[r] * recordBytes, (to[r] - from[r]) * recordBytes);
             }
@@ -473,6 +517,9 @@ final class ExternalSorter implements Closeable {
             }
             finished = true;
         }
+        if (buffers != null) buffers.close();
+        for (var k : keys) k.close();
+        keys.clear();
         for (Run r : runs) r.ch.close();
         runs.clear();
         for (Path p : files) Files.deleteIfExists(p);

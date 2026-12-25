@@ -55,7 +55,7 @@ public class TestNearestAffineInt8 {
             }
             for (int trial = 0; trial < 60; trial++) {
                 int count = 1 + r.nextInt(64), first = r.nextInt(n - count + 1), q = 1 + r.nextInt(23);
-                int[] queries = new int[q], hitCounts = new int[q], hitRows = new int[q * count], dots = new int[n];
+                int[] queries = new int[q], hitCounts = new int[q], hitRows = new int[q * count];
                 float[] bars = new float[q], hitDistances = new float[q * count], d = new float[n];
                 for (int i = 0; i < q; i++) {
                     queries[i] = r.nextInt(n);
@@ -65,7 +65,7 @@ public class TestNearestAffineInt8 {
                 VectorUtil.nearestAffineInt8(same ? rows : others, same ? stride : otherStride, queries, q, rows, stride, dimension,
                                              first, count, bars, hitCounts, hitRows, hitDistances);
                 for (int i = 0; i < q; i++) {
-                    expected.distances(expected, queries[i], n, dots, d);
+                    expected.distances(expected, queries[i], n, d);
                     float slack = 1e-5f * dimension; // rounding may differ in the last bit or two
                     int h = i * count, end = h + hitCounts[i];
                     for (int row = first; row < first + count; row++) {

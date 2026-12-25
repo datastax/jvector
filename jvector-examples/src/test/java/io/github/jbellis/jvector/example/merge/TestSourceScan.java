@@ -75,17 +75,23 @@ public class TestSourceScan {
         Files.delete(dir);
     }
 
+    static byte[] code(Training training, int id) {
+        byte[] code = new byte[training.codes.bytes()];
+        training.codes.encode(vectors.get(id), code, 0);
+        return code;
+    }
+
     @Test
     public void scanHoldsEveryNodesCodeAndEdgesAndOrdersByKey() throws Exception {
         var options = new MergeOptions();
         options.trainingVectors = 2000;
         options.cells = 32;
         Path file = dir.resolve("scan");
-        try (var disk = new Disk(4); var workers = new Workers("w", 6); var sources = new MergeSources(disk, paths)) {
+        try (var disk = new Disk(4); var workers = new Workers("w", 6); var sources = new MergeSources(disk, paths, null)) {
             assertEquals(N, sources.nodes);
             var layout = new MergeLayout(N, sources.degree, DIM + 16, 700, 64, 4);
             var training = Training.train(sources, VectorSimilarityFunction.DOT_PRODUCT, options, workers);
-            var scan = SourceScan.run(sources, training, layout, new UpperLayers(sources, layout), file, disk, workers, 5);
+            var scan = SourceScan.run(sources, training, layout, new UpperLayers(sources, layout), file, disk, workers);
 
             byte[] records = Files.readAllBytes(file);
             assertEquals((long) N * layout.scanBytes, records.length);
@@ -94,7 +100,7 @@ public class TestSourceScan {
                 try (var rs = ReaderSupplierFactory.open(paths.get(s)); var g = OnDiskGraphIndex.load(rs); var view = g.getView()) {
                     for (int i = 0; i < g.size(0); i++) {
                         int id = base + i, at = id * layout.scanBytes;
-                        assertArrayEquals(training.quantization.encode(vectors.get(id)).row, java.util.Arrays.copyOfRange(records, at, at + DIM + 16));
+                        assertArrayEquals(code(training, id), java.util.Arrays.copyOfRange(records, at, at + DIM + 16));
                         var it = view.getNeighborsIterator(0, i);
                         assertEquals(it.size(), MergeLayout.getInt(records, at + layout.scanDegree));
                         for (int e = 0; it.hasNext(); e++) {
@@ -111,9 +117,9 @@ public class TestSourceScan {
             int[] cellOf = new int[N];
             for (int id = 0; id < N; id++) {
                 var one = new Int8Rows(1, DIM);
-                one.set(0, training.quantization.encode(vectors.get(id)).row, 0);
+                one.set(0, code(training, id), 0);
                 float[] d = new float[32];
-                centroids.distances(one, 0, 32, new int[32], d);
+                centroids.distances(one, 0, 32, d);
                 Integer[] near = IntStream.range(0, 32).boxed().toArray(Integer[]::new);
                 java.util.Arrays.sort(near, Comparator.comparingDouble(c -> d[c]));
                 cellOf[id] = near[0];
@@ -143,7 +149,7 @@ public class TestSourceScan {
             }
             assertTrue("only " + found + " of 500", found > 400);
 
-            var mean = training.quantization.mean();
+            var mean = ((Int8Codes) training.codes).quantization.mean();
             int central = 0;
             for (int id = 0; id < N; id++) {
                 if (VectorUtil.squareL2Distance(vectors.get(id), mean) < VectorUtil.squareL2Distance(vectors.get(central), mean)) central = id;

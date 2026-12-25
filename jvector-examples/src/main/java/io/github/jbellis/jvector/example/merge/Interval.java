@@ -38,25 +38,45 @@ final class Interval {
     final byte[] codes;
 
     /**
-     * @param runs, remoteCodes finished sorters of the layout's work and remote records
-     * @param visitors          one of the visitors' vectors, or null before Phase 3
+     * @param work        for the layout's work records, only used during {@link #load}, so intervals that are not loaded
+     *                    at the same time can share it
+     * @param remoteCodes a finished sorter of the remote records
+     * @param visitors    one of the visitors' vectors, or null before Phase 3
      */
-    Interval(MergeLayout layout, ExternalSorter runs, ExternalSorter remoteCodes, ExternalSorter visitors, PopularVectors popular) {
+    Interval(MergeLayout layout, ExternalSorter.Segments work, ExternalSorter remoteCodes, ExternalSorter visitors, PopularVectors popular) {
+        this(layout, work, remoteCodes, visitors, popular, new byte[Math.multiplyExact(slots(layout), layout.codeBytes)]);
+    }
+
+    private Interval(MergeLayout layout, ExternalSorter.Segments work, ExternalSorter remoteCodes, ExternalSorter visitors, PopularVectors popular, byte[] codes) {
         this.layout = layout;
         this.popular = popular;
-        work = runs == null ? null : runs.new Segments();
+        this.work = work;
         remote = remoteCodes == null ? null : new Keyed(remoteCodes);
         this.visitors = visitors == null ? null : new Keyed(visitors);
-        int slots = Math.min(layout.nodes, layout.intervalNodes + 2 * layout.halo);
+        int slots = slots(layout);
         meta = new int[slots];
         adjacency = new int[Math.multiplyExact(slots, layout.degree)];
         near = new int[Math.multiplyExact(slots, layout.probes - 1)];
-        codes = new byte[Math.multiplyExact(slots, layout.codeBytes)];
+        this.codes = codes;
     }
 
-    /** An interval of all the layout's nodes, for the caller to fill in. */
-    Interval(MergeLayout layout) {
-        this(layout, null, null, null, null);
+    private static int slots(MergeLayout layout) {
+        return (int) Math.min(layout.nodes, layout.intervalNodes + 2L * layout.halo);
+    }
+
+    /** What an interval takes for its own nodes and halo, its vectors included. */
+    static long ownBytes(MergeLayout layout) {
+        return (long) slots(layout) * (Integer.BYTES * (layout.degree + layout.probes) + layout.codeBytes);
+    }
+
+    /** What {@code records} vectors from elsewhere take, with the table that finds them. */
+    static long keyedBytes(MergeLayout layout, long records) {
+        return records * layout.remoteBytes + CodeTable.bytes((int) Math.min(records, Integer.MAX_VALUE / 8));
+    }
+
+    /** An interval of all the layout's nodes, whose vectors are in {@code codes} by position; the rest is for the caller to fill in. */
+    Interval(MergeLayout layout, byte[] codes) {
+        this(layout, null, null, null, null, codes);
         end = hi = layout.nodes;
     }
 
@@ -105,6 +125,18 @@ final class Interval {
         });
         remote.finish(workers);
         if (visitors != null) visitors.finish(workers);
+    }
+
+    /** Allocates what loads need for vectors from elsewhere, once, from the most any interval has. */
+    void makeRoom(long remoteRecords, long visitorRecords) {
+        remote.segments.makeRoom(remoteRecords);
+        if (visitors != null) visitors.segments.makeRoom(visitorRecords);
+    }
+
+    /** Gives the memory of the vectors from elsewhere back. */
+    void close() {
+        remote.segments.close();
+        if (visitors != null) visitors.segments.close();
     }
 
     /** The vectors of one interval from a sorter of (interval, position) records, findable by position. */
@@ -174,7 +206,7 @@ final class Interval {
     }
 
     /** Copies the vector at {@code position} into a row; false if it is not in memory. */
-    boolean vector(int position, Int8Rows rows, int row) {
+    boolean vector(int position, WorkingCodes.Rows rows, int row) {
         int location = locate(position);
         if (location == ABSENT) return false;
         rows.set(row, vectors(location), offset(location));

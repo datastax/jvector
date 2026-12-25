@@ -19,14 +19,13 @@ package io.github.jbellis.jvector.example.merge;
 import io.github.jbellis.jvector.graph.disk.OnDiskParallelGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
-import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
-import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -37,13 +36,16 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 /**
- * Merges two on-disk graphs into one, with sequential I/O and memory bounded by the settings in {@link MergeOptions},
- * apart from 32 bytes per node while the order is computed and 4 to 8 afterwards, and the layers above the base layer,
- * which JVector always keeps in memory: about 560 bytes for each of their nodes, here some 3% of all.
+ * Merges two on-disk graphs into one, with sequential I/O and within a memory limit. The caller asks {@link #minimumMemory}
+ * for the least that merging the graphs needs, and gives the merge that or more; {@link MemoryPlan} sizes intervals,
+ * buffers and caches to it, and everything large is reserved in a {@link MemoryBudget} before it is allocated. What must
+ * grow with the graph is 8 bytes per node, and the layers above the base layer, which JVector always keeps in memory.
+ * What the merge compares ({@link WorkingCodes}), where full-precision vectors come from ({@link VectorSource}) and what
+ * the merged index stores ({@link OutputVectors}) are independent of each other, and each tells the plan its sizes.
  * Every stage runs on all processors and reads ahead, or writes behind, of its compute.
  * <pre>
- * Phase 0  {@link #train}            fit the AINT8 mean and the clusters to a sample
- *          {@link #scan}             convert both graphs to AINT8 vectors, edges and cells; order the nodes by cell
+ * Phase 0  {@link #train}            fit the working codes and the clusters to a sample
+ *          {@link #scan}             read both graphs into codes, edges and cells; order the nodes by cell
  *          {@link #mergeUpperLayers} merge the layers above the base layer, in memory
  *          {@link #sortWork}         external sort of (vector, edges) by position
  *          {@link #joinRemoteCodes}  give each interval the vectors of its nodes' neighbours outside it
@@ -52,7 +54,7 @@ import java.util.concurrent.Future;
  * Phase 3  {@link #reconcile}        offer each node its reverse edges and choose again
  * Phase 4  {@link #write}            write the edges, sorted back to id order, beside the full-precision vectors as a JVector index
  * </pre>
- * Distances are Euclidean between AINT8 vectors, so DOT_PRODUCT and COSINE need unit-length vectors. The output's
+ * Distances are Euclidean, so DOT_PRODUCT and COSINE need unit-length vectors. The output's
  * ordinals are the first graph's, then the second's. The stages run once each, in this order.
  */
 final class OutOfCoreGraphMerger implements Closeable {
@@ -61,6 +63,12 @@ final class OutOfCoreGraphMerger implements Closeable {
 
     private final VectorSimilarityFunction similarity;
     private final MergeOptions options;
+    private final MemoryPlan.Graphs graphs;
+    private final OutputVectors output;
+    final MemoryBudget budget;
+    final MemoryPlan plan;
+    // What the per-node maps, the kept and the merged upper layers, and the popular vectors hold, from stage to stage
+    private MemoryBudget.Lease positionLease, idLease, keptLease, mergedLease, popularLease;
     private final Path dir;
     private final Disk disk;
     /** For stages whose compute and I/O overlap on their own; for compute; and to unpack what was read ahead. */
@@ -82,18 +90,62 @@ final class OutOfCoreGraphMerger implements Closeable {
     final Path scanFile;
     final ExternalSorter runs, requests, remoteCodes, links, visitors, adjacency;
 
-    OutOfCoreGraphMerger(List<Path> graphs, VectorSimilarityFunction similarity, MergeOptions options, Path workDir) throws IOException {
+    /**
+     * The least memory limit that merging {@code graphs} accepts: enough to finish, and to keep the recall that a merge
+     * with more has. How many vectors the parts of the merge need from each other is only estimated, from other merges
+     * and with a margin; a merge of graphs that need far more fails when it finds out, saying what it needed.
+     *
+     * @param vectors the nodes' full-precision vectors, or null if the graphs hold them
+     */
+    static long minimumMemory(List<Path> graphs, VectorSource vectors, MergeOptions options) throws IOException {
+        try (var disk = new Disk(1); var sources = new MergeSources(disk, graphs, vectors)) {
+            return MemoryPlan.minimum(describe(sources, options.output.apply(sources.dimension)), options).bytes;
+        }
+    }
+
+    private static MemoryPlan.Graphs describe(MergeSources sources, OutputVectors output) {
+        int layers = Math.max(sources.graphs[0].getMaxLevel(), sources.graphs[1].getMaxLevel());
+        int[] nodes = new int[layers], degrees = new int[layers];
+        for (var g : sources.graphs) {
+            for (int level = 1; level <= g.getMaxLevel(); level++) {
+                nodes[level - 1] += g.size(level);
+                degrees[level - 1] = Math.max(degrees[level - 1], g.getDegree(level));
+            }
+        }
+        long record = Integer.BYTES * (2L + sources.degree) + output.feature().featureSize();
+        return new MemoryPlan.Graphs(sources.nodes, sources.degree, sources.dimension, sources.windowBytes(), record, output.scratchBytes(),
+                                     nodes, degrees, sources.heldBytes() + output.feature().ramBytesUsed());
+    }
+
+    /**
+     * @param vectors     the nodes' full-precision vectors, or null if the graphs hold them
+     * @param memoryLimit bytes this merge may hold, on and off the heap and in the file cache as output not yet on disk;
+     *                    at least {@link #minimumMemory}
+     */
+    OutOfCoreGraphMerger(List<Path> graphs, VectorSource vectors, VectorSimilarityFunction similarity, long memoryLimit, MergeOptions options, Path workDir) throws IOException {
         this.similarity = similarity;
         this.options = options;
-        dir = Files.createTempDirectory(workDir, "merge");
         disk = new Disk(options.queueDepth);
+        MergeSources opened = null;
+        try {
+            sources = opened = new MergeSources(disk, graphs, vectors);
+            output = options.output.apply(sources.dimension);
+            this.graphs = describe(sources, output);
+            plan = MemoryPlan.within(memoryLimit, this.graphs, options);
+            budget = new MemoryBudget(memoryLimit);
+            budget.reserve("the open graphs and the threads' I/O buffers", MemoryPlan.baseBytes(this.graphs, options)); // for good
+            layout = new MergeLayout(sources.nodes, sources.degree, options.working.bytes(sources.dimension), plan.intervalNodes, plan.halo, options.probes);
+            if (options.poolSize <= layout.degree) throw new IllegalArgumentException("the pool must exceed the degree " + layout.degree);
+            if (layout.intervals >= 1 << REQUEST_INTERVAL_BITS) throw new IllegalArgumentException("too many intervals");
+            dir = Files.createTempDirectory(workDir, "merge");
+        } catch (IOException | RuntimeException e) {
+            if (opened != null) opened.close();
+            disk.close();
+            throw e;
+        }
         scanners = new Workers("merge-scan", options.scanThreads);
         workers = new Workers("merge-compute", options.threads);
         loaders = new Workers("merge-load", options.threads);
-        sources = new MergeSources(disk, graphs);
-        layout = new MergeLayout(sources.nodes, sources.degree, Int8Rows.storedBytes(sources.dimension), options.intervalNodes, options.halo, options.probes);
-        if (options.poolSize <= layout.degree) throw new IllegalArgumentException("the pool must exceed the degree " + layout.degree);
-        if (layout.intervals >= 1 << REQUEST_INTERVAL_BITS) throw new IllegalArgumentException("too many intervals");
         scanFile = dir.resolve("scan");
         runs = sorter("work", layout.workBytes);
         requests = sorter("request", Long.BYTES);
@@ -105,30 +157,45 @@ final class OutOfCoreGraphMerger implements Closeable {
     }
 
     private ExternalSorter sorter(String name, int recordBytes) {
-        return new ExternalSorter(dir, name, recordBytes, options.sortBytes, options.threads, disk);
+        return new ExternalSorter(dir, name, recordBytes, plan.sortBytes, options.threads, disk, budget);
     }
 
     void merge(Path output, PhaseLog log) throws IOException {
+        System.out.printf("PLAN for %d MB: %s%n", budget.limit >> 20, plan);
         train();
-        log.phase("0 train");
+        done(log, "0 train");
         scan();
-        log.phase("0 scan + order");
-        sortWork();
-        log.phase("0 sort by position");
-        // The join waits for the disk with most processors idle; the upper layers need only processors.
-        Future<?> upperLayers = beside.submit(() -> {
+        done(log, "0 scan + order");
+        if (!plan.upperBeside) {
             mergeUpperLayers();
-            return null;
-        });
-        joinRemoteCodes();
-        Workers.await(upperLayers);
-        log.phase("0 remote vectors + upper");
+            done(log, "0 upper layers");
+        }
+        sortWork();
+        done(log, "0 sort by position");
+        if (plan.upperBeside) {
+            // The join waits for the disk with most processors idle; the upper layers need only processors.
+            Future<?> upperLayers = beside.submit(() -> {
+                mergeUpperLayers();
+                return null;
+            });
+            joinRemoteCodes();
+            Workers.await(upperLayers);
+            done(log, "0 remote vectors + upper");
+        } else {
+            joinRemoteCodes();
+            done(log, "0 remote vectors");
+        }
         prune();
-        log.phase("1 prune, 2 delta runs");
+        done(log, "1 prune, 2 delta runs");
         reconcile();
-        log.phase("3 reconcile");
+        done(log, "3 reconcile");
         write(output);
-        log.phase("4 write index");
+        done(log, "4 write index");
+    }
+
+    private void done(PhaseLog log, String phase) {
+        log.phase(phase);
+        System.out.printf("MEMORY %-24s at most %d MB reserved, %d MB still%n", phase, budget.takePeak() >> 20, budget.held() >> 20);
     }
 
     @Override
@@ -150,12 +217,20 @@ final class OutOfCoreGraphMerger implements Closeable {
     // ---- Phase 0 ----
 
     void train() throws IOException {
-        training = Training.train(sources, similarity, options, scanners);
+        try (var lease = budget.reserve("training", Training.bytes(graphs, options))) {
+            training = Training.train(sources, similarity, options, scanners);
+        }
     }
 
     void scan() throws IOException {
+        positionLease = budget.reserve("the nodes' positions", (long) Integer.BYTES * layout.nodes);
+        idLease = budget.reserve("the nodes' ids by position", (long) Integer.BYTES * layout.nodes);
+        keptLease = budget.reserve("the upper layers' vectors", UpperLayers.keptBytes(graphs, layout));
         upperLayers = new UpperLayers(sources, layout);
-        var scan = SourceScan.run(sources, training, layout, upperLayers, scanFile, disk, scanners, options.threads);
+        SourceScan scan;
+        try (var lease = budget.reserve("the scan's buffers", SourceScan.bytes(graphs, layout, options))) {
+            scan = SourceScan.run(sources, training, layout, upperLayers, scanFile, disk, scanners);
+        }
         positionOf = scan.positionOf;
         idAt = scan.idAt;
         cells = scan.cells;
@@ -163,8 +238,10 @@ final class OutOfCoreGraphMerger implements Closeable {
     }
 
     void mergeUpperLayers() throws IOException {
-        upper = upperLayers.merge(options, training.clusters.count, dir, disk, loaders);
+        mergedLease = budget.reserve("the merged upper layers", UpperLayers.mergedBytes(graphs));
+        upper = upperLayers.merge(graphs, layout, options, training.codes, training.clusters.count, dir, disk, loaders, budget);
         upperLayers = null;
+        keptLease.close();
     }
 
     /**
@@ -172,7 +249,8 @@ final class OutOfCoreGraphMerger implements Closeable {
      * edge's target outside its node's interval and halo.
      */
     void sortWork() throws IOException {
-        try (var ch = Disk.openForRead(scanFile)) {
+        try (var ch = Disk.openForRead(scanFile);
+             var lease = budget.reserve("the sort's input buffers", (long) BLOCK * (layout.scanBytes + layout.workBytes + layout.degree * Long.BYTES) * scanners.threads)) {
             scanners.forEachBlock(0, layout.nodes, BLOCK, w -> new WorkScratch(), (s, from, to) -> {
                 disk.read(ch, (long) from * layout.scanBytes, s.scan, 0, (to - from) * layout.scanBytes);
                 int needed = 0;
@@ -213,10 +291,12 @@ final class OutOfCoreGraphMerger implements Closeable {
      * memory; the others are sorted by interval, a copy for each that wants them.
      */
     void joinRemoteCodes() throws IOException {
-        int window = 16 * BLOCK;
-        popular = new PopularVectors(options.popularBytes, layout.codeBytes, layout.nodes);
+        int window = JOIN_WINDOW;
+        popularLease = budget.reserve("the popular vectors", PopularVectors.bytes(plan.popularBytes, layout.codeBytes, layout.nodes));
+        popular = new PopularVectors(plan.popularBytes, layout.codeBytes, layout.nodes);
         int many = popularFrom();
-        try (var ch = Disk.openForRead(scanFile)) {
+        try (var ch = Disk.openForRead(scanFile);
+             var lease = budget.reserve("the join's buffers", 2L * Math.min(window, layout.nodes) * layout.scanBytes + 256L * layout.remoteBytes * workers.threads)) {
             JoinWindow active = new JoinWindow(window), next = new JoinWindow(window);
             active.load(ch, 0);
             for (int from = 0; from < layout.nodes; from += window) {
@@ -248,14 +328,24 @@ final class OutOfCoreGraphMerger implements Closeable {
                 active = loading;
                 next = current;
             }
+            active.wanted.close();
+            next.wanted.close();
         }
         long records = remoteCodes.finish();
         popular.index();
         requests.close();
         Files.delete(scanFile);
         positionOf = null;
+        positionLease.close();
         System.out.printf("STAGE vectors wanted by other intervals: %d kept in memory, those wanted by %d or more; %d copies of the others, %.2f per node%n",
                 popular.count(), many, records, (double) records / layout.nodes);
+    }
+
+    private static final int JOIN_WINDOW = 16 * BLOCK;
+
+    /** What one window of the join holds. Its requests are at most one per edge. */
+    static long joinWindowBytes(MergeLayout layout) {
+        return Math.min(JOIN_WINDOW, layout.nodes) * (layout.scanBytes + (long) layout.degree * Long.BYTES) + (1 << 20);
     }
 
     /** Consumes the requests for {@code id}, leaving the intervals they are from in {@code out}; returns how many. */
@@ -280,6 +370,7 @@ final class OutOfCoreGraphMerger implements Closeable {
                 histogram[wanting(c, (int) (c.key() >>> REQUEST_INTERVAL_BITS), intervals)]++;
             }
         }
+        sample.close();
         double room = 0.95 * popular.capacity * blocks * size / layout.nodes; // in the sample
         int from = histogram.length - 1;
         for (long sum = 0; from > 2 && sum + histogram[from - 1] <= room; ) sum += histogram[--from];
@@ -317,19 +408,64 @@ final class OutOfCoreGraphMerger implements Closeable {
         return dir.resolve("interval" + p);
     }
 
-    /** One interval is pruned while the next is read and the one before it is written. */
-    void prune() throws IOException {
-        var pruners = new TilePruner[options.threads];
-        for (int t = 0; t < pruners.length; t++) {
-            pruners[t] = new TilePruner(layout, options, cells, sources.dimension, links, visitors);
+    /**
+     * The intervals in memory, made to hold the largest that any stage step loads: two, so that one is read while the
+     * other is computed, or one if the limit does not leave room for a second.
+     */
+    private final class Intervals implements AutoCloseable {
+        private final ExternalSorter.Segments work = runs.new Segments();
+        private final MemoryBudget.Lease lease;
+        final Interval[] of;
+
+        /**
+         * @param visitors as for {@link Interval}
+         * @param more     what the caller needs for each interval besides
+         * @param later    what the stage will need that is not reserved yet
+         */
+        Intervals(ExternalSorter visitors, long more, long later) {
+            int n = layout.intervals;
+            long remote = remoteCodes.largest(n, p -> (long) p << 32, p -> (long) (p + 1) << 32);
+            long sent = visitors == null ? 0 : visitors.largest(n, p -> (long) p << 32, p -> (long) (p + 1) << 32);
+            work.makeRoom(runs.largest(n, layout::haloStart, layout::haloEnd));
+            long each = Interval.ownBytes(layout) + Interval.keyedBytes(layout, remote) + Interval.keyedBytes(layout, sent);
+            of = new Interval[n > 1 && options.intervalsInMemory > 1 && budget.available() - later >= 2 * (each + more) ? 2 : 1];
+            long vectors = (remote + sent) * layout.remoteBytes; // which reserve themselves
+            lease = budget.reserve(of.length + " intervals", of.length * (each - vectors));
+            for (int i = 0; i < of.length; i++) {
+                of[i] = new Interval(layout, work, remoteCodes, visitors, popular);
+                of[i].makeRoom(remote, sent);
+            }
+            System.out.printf("STAGE intervals: %d in memory, of %d MB, for up to %d vectors from other intervals%n", of.length, each + more >> 20, remote + sent);
         }
-        Interval active = new Interval(layout, runs, remoteCodes, null, popular), next = new Interval(layout, runs, remoteCodes, null, popular);
+
+        @Override
+        public void close() {
+            work.close();
+            for (var i : of) i.close();
+            lease.close();
+        }
+    }
+
+    /** One interval is pruned while the next is read, if there is room for both, and the one before it is written. */
+    void prune() throws IOException {
+        links.open();
+        visitors.open();
+        try (var lease = budget.reserve("the pruning threads' buffers", TilePruner.bytes(layout, options) * options.threads + 2 * ProvisionalInterval.bytes(layout));
+             var intervals = new Intervals(null, 0, MemoryPlan.newEdgeKeys(layout))) {
+            prune(intervals.of);
+        }
+    }
+
+    private void prune(Interval[] intervals) throws IOException {
+        var pruners = new TilePruner[options.threads];
+        for (int t = 0; t < pruners.length; t++) pruners[t] = new TilePruner(layout, options, cells, training.codes, links, visitors);
         var outputs = new ProvisionalInterval[] {new ProvisionalInterval(layout), new ProvisionalInterval(layout)};
-        active.load(0, null, loaders);
+        intervals[0].load(0, null, loaders);
         for (int p = 0; p < layout.intervals; p++) {
-            Interval current = active, loading = next;
+            Interval current = intervals[p % intervals.length], loading = intervals[(p + 1) % intervals.length];
             int following = p + 1;
-            Future<?> load = following == layout.intervals ? null : ahead.submit(() -> {
+            boolean more = following < layout.intervals, meanwhile = loading != current;
+            Future<?> load = !more || !meanwhile ? null : ahead.submit(() -> {
                 loading.load(following, current, loaders);
                 return null;
             });
@@ -339,8 +475,7 @@ final class OutOfCoreGraphMerger implements Closeable {
                     pruner.prune(current, from, to, out));
             out.startWrite(provisional(p), current.end - current.start, disk);
             if (load != null) Workers.await(load);
-            active = loading;
-            next = current;
+            else if (more) current.load(following, null, loaders);
         }
         for (var out : outputs) out.finishWrite();
         long pruned = 0, copied = 0, fresh = 0, cross = 0, candidates = 0, compared = 0, wanted = 0;
@@ -364,27 +499,59 @@ final class OutOfCoreGraphMerger implements Closeable {
 
     /** What Phase 3 needs in memory for one interval. */
     private final class Offers {
-        final Interval interval = new Interval(layout, runs, remoteCodes, visitors, popular);
+        final Interval interval;
         final ProvisionalInterval provisional = new ProvisionalInterval(layout);
         final ExternalSorter.Segments offers = links.new Segments();
 
+        Offers(Interval interval, long most) {
+            this.interval = interval;
+            offers.makeRoom(most);
+        }
+
         void load(int p, Offers previous) throws IOException {
-            offers.start((long) layout.start(p) << 32, (long) layout.end(p) << 32);
+            offers.start(offersFrom(p), offersTo(p));
             provisional.read(provisional(p), disk);
             interval.load(p, previous == null ? null : previous.interval, loaders);
             offers.finish();
         }
     }
 
+    private long offersFrom(int p) {
+        return (long) layout.start(p) << 32;
+    }
+
+    private long offersTo(int p) {
+        return (long) layout.end(p) << 32;
+    }
+
     void reconcile() throws IOException {
+        adjacency.open();
+        long most = links.largest(layout.intervals, this::offersFrom, this::offersTo);
+        long image = ProvisionalInterval.bytes(layout), keys = ExternalSorter.keyBytes((long) layout.nodes * layout.finalBytes);
+        try (var lease = budget.reserve("the reconciling threads' buffers", reconcileScratchBytes(layout, options) * options.threads);
+             var intervals = new Intervals(visitors, image + most * MergeLayout.LINK_BYTES, keys);
+             var images = budget.reserve("the provisional edges", image * intervals.of.length)) {
+            var offers = new Offers[intervals.of.length];
+            for (int i = 0; i < offers.length; i++) offers[i] = new Offers(intervals.of[i], most);
+            reconcile(offers);
+            for (var o : offers) o.offers.close();
+        }
+        for (var s : List.of(runs, remoteCodes, links, visitors)) s.close();
+        idAt = null;
+        idLease.close();
+        popular = null;
+        popularLease.close();
+    }
+
+    private void reconcile(Offers[] intervals) throws IOException {
         var scratch = new ReconcileScratch[options.threads];
         for (int t = 0; t < scratch.length; t++) scratch[t] = new ReconcileScratch();
-        Offers active = new Offers(), next = new Offers();
-        active.load(0, null);
+        intervals[0].load(0, null);
         for (int p = 0; p < layout.intervals; p++) {
-            Offers current = active, loading = next;
+            Offers current = intervals[p % intervals.length], loading = intervals[(p + 1) % intervals.length];
             int following = p + 1;
-            Future<?> load = following == layout.intervals ? null : ahead.submit(() -> {
+            boolean more = following < layout.intervals, meanwhile = loading != current;
+            Future<?> load = !more || !meanwhile ? null : ahead.submit(() -> {
                 loading.load(following, current);
                 return null;
             });
@@ -405,13 +572,9 @@ final class OutOfCoreGraphMerger implements Closeable {
             });
             Files.delete(provisional(p));
             if (load != null) Workers.await(load);
-            active = loading;
-            next = current;
+            else if (more) current.load(following, null);
         }
         adjacency.finish();
-        for (var s : List.of(runs, remoteCodes, links, visitors)) s.close();
-        idAt = null;
-        popular = null;
         long offered = 0, dropped = 0, untouched = 0, edges = 0;
         for (var s : scratch) {
             offered += s.reconciler.offered;
@@ -426,26 +589,38 @@ final class OutOfCoreGraphMerger implements Closeable {
 
     private static final int RECONCILE_BLOCK = 256;
 
+    static long reconcileScratchBytes(MergeLayout layout, MergeOptions options) {
+        return Reconciler.bytes(layout, options) + (long) RECONCILE_BLOCK * layout.finalBytes;
+    }
+
     private final class ReconcileScratch {
-        final Reconciler reconciler = new Reconciler(layout, options, sources.dimension);
+        final Reconciler reconciler = new Reconciler(layout, options, training.codes);
         final byte[] records = new byte[RECONCILE_BLOCK * layout.finalBytes];
         long edges;
     }
 
     // ---- Phase 4 ----
 
-    void write(Path output) throws IOException {
-        Files.deleteIfExists(output);
-        var graph = new StreamedGraph(layout, sources.dimension, entry, similarity, adjacency, upper);
-        var vectors = ThreadLocal.withInitial(VectorReader::new);
-        try (var writer = new OnDiskParallelGraphIndexWriter.Builder(graph, output)
+    /** Records a writer thread gathers before it writes them, by JVector's default. */
+    private static final int WRITER_BATCH = 64;
+
+    /** What one writer thread holds, the edges it reads aside: its batch, the copy the write goes through, and what it has announced but not written; and its vectors. */
+    static long writerBytes(MemoryPlan.Graphs g) {
+        return 3 * WRITER_BATCH * g.outputBytes + BLOCK * g.windowBytes + (long) g.dimension * Float.BYTES + g.encodeBytes;
+    }
+
+    void write(Path path) throws IOException {
+        Files.deleteIfExists(path);
+        try (var graph = new StreamedGraph(layout, sources.dimension, entry, similarity, adjacency, upper);
+             var lease = budget.reserve("the index writer's buffers and unwritten output", plan.unwrittenBytes + writerBytes(graphs) * options.scanThreads);
+             var writer = new OnDiskParallelGraphIndexWriter.Builder(graph, path)
                 .withParallelWorkerThreads(options.scanThreads)
                 .withMapper(new OrdinalMapper.IdentityMapper(layout.nodes - 1))
-                .with(new InlineVectors(sources.dimension))
-                .build()) {
-            try (var flush = new SteadyFlush(output)) {
-                writer.write(Feature.singleStateFactory(FeatureId.INLINE_VECTORS, id -> vectors.get().read(id)));
-            }
+                .with(output.feature())
+                .build();
+             var flush = new SteadyFlush(path, plan.unwrittenBytes)) {
+            var vectors = ThreadLocal.withInitial(() -> new VectorReader(flush));
+            writer.write(Feature.singleStateFactory(output.feature().id(), id -> vectors.get().read(id)));
         }
     }
 
@@ -453,14 +628,26 @@ final class OutOfCoreGraphMerger implements Closeable {
     private final class VectorReader {
         final MergeSources.Reader reader = sources.reader();
         final VectorFloat<?> vector = VectorizationProvider.getInstance().getVectorTypeSupport().createFloatVector(sources.dimension);
+        final SteadyFlush flush;
+        private int announced;
 
-        VectorReader() {
+        VectorReader(SteadyFlush flush) {
+            this.flush = flush;
             reader.window(BLOCK);
         }
 
-        InlineVectors.State read(int id) {
-            reader.vector(id, vector);
-            return new InlineVectors.State(vector);
+        /** The vector for a record that the thread then writes, once what waits to reach the disk leaves room for it. */
+        Feature.State read(int id) {
+            try {
+                if (announced-- == 0) {
+                    flush.handOver(WRITER_BATCH * graphs.outputBytes);
+                    announced = WRITER_BATCH - 1;
+                }
+                reader.vector(id, vector);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            return output.encode(vector);
         }
     }
 }
