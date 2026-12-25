@@ -148,10 +148,10 @@ final class UpperLayers {
     }
 
     /** Merges every layer; layer L is at index L - 1. The vectors are released. */
-    Layer[] merge(MemoryPlan.Graphs graphs, MergeLayout base, MergeOptions options, EdgeRule rule, int cells, Path dir, Disk disk, Workers workers, ForkJoinPool pool, MemoryBudget budget) throws IOException {
+    Layer[] merge(MemoryPlan.Graphs graphs, MergeLayout base, MergeOptions options, EdgeRule rule, int cells, Path dir, Disk disk, Workers workers, Workers sorters, ForkJoinPool pool, MemoryBudget budget) throws IOException {
         var layers = new Layer[maxLevel()];
         try (var lease = budget.reserve("the upper layers' merge", scratchBytes(graphs, base, options))) {
-            for (int level = layers.length; level >= 1; level--) layers[level - 1] = merge(level, options, rule, cells, dir, disk, workers, budget);
+            for (int level = layers.length; level >= 1; level--) layers[level - 1] = merge(level, options, rule, cells, dir, disk, workers, sorters, budget);
             if (options.reconnect && layers.length > 0) {
                 new UpperRepair(layers, ids, firstNodeAt, firstPositionOf, codes, codeBytes, entry()).run(rule, pool);
             }
@@ -180,13 +180,13 @@ final class UpperLayers {
         }
     }
 
-    private Layer merge(int level, MergeOptions options, EdgeRule rule, int cellCount, Path dir, Disk disk, Workers workers, MemoryBudget budget) throws IOException {
+    private Layer merge(int level, MergeOptions options, EdgeRule rule, int cellCount, Path dir, Disk disk, Workers workers, Workers sorters, MemoryBudget budget) throws IOException {
         int[] nodes = idsOf(level);
         int n = nodes.length, degree = 0;
         for (var g : sources.graphs) if (level <= g.getMaxLevel()) degree = Math.max(degree, g.getDegree(level));
         // A small layer is one cell, so that each node is compared with all of the other graph's.
         boolean whole = n <= options.wholeLayerNodes;
-        var order = new ParallelSort(n, options.threads);
+        var order = new ParallelSort(n, sorters);
         for (int i = 0; i < n; i++) {
             order.keys[i] = whole ? (long) sources.source(nodes[i]) << 31 | i : keys[Arrays.binarySearch(ids, nodes[i])];
         }
@@ -222,9 +222,9 @@ final class UpperLayers {
 
         var merged = new Layer(nodes, degree);
         var provisional = new ProvisionalInterval(layout);
-        try (var links = new ExternalSorter(dir, "layer" + level + "-link", MergeLayout.LINK_BYTES, SORT_BYTES, options.threads, disk, budget);
+        try (var links = new ExternalSorter(dir, "layer" + level + "-link", MergeLayout.LINK_BYTES, SORT_BYTES, sorters, disk, budget);
              var offers = links.new Segments();
-             var none = new ExternalSorter(dir, "layer" + level + "-none", layout.remoteBytes, SORT_BYTES, options.threads, disk, budget)) {
+             var none = new ExternalSorter(dir, "layer" + level + "-none", layout.remoteBytes, SORT_BYTES, sorters, disk, budget)) {
             var pruners = new TilePruner[options.threads];
             workers.forEachBlock(0, n, options.tileNodes, w -> pruners[w] = new TilePruner(layout, options, cells, rule, links, none),
                     (pruner, from, to) -> pruner.prune(interval, from, to, provisional));

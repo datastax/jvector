@@ -32,7 +32,6 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntToLongFunction;
-import java.util.stream.IntStream;
 
 /**
  * External parallel merge sort of fixed-width records, ordered by the non-negative little-endian long at the start of
@@ -88,7 +87,8 @@ final class ExternalSorter implements Closeable {
     final int recordBytes;
     private final Path dir;
     private final String name;
-    private final int chunkRecords, slices;
+    private final int chunkRecords;
+    private final Workers workers;
     private final Disk disk;
     private final MemoryBudget budget;
     private MemoryBudget.Lease buffers;
@@ -109,14 +109,15 @@ final class ExternalSorter implements Closeable {
 
     /**
      * @param ramBytes memory the sorter may hold, from the first {@link #append} until {@link #finish}
-     * @param slices   how many parts of a chunk are sorted, and merged, in parallel on the common pool
+     * @param workers  sort the chunks. No thread of theirs may append to a sorter: an append waits for them when they fall
+     *                 behind, so they would wait for themselves
      */
-    ExternalSorter(Path dir, String name, int recordBytes, long ramBytes, int slices, Disk disk, MemoryBudget budget) {
+    ExternalSorter(Path dir, String name, int recordBytes, long ramBytes, Workers workers, Disk disk, MemoryBudget budget) {
         if (recordBytes < Long.BYTES) throw new IllegalArgumentException("records start with a long key");
         this.dir = dir;
         this.name = name;
         this.recordBytes = recordBytes;
-        this.slices = slices;
+        this.workers = workers;
         this.disk = disk;
         this.budget = budget;
         long records = ramBytes / (BUFFERS * (2L * recordBytes + SORT_BYTES));
@@ -138,7 +139,7 @@ final class ExternalSorter implements Closeable {
         for (int i = 0; i < BUFFERS; i++) {
             Chunk c = new Chunk();
             c.data = new byte[chunkRecords * recordBytes];
-            c.sort = new ParallelSort(chunkRecords, slices);
+            c.sort = new ParallelSort(chunkRecords, workers);
             free.add(c);
             Output o = new Output();
             o.data = new byte[chunkRecords * recordBytes];
@@ -272,7 +273,8 @@ final class ExternalSorter implements Closeable {
     private void sortLoop() {
         for (Chunk next = take(toSort); next != lastChunk; next = take(toSort)) {
             Chunk c = next;
-            IntStream.range(0, slices).parallel().forEach(s -> {
+            int slices = workers.threads;
+            workers.forEach(slices, s -> {
                 int to = (int) ((long) c.count * (s + 1) / slices);
                 for (int i = (int) ((long) c.count * s / slices); i < to; i++) c.sort.keys[i] = getLong(c.data, i * recordBytes);
             });

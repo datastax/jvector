@@ -53,7 +53,7 @@ final class Training {
                 placing.encode(vectors[i], coded[batch], at % Clusters.BATCH * stride);
             }
         });
-        return new Training(codes, Clusters.train(coded, n, placing, sources.dimension, options.cells(sources.nodes), 8, options.seed));
+        return new Training(codes, Clusters.train(coded, n, placing, sources.dimension, options.cells(sources.nodes), 8, options.seed, workers));
     }
 
     /** What training holds at most, the open graphs aside. */

@@ -109,7 +109,7 @@ final class Clusters {
     }
 
     /** @param sample {@code n} stored vectors, {@link #BATCH} to an element */
-    static Clusters train(byte[][] sample, int n, WorkingCodes codes, int dimension, int cells, int iterations, long seed) {
+    static Clusters train(byte[][] sample, int n, WorkingCodes codes, int dimension, int cells, int iterations, long seed, Workers workers) {
         int k = Math.min(cells, n);
         var rng = new SplittableRandom(seed);
         // Start from distinct sample points: a partial Fisher-Yates shuffle.
@@ -124,7 +124,7 @@ final class Clusters {
         int[] cell = new int[n];
         for (int it = 0; it < iterations; it++) {
             var current = new Clusters(centroids, codes);
-            IntStream.range(0, sample.length).parallel().forEach(b -> {
+            workers.forEach(sample.length, b -> {
                 var s = new Scratch(codes, 1);
                 int size = Math.min(BATCH, n - b * BATCH);
                 current.nearest(sample[b], current.stride, 0, size, s);
@@ -136,8 +136,9 @@ final class Clusters {
             for (int c = 0; c < k; c++) starts[c + 1] += starts[c];
             int[] at = starts.clone();
             for (int i = 0; i < n; i++) members[at[cell[i]]++] = i;
-            IntStream.range(0, k).parallel().filter(c -> starts[c] < starts[c + 1]).forEach(c ->
-                    centroids[c] = meanOf(sample, members, starts[c], starts[c + 1], codes, dimension));
+            workers.forEach(k, c -> {
+                if (starts[c] < starts[c + 1]) centroids[c] = meanOf(sample, members, starts[c], starts[c + 1], codes, dimension);
+            });
             for (int c = 0; c < k; c++) { // restart an empty cell at a random point
                 if (starts[c] < starts[c + 1]) continue;
                 int[] point = {rng.nextInt(n)};

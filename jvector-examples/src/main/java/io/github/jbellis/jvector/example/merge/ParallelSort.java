@@ -16,8 +16,6 @@
 
 package io.github.jbellis.jvector.example.merge;
 
-import java.util.stream.IntStream;
-
 /**
  * An in-memory parallel merge sort of (key, index) pairs with non-negative keys. Equal slices are radix-sorted in
  * parallel; then the key range is split at sampled keys and each part of it is merged from all slices by its own
@@ -34,15 +32,18 @@ final class ParallelSort {
     final long[] keys;
     private final long[] keysTmp;
     private final int[] index, indexTmp;
+    private final Workers workers;
     private final int slices;
     private int count;
 
-    ParallelSort(int capacity, int slices) {
+    /** @param workers sort and merge a slice each */
+    ParallelSort(int capacity, Workers workers) {
         keys = new long[capacity];
         keysTmp = new long[capacity];
         index = new int[capacity];
         indexTmp = new int[capacity];
-        this.slices = Math.max(1, slices);
+        this.workers = workers;
+        slices = workers.threads;
     }
 
     private int sliceStart(int s) {
@@ -52,7 +53,7 @@ final class ParallelSort {
     /** Sorts each slice of {@code keys[0, n)}. */
     void sort(int n) {
         count = n;
-        IntStream.range(0, slices).parallel().forEach(s -> {
+        workers.forEach(slices, s -> {
             int from = sliceStart(s), to = sliceStart(s + 1);
             for (int i = from; i < to; i++) index[i] = i;
             radixSort(keys, index, keysTmp, indexTmp, from, to);
@@ -71,7 +72,7 @@ final class ParallelSort {
         }
         java.util.Arrays.sort(sample, 0, sampled);
         int total = sampled;
-        IntStream.range(0, slices).parallel().forEach(part -> {
+        workers.forEach(slices, part -> {
             int[] at = new int[slices], end = new int[slices];
             int rank = 0;
             for (int s = 0; s < slices; s++) {

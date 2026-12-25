@@ -18,6 +18,7 @@ package io.github.jbellis.jvector.example.merge;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
@@ -25,6 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
 
 /** A fixed set of threads that share out consecutive blocks of a range. */
@@ -78,6 +80,15 @@ final class Workers implements Closeable {
             }
         }
         if (failure != null) throw failure;
+    }
+
+    /** Runs {@code task} for each of {@code [0, n)}, for tasks that do no I/O. */
+    void forEach(int n, IntConsumer task) {
+        try {
+            forEachBlock(0, n, 1, w -> null, (none, i, end) -> task.accept(i));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     static void await(Future<?> f) throws IOException {

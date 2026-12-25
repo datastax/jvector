@@ -79,6 +79,7 @@ final class OutOfCoreGraphMerger implements Closeable {
     private final Disk disk;
     /** For stages whose compute and I/O overlap on their own; for compute; and to unpack what was read ahead. */
     private final Workers scanners, workers, loaders;
+    private final Workers sorters; // only sort: whoever appends to a sorter may wait for them
     private final ExecutorService ahead = Executors.newSingleThreadExecutor(r -> Workers.daemon(r, "read-ahead"));
     private final ExecutorService beside = Executors.newSingleThreadExecutor(r -> Workers.daemon(r, "upper-layers"));
     final MergeSources sources;
@@ -161,6 +162,7 @@ final class OutOfCoreGraphMerger implements Closeable {
         scanners = new Workers("merge-scan", options.scanThreads);
         workers = new Workers("merge-compute", options.threads);
         loaders = new Workers("merge-load", options.threads);
+        sorters = new Workers("merge-sort", options.threads);
         repairers = new ForkJoinPool(options.threads);
         scanFile = dir.resolve("scan");
         runs = sorter("work", layout.workBytes);
@@ -173,7 +175,7 @@ final class OutOfCoreGraphMerger implements Closeable {
     }
 
     private ExternalSorter sorter(String name, int recordBytes) {
-        return new ExternalSorter(dir, name, recordBytes, plan.sortBytes, options.threads, disk, budget);
+        return new ExternalSorter(dir, name, recordBytes, plan.sortBytes, sorters, disk, budget);
     }
 
     void merge(Path output, PhaseLog log) throws IOException {
@@ -223,6 +225,7 @@ final class OutOfCoreGraphMerger implements Closeable {
         scanners.close();
         workers.close();
         loaders.close();
+        sorters.close();
         repairers.shutdownNow();
         for (var s : List.of(runs, requests, remoteCodes, links, visitors, adjacency)) s.close();
         sources.close();
@@ -263,7 +266,7 @@ final class OutOfCoreGraphMerger implements Closeable {
 
     void mergeUpperLayers() throws IOException {
         mergedLease = budget.reserve("the merged upper layers", UpperLayers.mergedBytes(graphs));
-        upper = upperLayers.merge(graphs, layout, options, rule, training.clusters.count, dir, disk, loaders, repairers, budget);
+        upper = upperLayers.merge(graphs, layout, options, rule, training.clusters.count, dir, disk, loaders, sorters, repairers, budget);
         upperLayers = null;
         keptLease.close();
     }

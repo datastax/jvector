@@ -32,10 +32,16 @@ import static org.junit.Assert.assertTrue;
 public class TestExternalSorter {
     @Test
     public void parallelSortRanksEveryElement() {
+        try (var workers = new Workers("sort", 7)) {
+            ranksEveryElement(workers);
+        }
+    }
+
+    private static void ranksEveryElement(Workers workers) {
         for (int n : new int[] {0, 1, 5, 1000, 100_003}) {
             for (long mask : new long[] {0, 7, 0xffffL << 20, Long.MAX_VALUE}) {
                 Random r = new Random(n + mask);
-                var sort = new ParallelSort(100_003, 7);
+                var sort = new ParallelSort(100_003, workers);
                 long[] keys = new long[n];
                 for (int i = 0; i < n; i++) sort.keys[i] = keys[i] = r.nextLong() & mask;
                 int[] byRank = new int[n];
@@ -53,15 +59,18 @@ public class TestExternalSorter {
         }
     }
 
-    /** Records of a size that straddles pages, appended by many threads, read back range by range, each in parts. */
-    @Test
+    /**
+     * Records of a size that straddles pages, appended by many threads, read back range by range, each in parts. The
+     * threads are the common pool's: a sorter that sorted there too would wait for threads that wait for it.
+     */
+    @Test(timeout = 60_000)
     public void rangesReturnEveryRecordOnceInKeyOrder() throws Exception {
         for (int bytes : new int[] {8, 104, 256}) {
             Path dir = Files.createTempDirectory("sorter");
             int n = 100_000;
             long bound = 1L << 40;
             long[] expected = new long[n];
-            try (var disk = new Disk(4); var sorter = new ExternalSorter(dir, "t", bytes, 4L * 9_001 * (bytes + 12), 5, disk, MemoryBudget.unlimited())) {
+            try (var workers = new Workers("sort", 5); var disk = new Disk(4); var sorter = new ExternalSorter(dir, "t", bytes, 4L * 9_001 * (bytes + 12), workers, disk, MemoryBudget.unlimited())) {
                 IntStream.range(0, 100).parallel().forEach(b -> {
                     Random r = new Random(b);
                     byte[] block = new byte[1000 * bytes];
