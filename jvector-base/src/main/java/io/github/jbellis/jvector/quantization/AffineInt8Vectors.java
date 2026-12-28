@@ -78,44 +78,52 @@ public final class AffineInt8Vectors implements MutableCompressedVectors<VectorF
     // Adding vectors
 
     @Override
-    public void encodeAndSet(int ordinal, VectorFloat<?> vector) {
-        byte[][] c = ensureCapacity(ordinal);
-        quantization.quantize(vector, c[ordinal >>> CHUNK_SHIFT], (ordinal & CHUNK_MASK) * rowBytes);
+    public long encodeAndSet(int ordinal, VectorFloat<?> vector) {
+        long growth = ensureCapacity(ordinal);
+        quantization.quantize(vector, chunks[ordinal >>> CHUNK_SHIFT], (ordinal & CHUNK_MASK) * rowBytes);
         count.accumulateAndGet(ordinal + 1, Math::max);
+        return growth;
     }
 
-    /** Stores an already quantized vector at {@code ordinal}. */
-    public void set(int ordinal, AffineInt8Quantization.Encoded encoded) {
+    /**
+     * Stores an already quantized vector at {@code ordinal}.
+     *
+     * @return the estimated increase in retained vector storage attributable to this invocation, in bytes,
+     *         as {@link #encodeAndSet} reports it. Returns {@code 0} when existing storage is reused.
+     */
+    public long set(int ordinal, AffineInt8Quantization.Encoded encoded) {
         if (encoded.row.length != rowBytes) {
             throw new IllegalArgumentException("row length " + encoded.row.length + " != " + rowBytes);
         }
-        byte[][] c = ensureCapacity(ordinal);
-        System.arraycopy(encoded.row, 0, c[ordinal >>> CHUNK_SHIFT], (ordinal & CHUNK_MASK) * rowBytes, rowBytes);
+        long growth = ensureCapacity(ordinal);
+        System.arraycopy(encoded.row, 0, chunks[ordinal >>> CHUNK_SHIFT], (ordinal & CHUNK_MASK) * rowBytes, rowBytes);
         count.accumulateAndGet(ordinal + 1, Math::max);
+        return growth;
     }
 
     @Override
-    public void setZero(int ordinal) {
-        byte[][] c = ensureCapacity(ordinal);
-        quantization.quantizeZero(c[ordinal >>> CHUNK_SHIFT], (ordinal & CHUNK_MASK) * rowBytes);
+    public long setZero(int ordinal) {
+        long growth = ensureCapacity(ordinal);
+        quantization.quantizeZero(chunks[ordinal >>> CHUNK_SHIFT], (ordinal & CHUNK_MASK) * rowBytes);
         count.accumulateAndGet(ordinal + 1, Math::max);
+        return growth;
     }
 
-    private byte[][] ensureCapacity(int ordinal) {
+    /** Makes room for {@code ordinal}'s row. Returns the retained byte growth, {@code 0} when it already had room. */
+    private long ensureCapacity(int ordinal) {
         if (ordinal < 0) throw new IllegalArgumentException("negative ordinal " + ordinal);
-        byte[][] c = chunks;
         int chunk = ordinal >>> CHUNK_SHIFT;
-        if (chunk < c.length && c[chunk] != null) return c;
-        return grow(chunk);
+        byte[][] c = chunks;
+        return chunk < c.length && c[chunk] != null ? 0 : grow(chunk);
     }
 
     /**
      * Allocates chunks up to {@code chunk} in a new array, published only once complete: a published array is never
-     * changed, so a reader that finds a chunk finds all of its rows' storage.
+     * changed, so a reader that finds a chunk finds all of its rows' storage. Returns the retained byte growth.
      */
-    private synchronized byte[][] grow(int chunk) {
+    private synchronized long grow(int chunk) {
         byte[][] c = chunks;
-        if (chunk < allocatedChunks) return c;
+        if (chunk < allocatedChunks) return 0;
         // the array of chunks grows by half, but chunks are allocated only as needed, so memory follows the vectors
         int length = chunk < c.length ? c.length : Math.max(chunk + 1, c.length * 3 / 2);
         var bigger = new byte[length][];
@@ -126,9 +134,10 @@ public final class AffineInt8Vectors implements MutableCompressedVectors<VectorF
             bytes += RamUsageEstimator.sizeOfArray(CHUNK_SIZE * rowBytes, 1);
             allocatedChunks++;
         }
+        long arrayGrowth = RamUsageEstimator.shallowSizeOf(bigger) - RamUsageEstimator.shallowSizeOf(c);
         chunkBytes += bytes;
         chunks = bigger; // publishes the new chunks
-        return bigger;
+        return bytes + arrayGrowth;
     }
 
     // ---------------------------------------------------------------------------------------------

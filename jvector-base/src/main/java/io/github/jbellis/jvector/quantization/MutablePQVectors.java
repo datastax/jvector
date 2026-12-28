@@ -62,30 +62,33 @@ public class MutablePQVectors extends PQVectors implements MutableCompressedVect
     }
 
     @Override
-    public void encodeAndSet(int ordinal, VectorFloat<?> vector) {
-        ensureChunkCapacity(ordinal);
+    public long encodeAndSet(int ordinal, VectorFloat<?> vector) {
+        long growth = ensureChunkCapacity(ordinal);
         // increase count first so get() works
         vectorCount.accumulateAndGet(ordinal + 1, Math::max);
         pq.encodeTo(vector, get(ordinal));
+        return growth;
     }
 
     @Override
-    public void setZero(int ordinal) {
-        ensureChunkCapacity(ordinal);
+    public long setZero(int ordinal) {
+        long growth = ensureChunkCapacity(ordinal);
         // increase count first so get() works
         vectorCount.accumulateAndGet(ordinal + 1, Math::max);
         get(ordinal).zero();
         // A zero code reconstructs to each subspace's first centroid, which searches can reach.
         pq.recordCode(get(ordinal), 0);
+        return growth;
     }
 
-    private synchronized void ensureChunkCapacity(int ordinal) {
+    private synchronized long ensureChunkCapacity(int ordinal) {
         if (ordinal < 0 || ordinal == Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Ordinal must be between 0 and Integer.MAX_VALUE - 1: " + ordinal);
         }
         int chunkOrdinal = ordinal / vectorsPerChunk;
-        if (chunkOrdinal < allocatedChunks) return; // Existing storage: no accounting work.
-        
+        if (chunkOrdinal < allocatedChunks) return 0; // Existing storage: no accounting work.
+
+        long before = retainedBytes;
         // Grow backing array if needed
         if (chunkOrdinal >= compressedDataChunks.length) {
             int newLength = max(chunkOrdinal + 1, (int)(compressedDataChunks.length * GROWTH_FACTOR));
@@ -105,6 +108,7 @@ public class MutablePQVectors extends PQVectors implements MutableCompressedVect
             compressedDataChunks[allocatedChunks++] = chunk;
             retainedBytes += bytes;
         }
+        return retainedBytes - before;
     }
 
     @Override

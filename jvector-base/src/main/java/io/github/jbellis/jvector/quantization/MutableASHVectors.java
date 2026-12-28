@@ -170,15 +170,17 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     // ---------------------------------------------------------------------------------------------
     // Pages
 
-    /** The page holding {@code node}, or null if none was created. Acquire, so a new page is seen whole. */
-    private Page page(int node) {
+    /** Fast path for an already-published page; acquire ensures the page's fields are seen initialized. */
+    private Page publishedPage(int node) {
         Page[] t = pages;
         int p = node >>> pageShift;
-        if (p < t.length) {
-            Page page = (Page) PAGE.getAcquire(t, p);
-            if (page != null) return page;
-        }
-        return pageSlow(p);
+        return p < t.length ? (Page) PAGE.getAcquire(t, p) : null;
+    }
+
+    /** The page holding {@code node}, or null if none was created. Acquire, so a new page is seen whole. */
+    private Page page(int node) {
+        Page page = publishedPage(node);
+        return page != null ? page : pageSlow(node >>> pageShift);
     }
 
     private synchronized Page pageSlow(int p) {
@@ -186,30 +188,35 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
         return p < t.length ? t[p] : null;
     }
 
-    /** The page for {@code node}, creating it, and pages before it, if needed. */
-    private Page pageForWrite(int node) {
-        Page page = page(node);
-        if (page != null) return page;
-        synchronized (this) {
-            int p = node >>> pageShift;
-            Page[] t = pages;
-            if (p >= t.length) {
-                int length = t.length;
-                while (length <= p) length *= 2;
-                long before = RamUsageEstimator.shallowSizeOf(t);
-                t = Arrays.copyOf(t, length);
-                ramBytesUsed += RamUsageEstimator.shallowSizeOf(t) - before;
-            }
-            for (int i = 0; i <= p; i++) {
-                if (t[i] == null) {
-                    Page created = new Page(pageMask + 1, signWords, bodyBytes);
-                    ramBytesUsed += created.bytes();
-                    PAGE.setRelease(t, i, created);
-                }
-            }
-            pages = t;
-            return t[p];
+    /** Creates the page for {@code ordinal} if needed. Returns the retained byte growth. */
+    private long ensurePage(int ordinal) {
+        if (ordinal < 0 || ordinal == Integer.MAX_VALUE) {
+            throw new IndexOutOfBoundsException("Ordinal must be between 0 and Integer.MAX_VALUE - 1: " + ordinal);
         }
+        return publishedPage(ordinal) == null ? allocatePages(ordinal >>> pageShift) : 0;
+    }
+
+    /** Creates page {@code p}, and pages before it, if needed. Returns the retained byte growth. */
+    private synchronized long allocatePages(int p) {
+        Page[] t = pages;
+        if (p < t.length && t[p] != null) return 0;
+        long beforeBytes = ramBytesUsed;
+        if (p >= t.length) {
+            long length = t.length;
+            while (length <= p) length *= 2; // a long, as an int would overflow once p reaches 2^30
+            long before = RamUsageEstimator.shallowSizeOf(t);
+            t = Arrays.copyOf(t, (int) Math.min(length, Integer.MAX_VALUE));
+            ramBytesUsed += RamUsageEstimator.shallowSizeOf(t) - before;
+        }
+        for (int i = 0; i <= p; i++) {
+            if (t[i] == null) {
+                Page created = new Page(pageMask + 1, signWords, bodyBytes);
+                ramBytesUsed += created.bytes();
+                PAGE.setRelease(t, i, created);
+            }
+        }
+        pages = t;
+        return ramBytesUsed - beforeBytes;
     }
 
     /** Writes a code into its slot of {@code page}. */
@@ -231,22 +238,24 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
 
     /** Encodes {@code vector} and stores the code at {@code ordinal}. */
     @Override
-    public void encodeAndSet(int ordinal, VectorFloat<?> vector) {
-        if (ordinal < 0) throw new IndexOutOfBoundsException("Negative ordinal " + ordinal);
-        Page page = pageForWrite(ordinal);
+    public long encodeAndSet(int ordinal, VectorFloat<?> vector) {
+        long growth = ensurePage(ordinal);
+        Page page = page(ordinal);
         var code = scratch.get();
         float centered = model.ash.encodeToWithCenteredOffset(vector, code);
         store(page, ordinal & pageMask, code, centered);
         extendSize(ordinal);
+        return growth;
     }
 
     /** Stores the all-zero code, the code of a missing vector, at {@code ordinal}. */
     @Override
-    public void setZero(int ordinal) {
-        if (ordinal < 0) throw new IndexOutOfBoundsException("Negative ordinal " + ordinal);
-        Page page = pageForWrite(ordinal);
+    public long setZero(int ordinal) {
+        long growth = ensurePage(ordinal);
+        Page page = page(ordinal);
         store(page, ordinal & pageMask, model.zero, model.zeroCenteredOffset);
         extendSize(ordinal);
+        return growth;
     }
 
     /** Pages created so far. */
