@@ -34,6 +34,8 @@ public class MutableBQVectors extends BQVectors implements MutableCompressedVect
     private static final float GROWTH_FACTOR = 1.5f;
     
     protected final AtomicInteger vectorCount;
+    // Every code of one quantization has the same length, so the same size.
+    private final long codeBytes;
     // Written under the existing set lock, published to lock-free memory-limit readers.
     private volatile long retainedBytes;
 
@@ -46,6 +48,7 @@ public class MutableBQVectors extends BQVectors implements MutableCompressedVect
         super(bq);
         this.compressedVectors = new long[INITIAL_CAPACITY][];
         this.vectorCount = new AtomicInteger(0);
+        this.codeBytes = RamUsageEstimator.sizeOf(new long[bq.compressedVectorSize() / Long.BYTES]);
         this.retainedBytes = RamUsageEstimator.shallowSizeOf(this)
                 + RamUsageEstimator.shallowSizeOf(bq)
                 + RamUsageEstimator.shallowSizeOf(vectorCount)
@@ -66,10 +69,9 @@ public class MutableBQVectors extends BQVectors implements MutableCompressedVect
                     - RamUsageEstimator.shallowSizeOf(compressedVectors);
             compressedVectors = newVectors;
         }
-        long[] previous = compressedVectors[ordinal];
-        long previousBytes = previous == null ? 0 : RamUsageEstimator.sizeOf(previous);
-        long encodedBytes = encoded == null ? 0 : RamUsageEstimator.sizeOf(encoded);
-        growth += encodedBytes - previousBytes;
+        if (compressedVectors[ordinal] == null) {
+            growth += codeBytes;
+        }
         compressedVectors[ordinal] = encoded;
         retainedBytes += growth;
         vectorCount.accumulateAndGet(ordinal + 1, Math::max);

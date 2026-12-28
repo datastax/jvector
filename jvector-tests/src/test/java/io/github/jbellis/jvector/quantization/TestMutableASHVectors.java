@@ -267,6 +267,17 @@ public class TestMutableASHVectors extends RandomizedTest {
     }
 
     @Test
+    public void ordinalsOutsideTheSupportedRangeAreRejected() throws Exception {
+        var data = vectors(300, 5);
+        var store = new MutableASHVectors(model(data, AsymmetricHashing.RANDOM, 1), SMALL_PAGE_BYTES);
+        for (int ordinal : new int[]{-1, Integer.MAX_VALUE}) {
+            assertThrows(IndexOutOfBoundsException.class, () -> store.encodeAndSet(ordinal, data.get(0)));
+            assertThrows(IndexOutOfBoundsException.class, () -> store.setZero(ordinal));
+        }
+        assertEquals(0, store.count());
+    }
+
+    @Test
     public void retainedByteGrowthTracksPagesAndTableExpansion() throws Exception {
         var data = vectors(64, 41);
         for (int bits : new int[]{1, 2, 4}) {

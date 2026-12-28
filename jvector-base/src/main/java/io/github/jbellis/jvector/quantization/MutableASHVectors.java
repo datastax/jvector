@@ -188,16 +188,24 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
         return p < t.length ? t[p] : null;
     }
 
+    /** Creates the page for {@code ordinal} if needed. Returns the retained byte growth. */
+    private long ensurePage(int ordinal) {
+        if (ordinal < 0 || ordinal == Integer.MAX_VALUE) {
+            throw new IndexOutOfBoundsException("Ordinal must be between 0 and Integer.MAX_VALUE - 1: " + ordinal);
+        }
+        return publishedPage(ordinal) == null ? allocatePages(ordinal >>> pageShift) : 0;
+    }
+
     /** Creates page {@code p}, and pages before it, if needed. Returns the retained byte growth. */
     private synchronized long allocatePages(int p) {
         Page[] t = pages;
         if (p < t.length && t[p] != null) return 0;
         long beforeBytes = ramBytesUsed;
         if (p >= t.length) {
-            int length = t.length;
-            while (length <= p) length *= 2;
+            long length = t.length;
+            while (length <= p) length *= 2; // a long, as an int would overflow once p reaches 2^30
             long before = RamUsageEstimator.shallowSizeOf(t);
-            t = Arrays.copyOf(t, length);
+            t = Arrays.copyOf(t, (int) Math.min(length, Integer.MAX_VALUE));
             ramBytesUsed += RamUsageEstimator.shallowSizeOf(t) - before;
         }
         for (int i = 0; i <= p; i++) {
@@ -231,13 +239,8 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     /** Encodes {@code vector} and stores the code at {@code ordinal}. */
     @Override
     public long encodeAndSet(int ordinal, VectorFloat<?> vector) {
-        if (ordinal < 0) throw new IndexOutOfBoundsException("Negative ordinal " + ordinal);
-        long growth = 0;
-        Page page = publishedPage(ordinal);
-        if (page == null) {
-            growth = allocatePages(ordinal >>> pageShift);
-            page = publishedPage(ordinal);
-        }
+        long growth = ensurePage(ordinal);
+        Page page = page(ordinal);
         var code = scratch.get();
         float centered = model.ash.encodeToWithCenteredOffset(vector, code);
         store(page, ordinal & pageMask, code, centered);
@@ -248,13 +251,8 @@ public final class MutableASHVectors implements MutableCompressedVectors<VectorF
     /** Stores the all-zero code, the code of a missing vector, at {@code ordinal}. */
     @Override
     public long setZero(int ordinal) {
-        if (ordinal < 0) throw new IndexOutOfBoundsException("Negative ordinal " + ordinal);
-        long growth = 0;
-        Page page = publishedPage(ordinal);
-        if (page == null) {
-            growth = allocatePages(ordinal >>> pageShift);
-            page = publishedPage(ordinal);
-        }
+        long growth = ensurePage(ordinal);
+        Page page = page(ordinal);
         store(page, ordinal & pageMask, model.zero, model.zeroCenteredOffset);
         extendSize(ordinal);
         return growth;

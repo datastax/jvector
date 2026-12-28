@@ -79,15 +79,8 @@ public final class AffineInt8Vectors implements MutableCompressedVectors<VectorF
 
     @Override
     public long encodeAndSet(int ordinal, VectorFloat<?> vector) {
-        if (ordinal < 0) throw new IllegalArgumentException("negative ordinal " + ordinal);
-        int chunk = ordinal >>> CHUNK_SHIFT;
-        byte[][] c = chunks;
-        long growth = 0;
-        if (chunk >= c.length || c[chunk] == null) {
-            growth = grow(chunk);
-            c = chunks;
-        }
-        quantization.quantize(vector, c[chunk], (ordinal & CHUNK_MASK) * rowBytes);
+        long growth = ensureCapacity(ordinal);
+        quantization.quantize(vector, chunks[ordinal >>> CHUNK_SHIFT], (ordinal & CHUNK_MASK) * rowBytes);
         count.accumulateAndGet(ordinal + 1, Math::max);
         return growth;
     }
@@ -102,32 +95,26 @@ public final class AffineInt8Vectors implements MutableCompressedVectors<VectorF
         if (encoded.row.length != rowBytes) {
             throw new IllegalArgumentException("row length " + encoded.row.length + " != " + rowBytes);
         }
-        if (ordinal < 0) throw new IllegalArgumentException("negative ordinal " + ordinal);
-        int chunk = ordinal >>> CHUNK_SHIFT;
-        byte[][] c = chunks;
-        long growth = 0;
-        if (chunk >= c.length || c[chunk] == null) {
-            growth = grow(chunk);
-            c = chunks;
-        }
-        System.arraycopy(encoded.row, 0, c[chunk], (ordinal & CHUNK_MASK) * rowBytes, rowBytes);
+        long growth = ensureCapacity(ordinal);
+        System.arraycopy(encoded.row, 0, chunks[ordinal >>> CHUNK_SHIFT], (ordinal & CHUNK_MASK) * rowBytes, rowBytes);
         count.accumulateAndGet(ordinal + 1, Math::max);
         return growth;
     }
 
     @Override
     public long setZero(int ordinal) {
+        long growth = ensureCapacity(ordinal);
+        quantization.quantizeZero(chunks[ordinal >>> CHUNK_SHIFT], (ordinal & CHUNK_MASK) * rowBytes);
+        count.accumulateAndGet(ordinal + 1, Math::max);
+        return growth;
+    }
+
+    /** Makes room for {@code ordinal}'s row. Returns the retained byte growth, {@code 0} when it already had room. */
+    private long ensureCapacity(int ordinal) {
         if (ordinal < 0) throw new IllegalArgumentException("negative ordinal " + ordinal);
         int chunk = ordinal >>> CHUNK_SHIFT;
         byte[][] c = chunks;
-        long growth = 0;
-        if (chunk >= c.length || c[chunk] == null) {
-            growth = grow(chunk);
-            c = chunks;
-        }
-        quantization.quantizeZero(c[chunk], (ordinal & CHUNK_MASK) * rowBytes);
-        count.accumulateAndGet(ordinal + 1, Math::max);
-        return growth;
+        return chunk < c.length && c[chunk] != null ? 0 : grow(chunk);
     }
 
     /**
