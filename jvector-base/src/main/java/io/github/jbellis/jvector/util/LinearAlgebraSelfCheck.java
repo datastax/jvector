@@ -21,8 +21,9 @@ import java.util.Random;
  * Checks a native BLAS once, before ASH training relies on it. Some library builds return wrong products when
  * they split a matrix product across threads: OpenBLAS 0.3.8, as Ubuntu 20.04 ships it, has been seen to return
  * non-finite or finite but wrong {@code sgemm} results, and a wrong result that is finite passes every check training makes, so
- * the model is silently wrong. The check multiplies matrices large enough to be split, with the thread count
- * training uses, in both layouts training uses, and compares every element with a product computed in Java.
+ * the model is silently wrong. The check multiplies matrices large enough to be split, with one thread per
+ * physical core (the most training uses, even if this training will use fewer), in both layouts training uses,
+ * and compares every element with a product computed in Java.
  */
 final class LinearAlgebraSelfCheck {
     // m = n = k. Above OpenBLAS's threshold for splitting a product (about 64^3 multiply-adds), and small enough

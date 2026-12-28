@@ -310,9 +310,11 @@ call them once per JVM, in this order:
 3. **netlib's pure-Java implementation**, when the system libraries are missing.
 
 Before using a native library, JVector checks it once per JVM: it multiplies
-192 x 192 matrices on as many threads as training uses (`dgemm` and `sgemm`,
-plain and transposed, three times each) and compares every element with a
-product computed in Java. This takes about 100 ms. A library that returns a
+192 x 192 matrices (`dgemm` and `sgemm`, plain and transposed, three times
+each) and compares every element with a product computed in Java. This takes
+about 100 ms. The check uses one BLAS thread per physical core, the most
+training uses, even when training itself will use fewer, such as one thread
+when it is given no executor. A library that returns a
 wrong product is not used: JVector logs a warning naming the failed product and
 trains with netlib's pure-Java implementation instead. Some library builds
 return wrong results only when they split a product across threads, and a
