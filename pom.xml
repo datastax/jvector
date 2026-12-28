@@ -207,7 +207,9 @@
             <artifactId>snakeyaml</artifactId>
             <version>2.4</version>
         </dependency>
-        <!-- BLAS and LAPACK for ASH training; netlib uses the system library when installed. -->
+        <!-- BLAS and LAPACK for ASH training: netlib's JNI connector to the system library, and its pure-Java
+             implementation. On Java 22 and later, where the connector cannot load (glibc older than 2.34),
+             jvector-native calls the system library through FFM (LinearAlgebra). -->
         <dependency>
             <groupId>dev.ludovic.netlib</groupId>
             <artifactId>blas</artifactId>

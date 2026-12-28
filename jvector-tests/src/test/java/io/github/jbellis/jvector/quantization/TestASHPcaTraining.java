@@ -18,15 +18,13 @@ package io.github.jbellis.jvector.quantization;
 
 import org.junit.Test;
 
-import java.lang.reflect.InvocationTargetException;
-
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 
 /** Checks the PCA basis contract independently of subsequent ITQ rotations. */
 public class TestASHPcaTraining {
     @Test
-    public void tallMatrixPreservesPrincipalAxes() throws Exception {
+    public void tallMatrixPreservesPrincipalAxes() {
         // Column-major diagonal matrix with two additional zero rows.
         double[] x = {3, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0};
         double[] vt = pca(x, 5, 3);
@@ -38,7 +36,7 @@ public class TestASHPcaTraining {
     }
 
     @Test
-    public void wideRankDeficientMatrixIncludesNullSpace() throws Exception {
+    public void wideRankDeficientMatrixIncludesNullSpace() {
         double[] vt = pca(new double[] {3, 0, 4, 0, 0, 0, 0, 0}, 2, 4);
         assertEquals(16, vt.length);
         assertOrthonormal(vt, 4);
@@ -54,14 +52,10 @@ public class TestASHPcaTraining {
                 () -> pca(new double[] {1, Double.NaN, 0, 1}, 2, 2));
     }
 
-    private static double[] pca(double[] x, int rows, int cols) throws ReflectiveOperationException {
-        var method = ASHTraining.class.getDeclaredMethod("computeNativeVt", double[].class, int.class, int.class);
-        method.setAccessible(true);
-        try {
-            return (double[]) method.invoke(null, x, rows, cols);
-        } catch (InvocationTargetException error) {
-            if (error.getCause() instanceof RuntimeException) throw (RuntimeException) error.getCause();
-            throw error;
+    private static double[] pca(double[] x, int rows, int cols) {
+        try (var buffers = new ASHTestBuffers()) {
+            return ASHTestBuffers.array(ASHTraining.computeNativeVt(ASHTestBuffers.LINEAR_ALGEBRA, buffers.buffers(),
+                    buffers.of(x), rows, cols));
         }
     }
 

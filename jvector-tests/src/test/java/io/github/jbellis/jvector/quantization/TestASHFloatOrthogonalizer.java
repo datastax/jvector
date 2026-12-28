@@ -32,7 +32,7 @@ public class TestASHFloatOrthogonalizer {
         Random random = new Random(77);
         for (int[] shape : new int[][] {{1,1}, {5,3}, {3,5}, {7,7}}) {
             int rows = shape[0], cols = shape[1];
-            ASHFloatOrthogonalizer workspace = new ASHFloatOrthogonalizer(rows, cols);
+            ASHFloatOrthogonalizer workspace = new ASHFloatOrthogonalizer(ASHTestBuffers.LINEAR_ALGEBRA, rows, cols);
             double[] output = new double[rows * cols];
             for (int repeat = 0; repeat < 12; repeat++) {
                 double[] input = new double[output.length];
@@ -45,7 +45,7 @@ public class TestASHFloatOrthogonalizer {
                 var svd = new SingularValueDecomposition(new Array2DRowRealMatrix(rounded, false));
                 var expected = svd.getU().multiply(svd.getVT());
                 Arrays.fill(output, Double.NaN);
-                workspace.orthogonalize(input, output);
+                orthogonalize(workspace, input, output);
                 assertArrayEquals(copy, input, 0);
                 for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++) {
                     assertEquals(expected.getEntry(r, c), output[r + c * rows], 2e-5);
@@ -59,34 +59,40 @@ public class TestASHFloatOrthogonalizer {
     public void zeroAndRankDeficientInputsKeepAnOrthonormalCompletion() {
         for (int[] shape : new int[][] {{1,1}, {5,3}, {3,5}, {7,7}}) {
             int rows = shape[0], cols = shape[1];
-            ASHFloatOrthogonalizer workspace = new ASHFloatOrthogonalizer(rows, cols);
+            ASHFloatOrthogonalizer workspace = new ASHFloatOrthogonalizer(ASHTestBuffers.LINEAR_ALGEBRA, rows, cols);
             double[] input = new double[rows * cols], output = new double[input.length];
-            workspace.orthogonalize(input, output);
+            orthogonalize(workspace, input, output);
             assertPartialIsometry(output, rows, cols);
             for (int r = 0; r < rows; r++) input[r] = r + 1;
-            workspace.orthogonalize(input, output);
+            orthogonalize(workspace, input, output);
             assertPartialIsometry(output, rows, cols);
         }
     }
 
     @Test
     public void invalidInputsAreRejectedAndTheWorkspaceCanBeReusedAfterFailure() {
-        assertThrows(IllegalArgumentException.class, () -> new ASHFloatOrthogonalizer(0, 1));
-        assertThrows(IllegalArgumentException.class, () -> new ASHFloatOrthogonalizer(1, -1));
-        assertThrows(IllegalArgumentException.class, () -> new ASHFloatOrthogonalizer(50000, 50000));
-        ASHFloatOrthogonalizer workspace = new ASHFloatOrthogonalizer(2, 2);
+        assertThrows(IllegalArgumentException.class, () -> new ASHFloatOrthogonalizer(ASHTestBuffers.LINEAR_ALGEBRA, 0, 1));
+        assertThrows(IllegalArgumentException.class, () -> new ASHFloatOrthogonalizer(ASHTestBuffers.LINEAR_ALGEBRA, 1, -1));
+        assertThrows(IllegalArgumentException.class, () -> new ASHFloatOrthogonalizer(ASHTestBuffers.LINEAR_ALGEBRA, 50000, 50000));
+        ASHFloatOrthogonalizer workspace = new ASHFloatOrthogonalizer(ASHTestBuffers.LINEAR_ALGEBRA, 2, 2);
         double[] input = {1,0,0,1}, output = new double[4];
-        assertThrows(NullPointerException.class, () -> workspace.orthogonalize(null, output));
-        assertThrows(NullPointerException.class, () -> workspace.orthogonalize(input, null));
-        assertThrows(IllegalArgumentException.class, () -> workspace.orthogonalize(new double[3], output));
-        assertThrows(IllegalArgumentException.class, () -> workspace.orthogonalize(input, new double[3]));
-        assertThrows(IllegalArgumentException.class, () -> workspace.orthogonalize(input, input));
+        assertThrows(NullPointerException.class, () -> orthogonalize(workspace, null, output));
+        assertThrows(NullPointerException.class, () -> orthogonalize(workspace, input, null));
+        assertThrows(IllegalArgumentException.class, () -> orthogonalize(workspace, new double[3], output));
+        assertThrows(IllegalArgumentException.class, () -> orthogonalize(workspace, input, new double[3]));
+        assertThrows(IllegalArgumentException.class, () -> orthogonalize(workspace, input, input));
         for (double invalid : new double[] {Double.NaN, Double.POSITIVE_INFINITY,
                 Double.NEGATIVE_INFINITY, Double.MAX_VALUE}) {
             assertThrows(IllegalArgumentException.class,
-                    () -> workspace.orthogonalize(new double[] {1,invalid,0,1}, output));
-            workspace.orthogonalize(input, output);
+                    () -> orthogonalize(workspace, new double[] {1,invalid,0,1}, output));
+            orthogonalize(workspace, input, output);
             assertArrayEquals(input, output, 1e-6);
+        }
+    }
+
+    private static void orthogonalize(ASHFloatOrthogonalizer workspace, double[] source, double[] destination) {
+        try (var buffers = new ASHTestBuffers()) {
+            workspace.orthogonalize(buffers.of(source), buffers.of(destination));
         }
     }
 

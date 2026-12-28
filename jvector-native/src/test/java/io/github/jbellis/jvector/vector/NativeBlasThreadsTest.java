@@ -17,6 +17,7 @@ package io.github.jbellis.jvector.vector;
 
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
+import io.github.jbellis.jvector.util.LinearAlgebra;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import org.junit.jupiter.api.Test;
 
@@ -171,8 +172,11 @@ class NativeBlasThreadsTest {
         public static void main(String[] args) throws Exception {
             var values = new Values(12_000, 512);
             // Load the BLAS library first: OpenBLAS starts its whole idle thread pool when it loads,
-            // so only the threads that then do work show how many threads training used.
+            // so only the threads that then do work show how many threads training used. Choose the
+            // backend first too: its one-time self-check runs on one BLAS thread per physical core
+            // whatever training will use, and MKL's OpenMP threads then spin for a while.
             NativeBlasThreads.description();
+            LinearAlgebra.getInstance();
             settle();
             var before = nativeCpuTicks();
             if ("pooled".equals(args[0])) {
