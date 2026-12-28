@@ -83,7 +83,8 @@ public interface StreamingIndex<V> extends Accountable, AutoCloseable {
 
     /**
      * The graph builder, for finishing the graph (cleanup) or writing it; see {@link #prepareForFlush}. The caller
-     * closes it once done with the graph; {@link #close} does not.
+     * closes it once done with the graph, including searches over it; {@link #close} does not. Closing it also
+     * releases the per-thread copies the index made of the caller's vectors, but not the vectors themselves.
      */
     GraphIndexBuilder builder();
 

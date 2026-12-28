@@ -87,6 +87,7 @@ public final class ASHConstructionScoring {
             }
             public SearchScoreProvider searchProviderFor(int node) { return cached == null ? searchProviderFor(views.get().getVector(node)) : cached[node]; }
             public SearchScoreProvider diversityProviderFor(int node) { return searchProviderFor(node); }
+            public void close() { io.github.jbellis.jvector.util.ExceptionUtils.closeAll(null, views); }
         };
     }
 }

@@ -16,6 +16,7 @@
 
 package io.github.jbellis.jvector.graph;
 
+import io.github.jbellis.jvector.util.ExceptionUtils;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.util.Arrays;
@@ -23,6 +24,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ForkJoinPool;
 import java.util.function.IntUnaryOperator;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -75,7 +77,7 @@ public final class VectorAccess {
                     return true;
                 } catch (RuntimeException | Error failure) {
                     // Match file cursors: a failed advance invalidates the current value.
-                    close();
+                    release(failure);
                     throw failure;
                 }
             }
@@ -85,7 +87,15 @@ public final class VectorAccess {
             public int ordinal() { checkPosition(); return ordinals == null ? start + position : ordinals[start + position]; }
             public VectorFloat<?> vector() { checkPosition(); return current; }
             public boolean isValueShared() { return values.isValueShared(); }
-            public void close() { closed = true; current = null; }
+            public void close() { release(null); }
+            // Closes the copy this cursor made of a value-shared source, never the caller's source; a failure to
+            // close it is added to the cursor's own failure, if any.
+            private void release(Throwable failure) {
+                if (closed) return;
+                closed = true;
+                current = null;
+                if (values != source) ExceptionUtils.closeAll(failure, values);
+            }
         };
     }
 
@@ -97,11 +107,25 @@ public final class VectorAccess {
     public static List<VectorFloat<?>> copySelected(RandomAccessVectorValues source, int[] ordinals, ForkJoinPool executor) {
         if (!(source instanceof BatchedVectorValues)) {
             var local = source.threadLocalSupplier();
-            return executor.submit(() -> IntStream.of(ordinals).parallel().mapToObj(ordinal -> {
-                var values = local.get();
-                var v = values.getVector(ordinal);
-                return v != null && values.isValueShared() ? v.copy() : v;
-            }).collect(Collectors.<VectorFloat<?>>toList())).join();
+            var workers = new GraphIndexBuilder.ActiveWorkers();
+            Throwable failure = null;
+            try {
+                return executor.submit(() -> IntStream.of(ordinals).parallel().mapToObj(ordinal -> {
+                    if (!workers.enter()) return null; // a sibling failed; the result is discarded
+                    try {
+                        var values = local.get();
+                        var v = values.getVector(ordinal);
+                        return v != null && values.isValueShared() ? v.copy() : v;
+                    } finally {
+                        workers.exit();
+                    }
+                }).collect(Collectors.<VectorFloat<?>>toList())).join();
+            } catch (Throwable t) {
+                failure = t;
+                throw t;
+            } finally {
+                closeCopies(local, workers, failure);
+            }
         }
         // Pack the original position so sorting the reads cannot reorder the training set.
         long[] order = new long[ordinals.length];
@@ -168,8 +192,23 @@ public final class VectorAccess {
         if (count < 0) throw new IllegalArgumentException("Negative vector count");
         if (!(source instanceof BatchedVectorValues)) {
             var local = source.threadLocalSupplier();
-            executor.submit(() -> IntStream.range(0, count).parallel().forEach(i ->
-                    consumer.accept(i, local.get().getVector(mapping.applyAsInt(i))))).join();
+            var workers = new GraphIndexBuilder.ActiveWorkers();
+            Throwable failure = null;
+            try {
+                executor.submit(() -> IntStream.range(0, count).parallel().forEach(i -> {
+                    if (!workers.enter()) return; // a sibling failed
+                    try {
+                        consumer.accept(i, local.get().getVector(mapping.applyAsInt(i)));
+                    } finally {
+                        workers.exit();
+                    }
+                })).join();
+            } catch (Throwable t) {
+                failure = t;
+                throw t;
+            } finally {
+                closeCopies(local, workers, failure);
+            }
             return;
         }
         int partitions = Math.min(count, executor.getParallelism());
@@ -189,5 +228,14 @@ public final class VectorAccess {
                 first += length;
             }
         })).join();
+    }
+
+    /**
+     * Closes the per-thread copies a point-access scan read through, once its workers are done with them: a failed
+     * parallel loop can return while sibling tasks still run, so wait for those first. The source stays open.
+     */
+    private static void closeCopies(Supplier<?> copies, GraphIndexBuilder.ActiveWorkers workers, Throwable failure) {
+        workers.stopAndAwait();
+        ExceptionUtils.closeAll(failure, copies);
     }
 }

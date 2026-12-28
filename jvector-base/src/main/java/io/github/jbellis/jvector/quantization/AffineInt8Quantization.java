@@ -20,6 +20,7 @@ import io.github.jbellis.jvector.annotations.Experimental;
 import io.github.jbellis.jvector.disk.IndexWriter;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
+import io.github.jbellis.jvector.util.ExceptionUtils;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
@@ -271,20 +272,19 @@ public final class AffineInt8Quantization implements VectorCompressor<AffineInt8
         var vectors = new AffineInt8Vectors(this);
         int n = ravv.size();
         var supplier = ravv.threadLocalSupplier();
+        Throwable failure = null;
         try {
             simdExecutor.submit(() -> java.util.stream.IntStream.range(0, n).parallel().forEach(i -> {
                 var v = supplier.get().getVector(i);
                 if (v == null) vectors.setZero(i);
                 else vectors.encodeAndSet(i, v);
             })).join();
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
         } finally {
-            if (supplier instanceof AutoCloseable) {
-                try {
-                    ((AutoCloseable) supplier).close();
-                } catch (Exception e) {
-                    throw new RuntimeException(e);
-                }
-            }
+            // a failure to close the copies is added to the encoding's own failure rather than replacing it
+            ExceptionUtils.closeAll(failure, supplier);
         }
         return vectors;
     }
