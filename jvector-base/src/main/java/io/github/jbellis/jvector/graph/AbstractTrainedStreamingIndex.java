@@ -280,7 +280,8 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         this.source = Objects.requireNonNull(vectors, "vectors");
         this.vectors = vectors.threadLocalSupplier();
         // The scores' and the index's copies of the caller's vectors serve the graph, and searches over it, until
-        // the caller closes the builder.
+        // the caller closes the builder. Background training and encoding read them too, so stop it first.
+        builder.closeWith((AutoCloseable) this::close);
         builder.closeWith(scores);
         builder.closeWith(this.vectors);
         this.similarity = Objects.requireNonNull(similarity, "similarity");

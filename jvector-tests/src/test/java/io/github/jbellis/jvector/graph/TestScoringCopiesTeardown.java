@@ -17,6 +17,8 @@
 package io.github.jbellis.jvector.graph;
 
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
+import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
+import io.github.jbellis.jvector.quantization.AffineInt8Quantization;
 import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.ExceptionUtils;
@@ -32,9 +34,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.IntConsumer;
 import java.util.stream.IntStream;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -65,20 +69,29 @@ public class TestScoringCopiesTeardown {
         private final AtomicBoolean sourceClosed;
         private final AtomicInteger readsAfterClose;
         private final boolean source;
+        /** Runs on each read through a copy or the source, before the vector is returned. */
+        private final IntConsumer onRead;
         private volatile boolean isClosed;
 
         CountingRavv(List<VectorFloat<?>> vectors) {
-            this(vectors, new AtomicInteger(), new AtomicInteger(), new AtomicBoolean(), new AtomicInteger(), true);
+            this(vectors, node -> {});
+        }
+
+        CountingRavv(List<VectorFloat<?>> vectors, IntConsumer onRead) {
+            this(vectors, new AtomicInteger(), new AtomicInteger(), new AtomicBoolean(), new AtomicInteger(), true,
+                 onRead);
         }
 
         private CountingRavv(List<VectorFloat<?>> vectors, AtomicInteger created, AtomicInteger closed,
-                             AtomicBoolean sourceClosed, AtomicInteger readsAfterClose, boolean source) {
+                             AtomicBoolean sourceClosed, AtomicInteger readsAfterClose, boolean source,
+                             IntConsumer onRead) {
             this.vectors = vectors;
             this.created = created;
             this.closed = closed;
             this.sourceClosed = sourceClosed;
             this.readsAfterClose = readsAfterClose;
             this.source = source;
+            this.onRead = onRead;
         }
 
         int created() {
@@ -105,6 +118,7 @@ public class TestScoringCopiesTeardown {
                 readsAfterClose.incrementAndGet();
                 throw new IllegalStateException("read through a closed copy");
             }
+            onRead.accept(node);
             return vectors.get(node);
         }
 
@@ -116,7 +130,7 @@ public class TestScoringCopiesTeardown {
         @Override
         public RandomAccessVectorValues copy() {
             created.incrementAndGet();
-            return new CountingRavv(vectors, created, closed, sourceClosed, readsAfterClose, false);
+            return new CountingRavv(vectors, created, closed, sourceClosed, readsAfterClose, false, onRead);
         }
 
         @Override
@@ -138,6 +152,21 @@ public class TestScoringCopiesTeardown {
             assertEquals("reads through a closed copy", 0, readsAfterClose.get());
             assertNotNull(getVector(0));
         }
+    }
+
+    private static void pause(int millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Whether {@code failure} is {@code thrown} or in its cause chain: ForkJoinTask.join may rethrow copies of it. */
+    private static void assertCausedBy(Throwable failure, Throwable thrown) {
+        Throwable cause = thrown;
+        while (cause != null && cause != failure) cause = cause.getCause();
+        assertSame(thrown.toString(), failure, cause);
     }
 
     private static List<VectorFloat<?>> randomVectors(int count, int dimension) {
@@ -321,23 +350,113 @@ public class TestScoringCopiesTeardown {
     public void failedVectorAccessScanKeepsItsFailureAndClosesCopiesAfterItsWorkers() {
         var ravv = new CountingRavv(randomVectors(SIZE, DIMENSION));
         var failure = new IllegalStateException("simulated consumer failure");
+        var calls = new AtomicInteger();
         var pool = new ForkJoinPool(4);
         try {
+            // fail partway through rather than on a fixed position, whose range may run last, so siblings are still
+            // reading when the failure returns
             var thrown = assertThrows(IllegalStateException.class, () ->
                     VectorAccess.forEach(ravv, SIZE, i -> i, pool, (position, vector) -> {
-                        if (position == 7) throw failure;
-                        // keep sibling workers busy, so some are still reading when the failure returns
-                        try {
-                            Thread.sleep(2);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                        }
+                        if (calls.incrementAndGet() == 20) throw failure;
+                        pause(2);
                     }));
-            // ForkJoinTask.join may rethrow copies of a failure from another thread, each with the one before as its cause
-            Throwable cause = thrown;
-            while (cause != null && cause != failure) cause = cause.getCause();
-            assertSame(thrown.toString(), failure, cause);
+            assertCausedBy(failure, thrown);
+            assertTrue(pool.awaitQuiescence(30, TimeUnit.SECONDS));
             ravv.assertAllCopiesClosedAndSourceOpen();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void buildingTwiceSharesTheProviderUntilTheLastBuilderCloses() throws Exception {
+        var ravv = new CountingRavv(randomVectors(SIZE, DIMENSION));
+        var pool = new ForkJoinPool(4);
+        try {
+            var settings = settings(GraphIndexBuilder.builder(ravv, VectorSimilarityFunction.EUCLIDEAN, 8), pool);
+            var first = settings.build();
+            var second = settings.build();
+            first.build(ravv);
+            second.build(ravv);
+            first.close();
+            first.close(); // closing a builder again must not release the other builder's lease
+            assertTrue("closing one builder closed the copies the other uses", ravv.open() > 0);
+            second.cleanup();
+            second.close();
+            ravv.assertAllCopiesClosedAndSourceOpen();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void builderClosesItsCopiesWhenReleasingCachesFails() {
+        var ravv = new CountingRavv(randomVectors(SIZE, DIMENSION));
+        var exact = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+        var failure = new IllegalStateException("simulated cache release failure");
+        var failing = new AtomicBoolean(); // build() releases the caches too, at the end of its cleanup
+        var provider = new BuildScoreProvider() {
+            public boolean isExact() { return true; }
+            public VectorFloat<?> approximateCentroid() { return exact.approximateCentroid(); }
+            public SearchScoreProvider searchProviderFor(VectorFloat<?> vector) { return exact.searchProviderFor(vector); }
+            public SearchScoreProvider searchProviderFor(int node) { return exact.searchProviderFor(node); }
+            public SearchScoreProvider diversityProviderFor(int node) { return exact.diversityProviderFor(node); }
+            public void releaseBuildCaches() { if (failing.get()) throw failure; }
+        };
+        var pool = new ForkJoinPool(4);
+        try {
+            var builder = settings(GraphIndexBuilder.builder(provider, DIMENSION, 8), pool).build();
+            builder.closeWith(exact); // as for a provider the builder made
+            builder.build(ravv);
+            failing.set(true);
+            assertSame(failure, assertThrows(IllegalStateException.class, builder::close));
+            ravv.assertAllCopiesClosedAndSourceOpen();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void closingAStreamingBuilderStopsBackgroundWorkBeforeClosingCopies() throws Exception {
+        // slow the background training and encoding, not the inserts on this thread, so the background work is still
+        // under way when the builder is closed
+        var caller = Thread.currentThread();
+        var ravv = new CountingRavv(randomVectors(SIZE, DIMENSION), node -> {
+            if (Thread.currentThread() != caller) pause(1);
+        });
+        var options = new StreamingPQIndex.Options();
+        options.trainingCount = 64;
+        var pool = new ForkJoinPool(4);
+        try {
+            var index = StreamingPQIndex.coldStart(ravv, VectorSimilarityFunction.EUCLIDEAN, 8, 16, builders(pool),
+                                                   options);
+            for (int i = 0; i < ravv.size(); i++) index.add(i);
+            // the caller closes the builder without closing the index first
+            index.builder().close();
+            ravv.assertAllCopiesClosedAndSourceOpen();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void failedAffineInt8EncodingClosesCopiesAfterItsWorkers() {
+        var failure = new IllegalStateException("simulated read failure");
+        var reads = new AtomicInteger();
+        // fail partway through rather than on a fixed node, whose range may run last, so siblings are still reading
+        var ravv = new CountingRavv(randomVectors(SIZE, DIMENSION), node -> {
+            if (reads.incrementAndGet() == 20) throw failure;
+            pause(2);
+        });
+        var aint8 = new AffineInt8Quantization(DIMENSION, VectorSimilarityFunction.EUCLIDEAN,
+                                               vts.createFloatVector(DIMENSION));
+        var pool = new ForkJoinPool(4);
+        try {
+            assertCausedBy(failure, assertThrows(IllegalStateException.class, () -> aint8.encodeAll(ravv, pool)));
+            // a sibling still running would make a copy after the close; wait for any, then count
+            assertTrue(pool.awaitQuiescence(30, TimeUnit.SECONDS));
+            assertEquals("per-thread copies left open", 0, ravv.open());
+            assertEquals("reads through a closed copy", 0, ravv.readsAfterClose.get());
         } finally {
             pool.shutdownNow();
         }

@@ -20,6 +20,7 @@ import io.github.jbellis.jvector.disk.ReaderSupplierFactory;
 import io.github.jbellis.jvector.example.IndexBuildStrategy.BuiltIndexes;
 import io.github.jbellis.jvector.example.benchmarks.datasets.ByteDataSet;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
+import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 
@@ -46,9 +47,12 @@ final class Int8Build {
 
     BuiltIndexes build(List<? extends Set<FeatureId>> featureSets, BuildConfig build, ByteDataSet ds) throws IOException {
         var vectors = ds.getBaseRavv();
-        var builder = GraphBuilderFactory.forByteVectors(vectors, ds.getSimilarityFunction(), build);
         long start = System.nanoTime();
-        var graph = builder.build(vectors);
+        ImmutableGraphIndex graph;
+        try (var scores = BuildScoreProvider.byteVectorScoreProvider(vectors, ds.getSimilarityFunction());
+             var builder = GraphBuilderFactory.forExact(scores, vectors.dimension(), build)) {
+            graph = builder.build(vectors);
+        }
         double buildSeconds = (System.nanoTime() - start) / 1e9;
         System.out.format("Build (int8) M=%d overflow=%.2f ef=%d in %.2fs%n",
                           build.M, build.neighborOverflow, build.efConstruction, buildSeconds);

@@ -24,7 +24,6 @@ import io.github.jbellis.jvector.graph.disk.AbstractGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.OnDiskParallelGraphIndexWriter;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
-import io.github.jbellis.jvector.graph.RandomAccessByteVectorValues;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.graph.disk.RandomAccessOnDiskGraphIndexWriter;
@@ -34,15 +33,14 @@ import io.github.jbellis.jvector.quantization.BQVectors;
 import io.github.jbellis.jvector.quantization.ASHVectors;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
 import io.github.jbellis.jvector.quantization.PQVectors;
+import io.github.jbellis.jvector.util.ParallelCopies;
 import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
-import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.function.Supplier;
-import java.util.stream.IntStream;
 
 /**
  * The only place the benchmark harness constructs core graph builders and writers, so a change to
@@ -51,31 +49,14 @@ import java.util.stream.IntStream;
 final class GraphBuilderFactory {
     private GraphBuilderFactory() {}
 
-    /** A builder scoring with exact similarity over full-precision vectors. */
-    static GraphIndexBuilder forFullPrecision(RandomAccessVectorValues vectors,
-                                              VectorSimilarityFunction similarity,
-                                              BuildConfig build) {
-        var bsp = BuildScoreProvider.randomAccessScoreProvider(vectors, similarity);
-        return new GraphIndexBuilder(bsp,
-                                     vectors.dimension(),
-                                     build.layerDegrees(),
-                                     build.efConstruction,
-                                     build.neighborOverflow,
-                                     build.alpha,
-                                     build.addHierarchy,
-                                     build.refineFinalGraph,
-                                     constructionPool(build),
-                                     hasCustomWorkers(build) ? FilteredForkJoinPool.createFilteredPool(build.workers)
-                                             : FilteredForkJoinPool.createFilteredPool());
-    }
-
-    /** A builder scoring with exact similarity over int8 vectors. */
-    static GraphIndexBuilder forByteVectors(RandomAccessByteVectorValues vectors,
-                                            ByteVectorSimilarityFunction similarity,
-                                            BuildConfig build) {
-        var bsp = BuildScoreProvider.byteVectorScoreProvider(vectors, similarity);
-        return new GraphIndexBuilder(bsp,
-                                     vectors.dimension(),
+    /**
+     * A builder scoring exactly over full-precision or int8 vectors, with {@code scores} from
+     * {@link BuildScoreProvider#randomAccessScoreProvider} or {@link BuildScoreProvider#byteVectorScoreProvider}. The
+     * builder does not close {@code scores}: close it after the builder.
+     */
+    static GraphIndexBuilder forExact(BuildScoreProvider scores, int dimension, BuildConfig build) {
+        return new GraphIndexBuilder(scores,
+                                     dimension,
                                      build.layerDegrees(),
                                      build.efConstruction,
                                      build.neighborOverflow,
@@ -161,7 +142,8 @@ final class GraphBuilderFactory {
         var vectors = ds.getBaseRavv();
         var similarity = ds.getSimilarityFunction();
         if (encoded == null) {
-            try (var builder = forFullPrecision(vectors, similarity, build);
+            try (var scores = BuildScoreProvider.randomAccessScoreProvider(vectors, similarity);
+                 var builder = forExact(scores, vectors.dimension(), build);
                  var progress = PhaseProgress.counting("Graph construction", vectors.size(),
                          () -> builder.getGraph().size(0))) {
                 if (!ds.useDatasetPrefetching()) return builder.build(vectors);
@@ -173,7 +155,7 @@ final class GraphBuilderFactory {
         String ashMode = ashConstructionMode(build);
         var scores = compressedScores(encoded, similarity, vectors, ashMode);
         boolean symmetricInsertion = encoded instanceof ASHVectors && "symmetric-all".equals(ashMode);
-        try (var builder = forCompressed(scores, vectors.dimension(), build)) {
+        try (scores; var builder = forCompressed(scores, vectors.dimension(), build)) {
             try (var progress = PhaseProgress.counting("Graph insertion", vectors.size(),
                     () -> builder.getGraph().size(0))) {
                 if (ds.useDatasetPrefetching()) {
@@ -183,11 +165,10 @@ final class GraphBuilderFactory {
                     });
                 } else {
                     var views = vectors.threadLocalSupplier();
-                    constructionPool(build).submit(() ->
-                            IntStream.range(0, vectors.size()).parallel().forEach(node -> {
-                                if (symmetricInsertion) builder.addGraphNode(node, scores.searchProviderFor(node));
-                                else builder.addGraphNode(node, views.get().getVector(node));
-                            })).join();
+                    ParallelCopies.forEachAndWait(constructionPool(build), views, 0, vectors.size(), node -> {
+                        if (symmetricInsertion) builder.addGraphNode(node, scores.searchProviderFor(node));
+                        else builder.addGraphNode(node, views.get().getVector(node));
+                    });
                 }
             }
             try (var progress = PhaseProgress.timed("Graph cleanup")) {

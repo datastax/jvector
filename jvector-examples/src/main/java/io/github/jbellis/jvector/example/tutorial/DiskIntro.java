@@ -74,7 +74,7 @@ public class DiskIntro {
 
         // nothing new here
         ImmutableGraphIndex heapGraph;
-        try (GraphIndexBuilder builder = new GraphIndexBuilder(bsp, dim, M, ef, overflow, alpha, addHierarchy)) {
+        try (bsp; GraphIndexBuilder builder = new GraphIndexBuilder(bsp, dim, M, ef, overflow, alpha, addHierarchy)) {
             heapGraph = builder.build(ravv);
         }
 
