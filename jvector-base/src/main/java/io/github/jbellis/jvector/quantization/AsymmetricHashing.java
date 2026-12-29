@@ -27,6 +27,7 @@ import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.Accountable;
 import io.github.jbellis.jvector.util.CallerBatchProcessor;
 import io.github.jbellis.jvector.util.BlasThreads;
+import io.github.jbellis.jvector.util.ExceptionUtils;
 import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
@@ -548,7 +549,29 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
             throw new IllegalArgumentException("ASH training requires a positive vector dimension");
         }
         final int quantizedDim = validateEncodedBits(encodedBits, HEADER_BITS, originalDim, bitsPerDimension);
-        var ravvCopy = ravv.threadLocalSupplier().get();
+        // Training reads one copy of a value-shared source, closed once training ends; the caller's ravv stays open.
+        var copies = ravv.threadLocalSupplier();
+        Throwable failure = null;
+        try {
+            return trainOn(copies.get(), similarityFunction, optimizer, encodedBits, landmarkCount, bitsPerDimension,
+                           originalDim, quantizedDim);
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
+        } finally {
+            ExceptionUtils.closeAll(failure, copies);
+        }
+    }
+
+    /** {@link #train} on {@code ravvCopy}, the copy of the source it reads, once its arguments are checked. */
+    private static AsymmetricHashing trainOn(RandomAccessVectorValues ravvCopy,
+                                             VectorSimilarityFunction similarityFunction,
+                                             int optimizer,
+                                             int encodedBits,
+                                             int landmarkCount,
+                                             int bitsPerDimension,
+                                             int originalDim,
+                                             int quantizedDim) throws IOException {
         // COSINE models learn from, and encode, unit vectors; they then use the DOT_PRODUCT path.
         if (similarityFunction == VectorSimilarityFunction.COSINE) ravvCopy = unitVectors(ravvCopy);
 
@@ -1897,6 +1920,12 @@ public class AsymmetricHashing implements VectorCompressor<AsymmetricHashing.Qua
                 if (failure == null) failure = error;
                 else if (failure != error) failure.addSuppressed(error);
             }
+        }
+        // No task reads the copies any more; the caller's ravv stays open.
+        try {
+            ExceptionUtils.closeAll(failure, ravvSupplier);
+        } catch (RuntimeException | Error error) {
+            failure = error;
         }
         if (failure instanceof Error) throw (Error) failure;
         if (failure != null) throw (RuntimeException) failure;

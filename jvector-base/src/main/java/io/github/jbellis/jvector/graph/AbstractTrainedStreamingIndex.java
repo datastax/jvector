@@ -22,6 +22,7 @@ import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.quantization.MutableCompressedVectors;
 import io.github.jbellis.jvector.util.Bits;
+import io.github.jbellis.jvector.util.ExceptionUtils;
 import io.github.jbellis.jvector.util.OrdinalReservoir;
 import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
@@ -238,6 +239,12 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
             Live<C> l = live;
             if (l != null) l.scores.releaseBuildCaches();
         }
+
+        @Override
+        public void close() {
+            Live<C> l = live;
+            ExceptionUtils.closeAll(null, exact, l == null ? null : l.scores);
+        }
     }
 
     /**
@@ -272,6 +279,11 @@ abstract class AbstractTrainedStreamingIndex<C extends MutableCompressedVectors<
         super(builders.apply(scores.live != null ? scores.live.scores : scores));
         this.source = Objects.requireNonNull(vectors, "vectors");
         this.vectors = vectors.threadLocalSupplier();
+        // The scores' and the index's copies of the caller's vectors serve the graph, and searches over it, until
+        // the caller closes the builder. Background training and encoding read them too, so stop it first.
+        builder.closeWith((AutoCloseable) this::close);
+        builder.closeWith(scores);
+        builder.closeWith(this.vectors);
         this.similarity = Objects.requireNonNull(similarity, "similarity");
         this.scores = scores;
         this.mean = new VectorMean.Running(vectors.dimension());

@@ -68,6 +68,7 @@ public class VectorIntro {
         VectorSimilarityFunction similarityFunction = VectorSimilarityFunction.EUCLIDEAN;
 
         // A simple score provider which can compute exact similarity scores by holding a reference to all the base vectors.
+        // It may keep per-thread copies of the vectors, so close it once the builder is done with it.
         BuildScoreProvider bsp = BuildScoreProvider.randomAccessScoreProvider(ravv, similarityFunction);
 
         // Graph construction parameters
@@ -80,7 +81,7 @@ public class VectorIntro {
 
         // Build the graph index using a Builder
         ImmutableGraphIndex graph;
-        try (GraphIndexBuilder builder = new GraphIndexBuilder(bsp,
+        try (bsp; GraphIndexBuilder builder = new GraphIndexBuilder(bsp,
                 dimension,
                 M,
                 efConstruction,

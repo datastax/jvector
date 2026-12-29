@@ -49,6 +49,8 @@ public final class StreamingExactIndex<V> extends AbstractStreamingIndex<V> {
     private StreamingExactIndex(BuildScoreProvider scores, Function<V, SearchScoreProvider> queries,
                                 Function<BuildScoreProvider, GraphIndexBuilder> builders) {
         super(builders.apply(scores));
+        // the provider's copies of the caller's vectors serve the graph until the caller closes the builder
+        builder.closeWith(scores);
         this.scores = scores;
         this.queries = queries;
     }

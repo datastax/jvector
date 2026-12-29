@@ -30,4 +30,45 @@ public class ExceptionUtils {
             throw new RuntimeException(t);
         }
     }
+
+    /**
+     * Closes each of {@code resources} that is {@link AutoCloseable}, in order, attempting every one; the others are
+     * skipped. When {@code primary}, the failure of the operation the resources served, is not null, each close
+     * failure is added to it as suppressed and nothing is thrown, so the original failure is kept. Otherwise the
+     * first close failure is thrown, or the first {@link Error} if one occurs, with the others suppressed; a checked
+     * exception is wrapped in a RuntimeException.
+     */
+    public static void closeAll(Throwable primary, Object... resources) {
+        Throwable failure = null;
+        for (Object resource : resources) {
+            if (!(resource instanceof AutoCloseable)) {
+                continue;
+            }
+            try {
+                ((AutoCloseable) resource).close();
+            } catch (Exception | Error e) {
+                if (primary != null) {
+                    if (primary != e) {
+                        primary.addSuppressed(e);
+                    }
+                } else if (failure == null) {
+                    failure = e;
+                } else if (e instanceof Error && !(failure instanceof Error)) {
+                    e.addSuppressed(failure);
+                    failure = e;
+                } else if (failure != e) {
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+        if (failure instanceof Error) {
+            throw (Error) failure;
+        }
+        if (failure instanceof RuntimeException) {
+            throw (RuntimeException) failure;
+        }
+        if (failure != null) {
+            throw new RuntimeException(failure);
+        }
+    }
 }

@@ -19,6 +19,7 @@ package io.github.jbellis.jvector.example;
 import io.github.jbellis.jvector.disk.ReaderSupplierFactory;
 import io.github.jbellis.jvector.example.benchmarks.datasets.DataSet;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
+import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
@@ -56,9 +57,12 @@ final class InMemoryBuild implements IndexBuildStrategy {
             var graph = GraphBuilderFactory.buildGraph(ds, build, encoded);
             return new BuiltIndexes(Map.of(Set.of(), graph), Map.of(), (System.nanoTime() - start) / 1e9);
         }
-        var builder = GraphBuilderFactory.forFullPrecision(floatVectors, ds.getSimilarityFunction(), build);
         long start = System.nanoTime();
-        var onHeapGraph = builder.build(floatVectors);
+        ImmutableGraphIndex onHeapGraph;
+        try (var scores = BuildScoreProvider.randomAccessScoreProvider(floatVectors, ds.getSimilarityFunction());
+             var builder = GraphBuilderFactory.forExact(scores, floatVectors.dimension(), build)) {
+            onHeapGraph = builder.build(floatVectors);
+        }
         double buildTimeS = (System.nanoTime() - start) / 1_000_000_000.0;
         System.out.format("Build (%s) M=%d overflow=%.2f ef=%d in %.2fs%n",
                           "full res",

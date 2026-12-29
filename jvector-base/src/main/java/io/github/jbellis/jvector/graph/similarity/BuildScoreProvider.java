@@ -30,6 +30,7 @@ import io.github.jbellis.jvector.graph.VectorValues;
 import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
 import io.github.jbellis.jvector.quantization.BQVectors;
 import io.github.jbellis.jvector.quantization.PQVectors;
+import io.github.jbellis.jvector.util.ExceptionUtils;
 import io.github.jbellis.jvector.util.ThreadScratch;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
@@ -43,8 +44,22 @@ import java.util.function.Supplier;
 
 /**
  * Encapsulates comparing node distances for GraphIndexBuilder.
+ * <p>
+ * A provider may hold resources for scoring, such as the per-thread copies of a value-shared source that the exact
+ * providers read through; {@link #close} releases them. A {@link io.github.jbellis.jvector.graph.GraphIndexBuilder}
+ * closes a provider it made itself from the caller's vectors. A provider the caller makes and passes in is the
+ * caller's to close, once the builder is done with it (after {@code cleanup()} and the last scoring).
  */
-public interface BuildScoreProvider {
+public interface BuildScoreProvider extends AutoCloseable {
+    /**
+     * Releases what the provider holds for scoring, such as the per-thread copies of a value-shared source; the source
+     * itself stays open. Call once no thread is scoring with the provider. A provider used after it is closed makes
+     * new copies, which a later close releases. Does nothing by default.
+     */
+    @Override
+    default void close() {
+    }
+
     /**
      * Drops caches kept only to speed up building, such as PQ centroid-pair tables. The builder calls this when a
      * build phase ends ({@link io.github.jbellis.jvector.graph.GraphIndexBuilder#cleanup()} and close); later scoring
@@ -241,6 +256,10 @@ public interface BuildScoreProvider {
             public ScoreFunction diversityScoreFunctionFor(int node1) {
                 return scoreFunctionFor(node1);
             }
+            @Override
+            public void close() {
+                ExceptionUtils.closeAll(null, vectors, vectorsCopy);
+            }
         };
     }
 
@@ -400,6 +419,10 @@ public interface BuildScoreProvider {
             @Override
             public ScoreFunction diversityScoreFunctionFor(int node1) {
                 return scoreFunctionFor(node1);
+            }
+            @Override
+            public void close() {
+                ExceptionUtils.closeAll(null, vectors, vectorsCopy);
             }
         };
     }
@@ -638,6 +661,10 @@ public interface BuildScoreProvider {
                 long address1 = values.storedAddress(node1);
                 if (address1 <= 0) return scoreFunctionFor(node1);
                 return new InPlacePairScoreFunction(address1, values, similarityFunction, order);
+            }
+            @Override
+            public void close() {
+                ExceptionUtils.closeAll(null, vectors, vectorsCopy);
             }
         };
     }

@@ -16,6 +16,8 @@
 
 package io.github.jbellis.jvector.graph;
 
+import io.github.jbellis.jvector.util.ExceptionUtils;
+import io.github.jbellis.jvector.util.ParallelCopies;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.util.Arrays;
@@ -23,7 +25,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ForkJoinPool;
 import java.util.function.IntUnaryOperator;
-import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 /** Source-independent vector access with the existing point-access path as a fallback. */
@@ -75,7 +76,7 @@ public final class VectorAccess {
                     return true;
                 } catch (RuntimeException | Error failure) {
                     // Match file cursors: a failed advance invalidates the current value.
-                    close();
+                    release(failure);
                     throw failure;
                 }
             }
@@ -85,7 +86,15 @@ public final class VectorAccess {
             public int ordinal() { checkPosition(); return ordinals == null ? start + position : ordinals[start + position]; }
             public VectorFloat<?> vector() { checkPosition(); return current; }
             public boolean isValueShared() { return values.isValueShared(); }
-            public void close() { closed = true; current = null; }
+            public void close() { release(null); }
+            // Closes the copy this cursor made of a value-shared source, never the caller's source; a failure to
+            // close it is added to the cursor's own failure, if any.
+            private void release(Throwable failure) {
+                if (closed) return;
+                closed = true;
+                current = null;
+                if (values != source) ExceptionUtils.closeAll(failure, values);
+            }
         };
     }
 
@@ -97,11 +106,13 @@ public final class VectorAccess {
     public static List<VectorFloat<?>> copySelected(RandomAccessVectorValues source, int[] ordinals, ForkJoinPool executor) {
         if (!(source instanceof BatchedVectorValues)) {
             var local = source.threadLocalSupplier();
-            return executor.submit(() -> IntStream.of(ordinals).parallel().mapToObj(ordinal -> {
+            VectorFloat<?>[] result = new VectorFloat<?>[ordinals.length];
+            ParallelCopies.forEach(executor, local, 0, ordinals.length, i -> {
                 var values = local.get();
-                var v = values.getVector(ordinal);
-                return v != null && values.isValueShared() ? v.copy() : v;
-            }).collect(Collectors.<VectorFloat<?>>toList())).join();
+                var v = values.getVector(ordinals[i]);
+                result[i] = v != null && values.isValueShared() ? v.copy() : v;
+            });
+            return Arrays.asList(result);
         }
         // Pack the original position so sorting the reads cannot reorder the training set.
         long[] order = new long[ordinals.length];
@@ -168,8 +179,8 @@ public final class VectorAccess {
         if (count < 0) throw new IllegalArgumentException("Negative vector count");
         if (!(source instanceof BatchedVectorValues)) {
             var local = source.threadLocalSupplier();
-            executor.submit(() -> IntStream.range(0, count).parallel().forEach(i ->
-                    consumer.accept(i, local.get().getVector(mapping.applyAsInt(i))))).join();
+            ParallelCopies.forEach(executor, local, 0, count,
+                                   i -> consumer.accept(i, local.get().getVector(mapping.applyAsInt(i))));
             return;
         }
         int partitions = Math.min(count, executor.getParallelism());

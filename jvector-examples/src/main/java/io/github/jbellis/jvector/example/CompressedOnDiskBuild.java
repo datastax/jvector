@@ -19,6 +19,7 @@ package io.github.jbellis.jvector.example;
 import io.github.jbellis.jvector.disk.ReaderSupplierFactory;
 import io.github.jbellis.jvector.example.benchmarks.datasets.DataSet;
 import io.github.jbellis.jvector.example.util.OnDiskGraphIndexCache;
+import io.github.jbellis.jvector.graph.GraphIndexBuilder;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.example.util.CompressorParameters;
@@ -38,6 +39,7 @@ import io.github.jbellis.jvector.quantization.AsymmetricHashing;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.quantization.VectorCompressor;
+import io.github.jbellis.jvector.util.ParallelCopies;
 import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
@@ -52,7 +54,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
-import java.util.stream.IntStream;
 
 /**
  * Builds the graph from PQ-, BQ- or ASH-encoded vectors while writing each feature set to disk. Feature sets
@@ -245,76 +246,77 @@ final class CompressedOnDiskBuild implements IndexBuildStrategy {
         var builder = GraphBuilderFactory.forCompressed(bsp, floatVectors.dimension(), build);
         System.out.printf("Build score provider setup: %.6f seconds%n", (System.nanoTime() - providerStart) / 1e9);
 
-        Map<Set<FeatureId>, RandomAccessOnDiskGraphIndexWriter> writers = new LinkedHashMap<>();
-        Map<Set<FeatureId>, FeatureWriteContext> contexts = new LinkedHashMap<>();
-        Map<Set<FeatureId>, Path> graphPaths = new LinkedHashMap<>();
-        int n = 0;
-        try {
-            for (var features : featureSets) {
-                // if we are using index caching, use cache names instead of tmp names for index files....
-                Path graphPath;
-                if (handles.containsKey(features)) {
-                    graphPath = handles.get(features).writePath();
-                } else {
-                    graphPath = outputDir.resolve("graph" + n++);
+        long startTime, insertionEnd, cleanupEnd;
+        // The builder does not close the provider passed to it; both are closed here, the builder first.
+        try (bsp; builder) {
+            Map<Set<FeatureId>, RandomAccessOnDiskGraphIndexWriter> writers = new LinkedHashMap<>();
+            Map<Set<FeatureId>, FeatureWriteContext> contexts = new LinkedHashMap<>();
+            Map<Set<FeatureId>, Path> graphPaths = new LinkedHashMap<>();
+            int n = 0;
+            try {
+                for (var features : featureSets) {
+                    // if we are using index caching, use cache names instead of tmp names for index files....
+                    Path graphPath;
+                    if (handles.containsKey(features)) {
+                        graphPath = handles.get(features).writePath();
+                    } else {
+                        graphPath = outputDir.resolve("graph" + n++);
+                    }
+                    var ctx = FeatureProviders.configureWriter(features, builder.getGraph(), graphPath, floatVectors, pq, ash,
+                            inputMean, constructionMetrics, null, GraphBuilderFactory.constructionThreads(build), build.pageAlignment,
+                            ds.getSimilarityFunction());
+                    writers.put(features, ctx.buildWriter());
+                    contexts.put(features, ctx);
+                    graphPaths.put(features, graphPath);
                 }
-                var ctx = FeatureProviders.configureWriter(features, builder.getGraph(), graphPath, floatVectors, pq, ash,
-                        inputMean, constructionMetrics, null, GraphBuilderFactory.constructionThreads(build), build.pageAlignment,
-                        ds.getSimilarityFunction());
-                writers.put(features, ctx.buildWriter());
-                contexts.put(features, ctx);
-                graphPaths.put(features, graphPath);
+            } catch (IOException | RuntimeException e) {
+                // Close the writers opened so far rather than leak their files when a later one fails.
+                for (var writer : writers.values()) {
+                    try { writer.close(); }
+                    catch (IOException suppressed) { e.addSuppressed(suppressed); }
+                }
+                throw e;
             }
-        } catch (IOException | RuntimeException e) {
-            // Close the writers opened so far rather than leak their files when a later one fails.
-            for (var writer : writers.values()) {
-                try { writer.close(); }
-                catch (IOException suppressed) { e.addSuppressed(suppressed); }
-            }
-            throw e;
-        }
 
-        // The parallel writer calls final suppliers from its workers, so original-vector features
-        // can be encoded after cleanup. The sequential writer calls them on one thread, so it keeps
-        // encoding on the insertion threads and writing each node's features inline.
-        boolean deferFeatures = writers.values().stream()
-                .allMatch(writer -> writer instanceof OnDiskParallelGraphIndexWriter);
-        long startTime = System.nanoTime();
-        if (ds.useDatasetPrefetching()) {
-            VectorAccess.forEach(floatVectors, PhysicalCoreExecutor.pool(), (node, vector) -> {
-                if (!deferFeatures) writeInlineStates(writers, contexts, node, vector);
-                if (allSymmetric) builder.addGraphNode(node, bsp.searchProviderFor(node));
-                else builder.addGraphNode(node, vector);
-            });
-        } else {
-            var vv = floatVectors.threadLocalSupplier();
-            PhysicalCoreExecutor.pool().submit(() -> {
-                IntStream.range(0, floatVectors.size()).parallel().forEach(node -> {
+            // The parallel writer calls final suppliers from its workers, so original-vector features
+            // can be encoded after cleanup. The sequential writer calls them on one thread, so it keeps
+            // encoding on the insertion threads and writing each node's features inline.
+            boolean deferFeatures = writers.values().stream()
+                    .allMatch(writer -> writer instanceof OnDiskParallelGraphIndexWriter);
+            startTime = System.nanoTime();
+            if (ds.useDatasetPrefetching()) {
+                VectorAccess.forEach(floatVectors, PhysicalCoreExecutor.pool(), (node, vector) -> {
+                    if (!deferFeatures) writeInlineStates(writers, contexts, node, vector);
+                    if (allSymmetric) builder.addGraphNode(node, bsp.searchProviderFor(node));
+                    else builder.addGraphNode(node, vector);
+                });
+            } else {
+                var vv = floatVectors.threadLocalSupplier();
+                ParallelCopies.forEachAndWait(PhysicalCoreExecutor.pool(), vv, 0, floatVectors.size(), node -> {
                     var vector = vv.get().getVector(node);
                     if (!deferFeatures) writeInlineStates(writers, contexts, node, vector);
                     if (allSymmetric) builder.addGraphNode(node, bsp.searchProviderFor(node));
                     else builder.addGraphNode(node, vector);
                 });
-            }).join();
-        }
-        long insertionEnd = System.nanoTime();
-        builder.cleanup();
-        long cleanupEnd = System.nanoTime();
-
-        // With deferred features, supply every feature so the parallel writer emits complete records.
-        writers.entrySet().stream().parallel().forEach(entry -> {
-            var writer = entry.getValue();
-            var ctx = contexts.get(entry.getKey());
-            try (var vectors = new FinalWriteVectors(floatVectors);
-                 var view = builder.getGraph().getView();
-                 var closeWriter = writer) {
-                writer.write(ctx.completedSuppliers(view, deferFeatures ? vectors::get : null));
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
             }
-        });
-        for (var entry : graphPaths.entrySet()) storeCodes(entry.getKey(), encoded, entry.getValue(), false);
-        builder.close();
+            insertionEnd = System.nanoTime();
+            builder.cleanup();
+            cleanupEnd = System.nanoTime();
+
+            // With deferred features, supply every feature so the parallel writer emits complete records.
+            writers.entrySet().stream().parallel().forEach(entry -> {
+                var writer = entry.getValue();
+                var ctx = contexts.get(entry.getKey());
+                try (var vectors = new FinalWriteVectors(floatVectors);
+                     var view = builder.getGraph().getView();
+                     var closeWriter = writer) {
+                    writer.write(ctx.completedSuppliers(view, deferFeatures ? vectors::get : null));
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+            for (var entry : graphPaths.entrySet()) storeCodes(entry.getKey(), encoded, entry.getValue(), false);
+        }
         double totalTime = (System.nanoTime() - startTime) / 1_000_000_000.0;
         System.out.printf("Graph phases: insertion=%.6f cleanup=%.6f flush=%.6f seconds%n",
                 (insertionEnd-startTime)/1e9, (cleanupEnd-insertionEnd)/1e9,
@@ -335,6 +337,8 @@ final class CompressedOnDiskBuild implements IndexBuildStrategy {
         VectorMean mean;
         VectorFloat<?> streamedMean = null;
         RandomAccessVectorValues buildVectors;
+        // A streamed index's builder, closed once its graph is written: that releases the index's copies of the vectors.
+        GraphIndexBuilder streamedBuilder = null;
         if (build.streaming) {
             // Streamed as a database's writes arrive, then flushed: the index's own graph and codes are written,
             // and NVQ centers with the mean the index kept as vectors arrived.
@@ -346,6 +350,7 @@ final class CompressedOnDiskBuild implements IndexBuildStrategy {
             start = System.nanoTime();
             var index = StreamingBuild.stream(build, ds, params, () -> model, nvq);
             builtGraph = index.graph();
+            streamedBuilder = index.builder();
             encoded = index.writtenCodes();
             streamedMean = index.mean();
         } else {
@@ -357,7 +362,7 @@ final class CompressedOnDiskBuild implements IndexBuildStrategy {
             start = System.nanoTime();
             builtGraph = GraphBuilderFactory.buildGraph(ds, build, encoded);
         }
-        try (var graph = builtGraph) {
+        try (var graph = builtGraph; var closeAfterWrite = streamedBuilder) {
             double buildSeconds = (System.nanoTime() - start) / 1e9;
             var codec = fusedCompressor == null ? null
                     : GraphBuilderFactory.inConstructionPool(build, fusedCompressor::get);

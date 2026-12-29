@@ -49,6 +49,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
@@ -95,6 +96,11 @@ public class GraphIndexBuilder implements Closeable, Accountable {
     private final ForkJoinPool parallelExecutor;
 
     private final ExplicitThreadLocal<GraphSearcher> searchers;
+    /**
+     * What {@link #close} closes after the searchers: the score provider the builder made from the caller's vectors,
+     * and what a streaming index made for the graph. Never the caller's own provider or vectors.
+     */
+    private final List<Object> closedWithBuilder = new ArrayList<>();
     /** Orphans whose repair searches run in parallel before their edges are added; small, so few miss each other. */
     private static final int REPAIR_BATCH = 256;
     /** Batches of fewer orphans are prepared on the calling thread: handing them to the pool costs more than it saves. */
@@ -176,6 +182,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 alpha,
                 addHierarchy,
                 true);
+        closeWith(scoreProvider);
     }
 
     /**
@@ -214,6 +221,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
                 alpha,
                 addHierarchy,
                 refineFinalGraph);
+        closeWith(scoreProvider);
     }
 
     /**
@@ -395,7 +403,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      *                      are specified than the number of layers, the last entry is used for all remaining layers.
      */
     public static Builder builder(BuildScoreProvider scoreProvider, int dimension, List<Integer> maxDegrees) {
-        return new Builder(scoreProvider, dimension, maxDegrees);
+        return new Builder(scoreProvider, dimension, maxDegrees, false);
     }
 
     /**
@@ -406,7 +414,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      * @param M             the maximum number of connections a node can have
      */
     public static Builder builder(BuildScoreProvider scoreProvider, int dimension, int M) {
-        return new Builder(scoreProvider, dimension, List.of(M));
+        return new Builder(scoreProvider, dimension, List.of(M), false);
     }
 
     /**
@@ -419,7 +427,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      *                           are specified than the number of layers, the last entry is used for all remaining layers.
      */
     public static Builder builder(RandomAccessVectorValues vectorValues, VectorSimilarityFunction similarityFunction, List<Integer> maxDegrees) {
-        return new Builder(getBuildScoreProvider(vectorValues, similarityFunction), vectorValues.dimension(), maxDegrees);
+        return new Builder(getBuildScoreProvider(vectorValues, similarityFunction), vectorValues.dimension(), maxDegrees, true);
     }
 
     /**
@@ -444,7 +452,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
      *                           are specified than the number of layers, the last entry is used for all remaining layers.
      */
     public static Builder builder(RandomAccessByteVectorValues vectorValues, ByteVectorSimilarityFunction similarityFunction, List<Integer> maxDegrees) {
-        return new Builder(getBuildScoreProvider(vectorValues, similarityFunction), vectorValues.dimension(), maxDegrees);
+        return new Builder(getBuildScoreProvider(vectorValues, similarityFunction), vectorValues.dimension(), maxDegrees, true);
     }
 
     /**
@@ -485,17 +493,20 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         private final int dimension;
         private final List<Integer> maxDegrees;
         private final MutableGraphIndex existingGraph;
+        /** {@link #scoreProvider} when it was made here from the caller's vectors, so the built builders close it. */
+        private final SharedProvider ownedScoreProvider;
         private int beamWidth;
         private float neighborOverflow;
         private float alpha;
         private ForkJoinPool simdExecutor = PhysicalCoreExecutor.pool();
         private ForkJoinPool parallelExecutor = ForkJoinPool.commonPool();
 
-        private Builder(BuildScoreProvider scoreProvider, int dimension, List<Integer> maxDegrees) {
+        private Builder(BuildScoreProvider scoreProvider, int dimension, List<Integer> maxDegrees, boolean ownsScoreProvider) {
             this.scoreProvider = scoreProvider;
             this.dimension = dimension;
             this.maxDegrees = maxDegrees;
             this.existingGraph = null;
+            this.ownedScoreProvider = ownsScoreProvider ? new SharedProvider(scoreProvider) : null;
         }
 
         private Builder(BuildScoreProvider scoreProvider, int dimension, MutableGraphIndex existingGraph) {
@@ -503,6 +514,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
             this.dimension = dimension;
             this.maxDegrees = null;
             this.existingGraph = existingGraph;
+            this.ownedScoreProvider = null;
         }
 
         /** The size of the beam search to use when finding nearest neighbors. */
@@ -536,15 +548,52 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         }
 
         public GraphIndexBuilder build() {
+            GraphIndexBuilder builder;
             if (existingGraph != null) {
                 boolean refineFinalGraph = resolveJmxRefineFinalGraph();
-                return new GraphIndexBuilder(scoreProvider, dimension, existingGraph, beamWidth, neighborOverflow, alpha,
-                                              refineFinalGraph, simdExecutor, parallelExecutor, null);
+                builder = new GraphIndexBuilder(scoreProvider, dimension, existingGraph, beamWidth, neighborOverflow, alpha,
+                                                refineFinalGraph, simdExecutor, parallelExecutor, null);
+            } else {
+                boolean addHierarchy = resolveJmxAddHierarchy(maxDegrees);
+                boolean refineFinalGraph = resolveJmxRefineFinalGraph();
+                builder = new GraphIndexBuilder(scoreProvider, dimension, maxDegrees, beamWidth, neighborOverflow, alpha,
+                                                addHierarchy, refineFinalGraph, simdExecutor, parallelExecutor, null);
             }
-            boolean addHierarchy = resolveJmxAddHierarchy(maxDegrees);
-            boolean refineFinalGraph = resolveJmxRefineFinalGraph();
-            return new GraphIndexBuilder(scoreProvider, dimension, maxDegrees, beamWidth, neighborOverflow, alpha,
-                                          addHierarchy, refineFinalGraph, simdExecutor, parallelExecutor, null);
+            if (ownedScoreProvider != null) {
+                builder.closeWith(ownedScoreProvider.lease());
+            }
+            return builder;
+        }
+    }
+
+    /**
+     * A score provider a {@link Builder} made, shared by every builder it builds: each holds a lease, and closing the
+     * last lease closes the provider, so closing one builder never closes copies another is still using.
+     */
+    private static final class SharedProvider {
+        private final BuildScoreProvider provider;
+        private int leases;
+
+        SharedProvider(BuildScoreProvider provider) {
+            this.provider = provider;
+        }
+
+        /** A lease on the provider; closing it again does nothing. */
+        synchronized AutoCloseable lease() {
+            leases++;
+            var released = new AtomicBoolean();
+            return () -> {
+                if (released.compareAndSet(false, true)) {
+                    release();
+                }
+            };
+        }
+
+        // Closes under the lock, so a builder built meanwhile waits rather than using copies being closed.
+        private synchronized void release() {
+            if (--leases == 0) {
+                provider.close();
+            }
         }
     }
 
@@ -802,85 +851,7 @@ public class GraphIndexBuilder implements Closeable, Accountable {
 
     private static void addGraphNodesInParallel(ForkJoinPool executor, Supplier<?> vv, int start, int end,
                                                 IntConsumer addNode) {
-        var workers = new ActiveWorkers();
-        Throwable failure = null;
-        try {
-            executor.submit(() -> IntStream.range(start, end).parallel().forEach(node -> {
-                if (!workers.enter()) {
-                    return;
-                }
-                try {
-                    addNode.accept(node);
-                } finally {
-                    workers.exit();
-                }
-            })).join();
-        } catch (Throwable t) {
-            failure = t;
-            throw t;
-        } finally {
-            workers.stopAndAwait();
-            closeThreadLocalSupplier(vv, failure);
-        }
-    }
-
-    private static void closeThreadLocalSupplier(Supplier<?> supplier, Throwable failure) {
-        if (!(supplier instanceof AutoCloseable)) {
-            return;
-        }
-        try {
-            ((AutoCloseable) supplier).close();
-        } catch (Exception | Error e) {
-            if (failure != null) {
-                if (failure != e) {
-                    failure.addSuppressed(e);
-                }
-            } else if (e instanceof Error) {
-                throw (Error) e;
-            } else if (e instanceof RuntimeException) {
-                throw (RuntimeException) e;
-            } else {
-                throw new RuntimeException(e);
-            }
-        }
-    }
-
-    /**
-     * Counts workers inside the parallel loop so cleanup can wait for them. Once stopped, workers
-     * that have not started yet skip their node instead of touching resources about to be closed.
-     */
-    private static final class ActiveWorkers {
-        private int active;
-        private boolean stopped;
-
-        synchronized boolean enter() {
-            if (stopped) {
-                return false;
-            }
-            active++;
-            return true;
-        }
-
-        synchronized void exit() {
-            if (--active == 0) {
-                notifyAll();
-            }
-        }
-
-        synchronized void stopAndAwait() {
-            stopped = true;
-            boolean interrupted = false;
-            while (active > 0) {
-                try {
-                    wait();
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
-            }
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
-        }
+        ParallelCopies.forEachAndWait(executor, vv, start, end, addNode);
     }
 
     /**
@@ -1896,13 +1867,41 @@ public class GraphIndexBuilder implements Closeable, Accountable {
         return scratch;
     }
 
+    /**
+     * Has {@link #close} close {@code resource} if it is {@link AutoCloseable}, after the searchers, for what the
+     * library made for this builder's scoring and the caller never sees. Call before the builder is shared.
+     */
+    void closeWith(Object resource) {
+        closedWithBuilder.add(resource);
+    }
+
+    /**
+     * Releases the builder's per-thread searchers and, when the builder made its score provider from the caller's
+     * vectors ({@link #builder(RandomAccessVectorValues, VectorSimilarityFunction, List)} and the like), that
+     * provider's per-thread copies of the vectors. A provider passed in by the caller, and the caller's vectors, stay
+     * open: the caller closes them.
+     */
     @Override
     public void close() throws IOException {
-        scoreProvider.releaseBuildCaches();
+        Throwable failure = null;
+        try {
+            scoreProvider.releaseBuildCaches();
+        } catch (Throwable t) {
+            failure = t;
+        }
         try {
             searchers.close();
-        } catch (Exception e) {
-            ExceptionUtils.throwIoException(e);
+        } catch (Throwable t) {
+            if (failure == null) {
+                failure = t;
+            } else {
+                failure.addSuppressed(t);
+            }
+        }
+        // even when releasing the caches or the searchers failed, so the copies are never left open
+        ExceptionUtils.closeAll(failure, closedWithBuilder.toArray());
+        if (failure != null) {
+            ExceptionUtils.throwIoException(failure);
         }
     }
 
