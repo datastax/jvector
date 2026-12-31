@@ -1003,6 +1003,21 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
             return inMemoryNeighbors.get(level).containsKey(node);
         }
 
+        /**
+         * The ordinal that the base-layer record at {@code ordinal} holds: its own, or -1 if the record is a gap. Unlike
+         * {@link #contains}, this reads the record even where the index does not know of gaps: format versions before 4
+         * do not record the largest ordinal, and {@link #getIdUpperBound} then is the number of nodes. So it also reads
+         * past that bound, where only the caller can tell what a record is.
+         */
+        public int storedOrdinal(int ordinal) {
+            try {
+                reader.seek(baseNodeOffsetFor(ordinal));
+                return reader.readInt();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+
         private boolean isNodeRecord(int node) {
             try {
                 reader.seek(baseNodeOffsetFor(node));

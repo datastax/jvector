@@ -60,7 +60,7 @@ final class PhaseLog implements AutoCloseable {
         }
         device = dev;
         begin = last = mark();
-        sampler = Workers.daemon(() -> {
+        sampler = new Thread(() -> {
             while (!stopped) {
                 phasePeak.accumulateAndGet(anonymousKb(), Math::max);
                 unwrittenPeak.accumulateAndGet(unwrittenKb(), Math::max);
@@ -71,6 +71,7 @@ final class PhaseLog implements AutoCloseable {
                 }
             }
         }, "memory-sampler");
+        sampler.setDaemon(true);
         sampler.start();
     }
 

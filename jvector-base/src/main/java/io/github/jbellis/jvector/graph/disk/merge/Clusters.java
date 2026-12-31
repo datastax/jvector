@@ -1,0 +1,181 @@
+/*
+ * Copyright DataStax, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.github.jbellis.jvector.graph.disk.merge;
+
+import java.util.Arrays;
+import java.util.SplittableRandom;
+import java.util.stream.IntStream;
+
+/**
+ * K cells that place similar nodes of all sources close together: a node belongs to the cell of its nearest k-means
+ * centroid, and nodes are sorted by cell, then graph, then id. The cells are numbered along a greedy nearest-neighbour
+ * walk over the centroids, so cells that follow each other in the order are also close in space, and an interval holds
+ * most of the cells near its nodes.
+ * <p>
+ * All of it is computed on the merge's {@link WorkingCodes}. Every vector is compared with all K centroids, exactly, a batch of vectors with
+ * a group of centroids at a time in one native call, which returns only the centroids nearer than each vector's
+ * {@link Scratch#top}-th nearest so far.
+ */
+final class Clusters {
+    /** Vectors per batch. */
+    static final int BATCH = 64;
+
+    /** The number of cells. */
+    final int count;
+    private final WorkingCodes codes;
+    private final int group, stride;
+    private final byte[] centroids; // coded, stride bytes each
+
+    private Clusters(byte[][] centroids, WorkingCodes codes) {
+        count = centroids.length;
+        this.codes = codes;
+        group = codes.maxRows();
+        stride = codes.bytes();
+        this.centroids = new byte[Math.multiplyExact(count, stride)];
+        for (int c = 0; c < count; c++) System.arraycopy(centroids[c], 0, this.centroids, c * stride, stride);
+    }
+
+    /** One thread's working space. */
+    static final class Scratch {
+        private final float[] best, bars = new float[BATCH], hitDistances;
+        private final int[] rows = new int[BATCH], hitCounts = new int[BATCH], hits;
+        /** The nearest cells of the last batch, {@link #top} per vector, nearest first; -1 beyond the number of cells. */
+        final int[] cells;
+        final int top;
+
+        Scratch(WorkingCodes codes, int top) {
+            this.top = top;
+            hitDistances = new float[BATCH * codes.maxRows()];
+            hits = new int[BATCH * codes.maxRows()];
+            best = new float[BATCH * top];
+            cells = new int[BATCH * top];
+        }
+    }
+
+    /** Leaves in the scratch the nearest cells of {@code n} vectors, at most {@link #BATCH}, stored in {@code vectors} from the {@code first}, {@code vectorStride} bytes apart. */
+    void nearest(byte[] vectors, int vectorStride, int first, int n, Scratch s) {
+        int top = s.top;
+        Arrays.fill(s.best, 0, n * top, Float.MAX_VALUE);
+        Arrays.fill(s.cells, 0, n * top, -1);
+        for (int i = 0; i < n; i++) s.rows[i] = first + i;
+        for (int from = 0; from < count; from += group) {
+            int size = Math.min(group, count - from);
+            for (int i = 0; i < n; i++) s.bars[i] = s.best[i * top + top - 1];
+            codes.nearest(vectors, vectorStride, s.rows, n, centroids, stride, from, size, s.bars, s.hitCounts, s.hits, s.hitDistances);
+            for (int i = 0; i < n; i++) {
+                int start = i * top, last = start + top - 1;
+                for (int h = i * size, end = h + s.hitCounts[i]; h < end; h++) {
+                    float d = s.hitDistances[h];
+                    if (d >= s.best[last]) continue;
+                    int j = last;
+                    for (; j > start && s.best[j - 1] > d; j--) {
+                        s.best[j] = s.best[j - 1];
+                        s.cells[j] = s.cells[j - 1];
+                    }
+                    s.best[j] = d;
+                    s.cells[j] = s.hits[h];
+                }
+            }
+        }
+    }
+
+    /** The sort key of a node by its {@link Cells#group}; nodes with equal keys sort by id. */
+    static long key(int group) {
+        return (long) group << 31;
+    }
+
+    static int group(long key) {
+        return (int) (key >>> 31);
+    }
+
+    /** Copies centroid {@code cell} into a row. */
+    void centroid(int cell, WorkingCodes.Rows rows, int row) {
+        rows.set(row, centroids, cell * stride);
+    }
+
+    /** @param sample {@code n} stored vectors, {@link #BATCH} to an element */
+    static Clusters train(byte[][] sample, int n, WorkingCodes codes, int dimension, int cells, int iterations, long seed, Workers workers) {
+        int k = Math.min(cells, n);
+        var rng = new SplittableRandom(seed);
+        // Start from distinct sample points: a partial Fisher-Yates shuffle.
+        int[] perm = IntStream.range(0, n).toArray();
+        var centroids = new byte[k][];
+        for (int i = 0; i < k; i++) {
+            int j = i + rng.nextInt(n - i), t = perm[i];
+            perm[i] = perm[j];
+            perm[j] = t;
+            centroids[i] = meanOf(sample, perm, i, i + 1, codes, dimension);
+        }
+        int[] cell = new int[n];
+        for (int it = 0; it < iterations; it++) {
+            var current = new Clusters(centroids, codes);
+            workers.forEach(sample.length, b -> {
+                var s = new Scratch(codes, 1);
+                int size = Math.min(BATCH, n - b * BATCH);
+                current.nearest(sample[b], current.stride, 0, size, s);
+                System.arraycopy(s.cells, 0, cell, b * BATCH, size);
+            });
+            // The sample points grouped by cell; cell c's are at [starts[c], starts[c + 1]).
+            int[] starts = new int[k + 1], members = new int[n];
+            for (int c : cell) starts[c + 1]++;
+            for (int c = 0; c < k; c++) starts[c + 1] += starts[c];
+            int[] at = starts.clone();
+            for (int i = 0; i < n; i++) members[at[cell[i]]++] = i;
+            workers.forEach(k, c -> {
+                if (starts[c] < starts[c + 1]) centroids[c] = meanOf(sample, members, starts[c], starts[c + 1], codes, dimension);
+            });
+            for (int c = 0; c < k; c++) { // restart an empty cell at a random point
+                if (starts[c] < starts[c + 1]) continue;
+                int[] point = {rng.nextInt(n)};
+                centroids[c] = meanOf(sample, point, 0, 1, codes, dimension);
+            }
+        }
+        return new Clusters(walk(centroids, codes), codes);
+    }
+
+    /** The mean of the sample points {@code members[from, to)}, coded. */
+    private static byte[] meanOf(byte[][] sample, int[] members, int from, int to, WorkingCodes codes, int dimension) {
+        float[] sum = new float[dimension];
+        for (int m = from; m < to; m++) codes.addTo(sample[members[m] / BATCH], members[m] % BATCH * codes.bytes(), sum);
+        for (int d = 0; d < sum.length; d++) sum[d] /= to - from;
+        byte[] code = new byte[codes.bytes()];
+        codes.encodeFromMean(sum, code);
+        return code;
+    }
+
+    private static byte[][] walk(byte[][] centroids, WorkingCodes codes) {
+        int k = centroids.length, at = 0;
+        var rows = codes.rows(k);
+        for (int c = 0; c < k; c++) rows.set(c, centroids[c], 0);
+        var ordered = new byte[k][];
+        boolean[] used = new boolean[k];
+        float[] distances = new float[k];
+        for (int i = 0; i < k; i++) {
+            ordered[i] = centroids[at];
+            used[at] = true;
+            rows.distances(rows, at, k, distances);
+            float best = Float.MAX_VALUE;
+            for (int c = 0; c < k; c++) {
+                if (!used[c] && distances[c] < best) {
+                    best = distances[c];
+                    at = c;
+                }
+            }
+        }
+        return ordered;
+    }
+}

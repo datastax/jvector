@@ -2,6 +2,8 @@
 
 `OnDiskGraphIndexCompactor` merges multiple on-disk HNSW graph indexes into a single compacted index. This is useful in write-heavy workloads where data is continuously ingested into small segment indexes that accumulate over time; periodically compacting those segments into one larger index improves search throughput and recall without rebuilding from scratch.
 
+To merge within a memory limit that the caller sets, see [`GraphMerger`](graph-merger.md).
+
 ## Overview
 
 ```

@@ -25,6 +25,11 @@ import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexCompactor;
 import io.github.jbellis.jvector.graph.disk.OnDiskParallelGraphIndexWriter;
+import io.github.jbellis.jvector.graph.disk.merge.GraphMerger;
+import io.github.jbellis.jvector.graph.disk.merge.MergeMonitor;
+import io.github.jbellis.jvector.graph.disk.merge.MergeOutput;
+import io.github.jbellis.jvector.graph.disk.merge.MergeResult;
+import io.github.jbellis.jvector.graph.disk.merge.MergeSource;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
@@ -52,14 +57,18 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.IntStream;
 
 /**
- * Command-line driver to evaluate {@link OutOfCoreGraphMerger} against building the whole graph and against
+ * Command-line driver to evaluate {@link GraphMerger} against building the whole graph and against
  * {@link OnDiskGraphIndexCompactor}. Each command is one JVM, so its peak memory is its own.
  * <pre>
  * build   --base f.fvecs --from 0 --count 1000000 --out g0         build a graph over a slice of the base file
- * minimum --in g0,g1 [options]                                     the least memory limit the out-of-core merge accepts
- * merge   --in g0,g1 --out merged --work dir --memoryMb m [options]   the out-of-core merge; 0 for the minimum
+ *         [--parts p --part i [--share s]]                         or over part i of p of a random split
+ * minimum --in g0,g1 [--alpha a]                                   the least memory limit the merge accepts
+ * merge   --in g0,g1 --out merged --work dir --memoryMb m [--alpha a] [--reconnect false]   the merge; 0 for the minimum
+ *         [--outputs n [--scattered true] [--apart true]]          into OUT-0, OUT-1, ..., by the dataset's rows
  * compact --in g0,g1 --out compacted                               the existing compactor; ordinals go to OUT.ids
- * eval    --graph g --query q.fvecs --gt gt.ivecs [--ef 10,20,...] [--split n]   recall@10, speed, reachability
+ * eval    --graph g --query q.fvecs --gt gt.ivecs [--ef 10,20,...] [--split n] [--base f.fvecs]
+ *         recall@10, nodes visited, reachability; with the base file, also speed: new queries on a warm index
+ * evalParts --graphs g,h --query q.fvecs [--queries 1000]          the same without speed, on average over graphs of parts of a dataset
  * </pre>
  */
 public final class OutOfCoreMergeBench {
@@ -82,6 +91,7 @@ public final class OutOfCoreMergeBench {
             case "merge": bench.merge(); break;
             case "compact": bench.compact(); break;
             case "eval": bench.eval(); break;
+            case "evalParts": bench.evalParts(); break;
             default: throw new IllegalArgumentException("unknown command " + argv[0]);
         }
     }
@@ -116,8 +126,9 @@ public final class OutOfCoreMergeBench {
     private void build() throws Exception {
         var out = Path.of(required("out"));
         var vectors = readFvecs(Path.of(required("base")), integer("from", 0), integer("count", 0));
-        int half = integer("half", -1);
-        if (half >= 0) { // of a random split, the same for both halves; the graph's rows go to OUT.ids
+        int parts = args.containsKey("half") ? 2 : integer("parts", 1), part = integer("half", integer("part", 0));
+        if (parts == 1) writeIds(out, IntStream.range(0, vectors.size()).map(i -> i + integer("from", 0)).toArray());
+        if (parts > 1) { // one of a random split, the same for all; the graph's rows go to OUT.ids
             int n = vectors.size();
             int[] order = IntStream.range(0, n).toArray();
             var random = new java.util.Random(integer("seed", 1));
@@ -126,12 +137,13 @@ public final class OutOfCoreMergeBench {
                 order[i] = order[j];
                 order[j] = t;
             }
-            int cut = (int) (n * real("share", 0.5f)); // rows in the first part
-            int[] rows = Arrays.copyOfRange(order, half == 0 ? 0 : cut, half == 0 ? cut : n);
+            // the first part has a share of the rows, and the others the rest
+            double share = args.containsKey("share") ? real("share", 0) : 1.0 / parts, other = (1 - share) / (parts - 1);
+            int[] rows = Arrays.copyOfRange(order, part == 0 ? 0 : (int) Math.round(n * (share + (part - 1) * other)), (int) Math.round(n * (share + part * other)));
             Arrays.sort(rows);
-            var part = new ArrayList<VectorFloat<?>>(rows.length);
-            for (int row : rows) part.add(vectors.get(row));
-            vectors = part;
+            var chosen = new ArrayList<VectorFloat<?>>(rows.length);
+            for (int row : rows) chosen.add(vectors.get(row));
+            vectors = chosen;
             writeIds(out, rows);
         }
         var rows = vectors;
@@ -143,8 +155,7 @@ public final class OutOfCoreMergeBench {
                 graph = builder.build(ravv);
                 log.phase("build " + rows.size());
                 Files.deleteIfExists(out);
-                try (var writer = new OnDiskParallelGraphIndexWriter.Builder(graph, out).with(new InlineVectors(ravv.dimension())).build();
-                     var flush = new SteadyFlush(out)) {
+                try (var writer = new OnDiskParallelGraphIndexWriter.Builder(graph, out).with(new InlineVectors(ravv.dimension())).build()) {
                     writer.write(Feature.singleStateFactory(FeatureId.INLINE_VECTORS, node -> new InlineVectors.State(rows.get(node))));
                 }
             }
@@ -203,25 +214,11 @@ public final class OutOfCoreMergeBench {
         }
     }
 
-    private MergeOptions mergeOptions() {
-        var o = new MergeOptions();
-        o.trainingVectors = integer("train", o.trainingVectors);
-        o.cells = integer("cells", o.cells);
-        o.intervalNodes = integer("interval", o.intervalNodes);
-        o.halo = integer("halo", o.halo);
-        o.probes = integer("probes", o.probes);
-        o.tileNodes = integer("tile", o.tileNodes);
-        o.seeds = integer("seeds", o.seeds);
-        o.rounds = integer("rounds", o.rounds);
-        o.poolSize = integer("pool", o.poolSize);
-        o.alpha = real("alpha", o.alpha);
-        o.popularBytes = (long) integer("popularMb", (int) (o.popularBytes >> 20)) << 20;
-        o.sortBytes = (long) integer("sortMb", (int) (o.sortBytes >> 20)) << 20;
-        o.threads = integer("threads", o.threads);
-        o.diverse = !"false".equals(args.get("diverse"));
-        o.reconnect = !"false".equals(args.get("reconnect"));
-        return o;
-    }
+    /** The stages as the merge names them, and as earlier results have them. */
+    private static final Map<String, String> PHASES = Map.of(
+            "train", "0 train", "scan and order", "0 scan + order", "upper layers", "0 upper layers", "sort by position", "0 sort by position",
+            "remote vectors", "0 remote vectors", "remote vectors and upper layers", "0 remote vectors + upper", "prune", "1 prune, 2 delta runs",
+            "reconcile", "3 reconcile", "reconnect", "3 reconnect", "write", "4 write index");
 
     private List<Path> graphs() {
         List<Path> graphs = new ArrayList<>();
@@ -229,29 +226,121 @@ public final class OutOfCoreMergeBench {
         return graphs;
     }
 
+    private GraphMerger.Builder merger(Sources in, Path work) {
+        var builder = GraphMerger.builder(SIMILARITY).workDirectory(work).alpha(real("alpha", 1.2f)).reconnectOrphans(!"false".equals(args.get("reconnect")));
+        for (int s = 0; s < in.graphs.size(); s++) builder.source(MergeSource.of(in.graphs.get(s)).withFile(graphs().get(s)));
+        return builder;
+    }
+
     private void minimum() throws Exception {
-        long bytes = OutOfCoreGraphMerger.minimumMemory(graphs(), null, mergeOptions());
-        System.out.printf("MINIMUM %d MB%n", bytes + (1 << 20) - 1 >> 20);
+        try (var in = new Sources(required("in"))) {
+            System.out.printf("MINIMUM %d MB%n", merger(in, Path.of(".")).minimumMemory() + (1 << 20) - 1 >> 20);
+        }
     }
 
     private void merge() throws Exception {
         var work = Path.of(required("work"));
+        var out = Path.of(required("out"));
         long mb = Long.parseLong(required("memoryMb"));
-        long limit = mb > 0 ? mb << 20 : OutOfCoreGraphMerger.minimumMemory(graphs(), null, mergeOptions());
-        try (var log = log(work); var merger = new OutOfCoreGraphMerger(graphs(), null, SIMILARITY, limit, mergeOptions(), work)) {
-            int cutEvery = integer("cutEvery", 0); // leaves one node in this many unreached, to try the repair
-            if (cutEvery > 0) merger.cutOff = position -> position % cutEvery == 1;
-            merger.merge(Path.of(required("out")), log);
+        try (var in = new Sources(required("in")); var log = log(work)) {
+            var builder = merger(in, work).monitor(new MergeMonitor() {
+                @Override
+                public void progress(String stage, long done, long total) {
+                    if (done == total) log.phase(PHASES.getOrDefault(stage, stage));
+                }
+            });
+            try (var merger = builder.memoryLimit(mb > 0 ? mb << 20 : builder.minimumMemory()).build()) {
+                int outputs = integer("outputs", 1);
+                if (outputs > 1) {
+                    mergeInto(outputs, out, merger, in.graphs.size());
+                    return;
+                }
+                merger.merge(MergeOutput.to(out));
+            }
             if (Files.exists(Path.of(graphs().get(0) + ".ids"))) { // the merged ordinals are the first graph's, then the second's
-                writeIds(Path.of(required("out")), graphs().stream().flatMapToInt(g -> {
-                    try {
-                        return Arrays.stream(readIds(g));
-                    } catch (IOException e) {
-                        throw new java.io.UncheckedIOException(e);
-                    }
-                }).toArray());
+                var ids = new int[in.graphs.size()][];
+                for (int s = 0; s < ids.length; s++) ids[s] = readIds(graphs().get(s));
+                writeIds(out, Arrays.stream(ids).flatMapToInt(Arrays::stream).toArray());
             }
         }
+    }
+
+    /** Splits the merge by the dataset's rows: a range of them for each output, or with {@code --scattered true} every so many. */
+    private void mergeInto(int outputs, Path out, GraphMerger merger, int sources) throws IOException {
+        var rows = new int[sources][];
+        for (int s = 0; s < sources; s++) rows[s] = readIds(graphs().get(s));
+        long n = Arrays.stream(rows).mapToLong(r -> r.length).sum();
+        boolean scattered = "true".equals(args.get("scattered"));
+        var to = new MergeOutput[outputs];
+        for (int o = 0; o < outputs; o++) {
+            int output = o;
+            to[o] = MergeOutput.to(Path.of(out + "-" + o));
+            for (int s = 0; s < sources; s++) {
+                int[] of = rows[s];
+                to[o] = to[o].withLiveNodes(s, i -> (scattered ? of[i] % outputs : of[i] * (long) outputs / n) == output);
+            }
+        }
+        // One at a time costs what as many separate merges do.
+        List<MergeResult> results = new ArrayList<>();
+        if ("true".equals(args.get("apart"))) for (var one : to) results.addAll(merger.merge(one));
+        else results = merger.merge(to);
+        for (int o = 0; o < outputs; o++) {
+            int[] ids = new int[results.get(o).nodes()];
+            for (int s = 0; s < sources; s++) {
+                var ordinals = results.get(o).ordinals(s);
+                for (int i = 0; i < rows[s].length; i++) {
+                    int ordinal = ordinals.oldToNew(i);
+                    if (ordinal >= 0) ids[ordinal] = rows[s][i];
+                }
+            }
+            writeIds(Path.of(out + "-" + o), ids);
+        }
+    }
+
+    /** Recall and nodes visited on average over graphs that are parts of a dataset, each against its own exact neighbors. */
+    private void evalParts() throws Exception {
+        var queries = readFvecs(Path.of(required("query")), 0, integer("queries", 1000));
+        String[] widths = args.getOrDefault("ef", "10,20,40,80,160,320").split(",");
+        double[] recall = new double[widths.length], visited = new double[widths.length];
+        try (var in = new Sources(required("graphs"))) {
+            for (var graph : in.graphs) {
+                int[][] truth = exact(graph, queries);
+                for (int w = 0; w < widths.length; w++) {
+                    var hits = new LongAdder();
+                    visited[w] += search(graph, queries, truth, null, Integer.parseInt(widths[w]), processors(), hits).visited / (double) queries.size() / in.graphs.size();
+                    recall[w] += hits.sum() / (double) (TOP_K * queries.size()) / in.graphs.size();
+                }
+            }
+            for (int w = 0; w < widths.length; w++) System.out.printf("PARTS ef %4s recall@10 %.4f visited %6.0f%n", widths[w], recall[w], visited[w]);
+        }
+    }
+
+    private static int[][] exact(OnDiskGraphIndex graph, List<VectorFloat<?>> queries) {
+        int n = graph.size(0), block = 2048;
+        var best = new long[queries.size()][TOP_K]; // by score, the smallest first
+        for (long[] b : best) Arrays.fill(b, Long.MIN_VALUE);
+        IntStream.range(0, (n + block - 1) / block).parallel().forEach(b -> {
+            var vts = VectorizationProvider.getInstance().getVectorTypeSupport();
+            int from = b * block, to = Math.min(n, from + block);
+            var vectors = new VectorFloat<?>[to - from];
+            try (var view = graph.getView()) {
+                for (int i = from; i < to; i++) view.getVectorInto(i, vectors[i - from] = vts.createFloatVector(graph.getDimension()), 0);
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+            for (int q = 0; q < best.length; q++) {
+                long[] mine = new long[vectors.length];
+                for (int i = 0; i < mine.length; i++) mine[i] = (long) (SIMILARITY.compare(queries.get(q), vectors[i]) * (1L << 30)) << 32 | from + i;
+                Arrays.sort(mine);
+                synchronized (best[q]) {
+                    for (int i = mine.length - 1; i >= 0 && mine[i] > best[q][0]; i--) {
+                        best[q][0] = mine[i];
+                        Arrays.sort(best[q]);
+                    }
+                }
+            }
+        });
+        return Arrays.stream(best).map(b -> Arrays.stream(b).mapToInt(v -> (int) v).toArray()).toArray(int[][]::new);
     }
 
     /** The device's sustained bandwidth, for the I/O-bound share, is that of an r7gd.4xlarge unless given. */
@@ -296,8 +385,17 @@ public final class OutOfCoreMergeBench {
         try (var in = new Sources(path.toString())) {
             var graph = in.graphs.get(0);
             describe(graph, ids);
-            for (String ef : args.getOrDefault("ef", "10,20,40,80,160,320").split(",")) {
-                search(graph, queries, truth, ids, Integer.parseInt(ef));
+            boolean timed = args.containsKey("base");
+            if (timed) {
+                var warm = readFvecs(Path.of(args.get("base")), 0, Math.min(WARM_QUERIES, graph.size(0)));
+                search(graph, warm, null, null, 100, processors(), null);
+            }
+            for (String width : args.getOrDefault("ef", "10,20,40,80,160,320").split(",")) {
+                int ef = Integer.parseInt(width);
+                if (timed) time(graph, queries, ef);
+                var hits = new LongAdder();
+                long visited = search(graph, queries, truth, ids, ef, processors(), hits).visited;
+                System.out.printf("SEARCH ef %4d recall@10 %.4f visited %6.0f%n", ef, hits.sum() / (double) (TOP_K * queries.size()), visited / (double) queries.size());
             }
         }
     }
@@ -348,42 +446,102 @@ public final class OutOfCoreMergeBench {
         }
     }
 
-    /** One untimed pass over the queries, then a timed one, on every processor. */
-    private void search(OnDiskGraphIndex graph, List<VectorFloat<?>> queries, int[][] truth, int[] ids, int ef) throws Exception {
-        int threads = integer("threads", Runtime.getRuntime().availableProcessors());
-        for (int pass = 0; pass < 2; pass++) {
-            var next = new AtomicInteger();
-            LongAdder hits = new LongAdder(), visited = new LongAdder();
-            List<Thread> workers = new ArrayList<>();
-            var failures = new java.util.concurrent.ConcurrentLinkedQueue<Throwable>();
-            long start = System.nanoTime();
-            for (int t = 0; t < threads; t++) {
-                var worker = new Thread(() -> {
-                    try (var searcher = new GraphSearcher(graph)) {
-                        var view = (ImmutableGraphIndex.ScoringView) searcher.getView();
-                        for (int q = next.getAndIncrement(); q < queries.size(); q = next.getAndIncrement()) {
-                            var score = view.rerankerFor(queries.get(q), SIMILARITY);
-                            var result = searcher.search(new DefaultSearchScoreProvider(score), TOP_K, ef, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
-                            visited.add(result.getVisitedCount());
-                            for (var node : result.getNodes()) {
-                                int id = ids == null ? node.node : ids[node.node];
-                                for (int k = 0; k < TOP_K; k++) if (truth[q][k] == id) hits.increment();
-                            }
+    /** Base vectors searched for before anything is timed, which warms the index and the JVM but no query. */
+    private static final int WARM_QUERIES = 50_000;
+    /** How far a query made for timing is from the one it is made from, relative to that one's length. */
+    private static final float NOISE = 0.1f;
+
+    private static final int TIMED_QUERIES = 100_000, LATENCY_QUERIES = 2_000;
+
+    private int processors() {
+        return integer("threads", Runtime.getRuntime().availableProcessors());
+    }
+
+    /** Times queries never searched for before, {@link #LATENCY_QUERIES} on one thread and then {@link #TIMED_QUERIES} on all. */
+    private void time(OnDiskGraphIndex graph, List<VectorFloat<?>> queries, int ef) throws Exception {
+        long[] nanos = search(graph, variants(queries, LATENCY_QUERIES, 2L * ef), null, null, ef, 1, null).nanos;
+        Arrays.sort(nanos);
+        double mean = Arrays.stream(nanos).average().orElse(0);
+        var many = variants(queries, TIMED_QUERIES, 2L * ef + 1);
+        var pass = search(graph, many, null, null, ef, processors(), null);
+        Arrays.sort(pass.ends);
+        double seconds = pass.seconds, half = pass.ends[many.size() / 2] / 1e9; // equal rates in both halves mean a steady state
+        System.out.printf("SPEED ef %4d QPS %7.0f over %6d queries in %.1f s, halves %.0f and %.0f | one thread: mean %.0f us p50 %.0f us p99 %.0f us%n", ef, many.size() / seconds, many.size(), seconds,
+                many.size() / 2 / half, (many.size() - many.size() / 2) / (seconds - half), mean / 1e3, nanos[nanos.length / 2] / 1e3, nanos[nanos.length * 99 / 100] / 1e3);
+    }
+
+    /** {@code count} new queries: the given ones in turn, each with noise of its own, at the original's length. */
+    private static List<VectorFloat<?>> variants(List<VectorFloat<?>> queries, int count, long seed) {
+        var vts = VectorizationProvider.getInstance().getVectorTypeSupport();
+        var out = new VectorFloat<?>[count];
+        IntStream.range(0, count).parallel().forEach(i -> {
+            var random = new java.util.Random(new java.util.SplittableRandom(seed << 32 | i).nextLong());
+            var q = queries.get(i % queries.size());
+            int dim = q.length();
+            float[] v = new float[dim], noise = new float[dim];
+            double length = 0, noiseLength = 0, made = 0;
+            for (int d = 0; d < dim; d++) {
+                noise[d] = (float) random.nextGaussian();
+                length += q.get(d) * q.get(d);
+                noiseLength += noise[d] * noise[d];
+            }
+            float scale = (float) (NOISE * Math.sqrt(length / noiseLength));
+            for (int d = 0; d < dim; d++) {
+                v[d] = q.get(d) + scale * noise[d];
+                made += v[d] * v[d];
+            }
+            float back = (float) Math.sqrt(length / made);
+            for (int d = 0; d < dim; d++) v[d] *= back;
+            out[i] = vts.createFloatVector(v);
+        });
+        return Arrays.asList(out);
+    }
+
+    private static final class Pass {
+        double seconds;
+        long visited;
+        long[] nanos, ends; // per query: how long it took, and when it was done
+    }
+
+    /** One pass over the queries. Counts the hits if {@code truth} is given. */
+    private static Pass search(OnDiskGraphIndex graph, List<VectorFloat<?>> queries, int[][] truth, int[] ids, int ef, int threads, LongAdder hits) throws Exception {
+        var next = new AtomicInteger();
+        var visited = new LongAdder();
+        var pass = new Pass();
+        pass.nanos = new long[queries.size()];
+        pass.ends = new long[queries.size()];
+        List<Thread> workers = new ArrayList<>();
+        var failures = new java.util.concurrent.ConcurrentLinkedQueue<Throwable>();
+        long start = System.nanoTime();
+        for (int t = 0; t < threads; t++) {
+            var worker = new Thread(() -> {
+                try (var searcher = new GraphSearcher(graph)) {
+                    var view = (ImmutableGraphIndex.ScoringView) searcher.getView();
+                    for (int q = next.getAndIncrement(); q < queries.size(); q = next.getAndIncrement()) {
+                        long begin = System.nanoTime();
+                        var score = view.rerankerFor(queries.get(q), SIMILARITY);
+                        var result = searcher.search(new DefaultSearchScoreProvider(score), TOP_K, ef, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Bits.ALL);
+                        long end = System.nanoTime();
+                        pass.nanos[q] = end - begin;
+                        pass.ends[q] = end - start;
+                        visited.add(result.getVisitedCount());
+                        if (truth == null) continue;
+                        for (var node : result.getNodes()) {
+                            int id = ids == null ? node.node : ids[node.node];
+                            for (int k = 0; k < TOP_K; k++) if (truth[q][k] == id) hits.increment();
                         }
-                    } catch (Throwable e) {
-                        failures.add(e);
                     }
-                });
-                worker.start();
-                workers.add(worker);
-            }
-            for (var w : workers) w.join();
-            if (!failures.isEmpty()) throw new IllegalStateException(failures.peek());
-            if (pass == 1) {
-                System.out.printf("SEARCH ef %4d recall@10 %.4f visited %6.0f QPS %7.0f%n", ef,
-                        hits.sum() / (double) (TOP_K * queries.size()), visited.sum() / (double) queries.size(),
-                        queries.size() / ((System.nanoTime() - start) / 1e9));
-            }
+                } catch (Throwable e) {
+                    failures.add(e);
+                }
+            });
+            worker.start();
+            workers.add(worker);
         }
+        for (var w : workers) w.join();
+        if (!failures.isEmpty()) throw new IllegalStateException(failures.peek());
+        pass.seconds = (System.nanoTime() - start) / 1e9;
+        pass.visited = visited.sum();
+        return pass;
     }
 }
